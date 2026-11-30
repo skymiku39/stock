@@ -31,7 +31,9 @@ TASK_NAME = "SkyMiku Stock Local Notify"
 # 通知上顯示的程式名稱。和 Hello Streamer（winotify）一樣用自己的名稱，不借用
 # Windows PowerShell 的識別碼——借用時通知會歸在「Windows PowerShell」底下，使用者實測沒看到。
 APP_ID = "股票研究 Stock Lab"
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# 用 os.path.abspath 而不是 Path.resolve()：2026-11-25、11-30 的 09:00 那輪曾把通知寫到
+# 「C\skymiku\stock\…」（磁碟代號少了冒號的相對路徑），原因未查明；add() 另有絕對路徑檢查。
+PROJECT_ROOT = Path(os.path.abspath(__file__)).parents[2]
 MAX_AGE_HOURS = 12.0  # 排隊超過這個時間的通知不再跳出，只記為 expired
 _TAG = re.compile(r"</?(?:b|i|u|pre|code)>", re.IGNORECASE)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -95,6 +97,8 @@ class NotificationQueue:
 
     def add(self, title: str, body: str, now: Optional[dt.datetime] = None) -> Path:
         now = now or now_tw()
+        if not self.pending_dir.is_absolute() or not self.pending_dir.drive and os.name == "nt":
+            raise RuntimeError(f"通知佇列不是絕對路徑，拒絕寫入：{self.pending_dir!s}")
         self.pending_dir.mkdir(parents=True, exist_ok=True)
         path = self.pending_dir / f"{now.strftime('%Y%m%dT%H%M%S%f')}-{uuid.uuid4().hex[:8]}.json"
         temp = path.with_suffix(".tmp")
@@ -194,7 +198,8 @@ class LocalNotifier:
                     return
                 except RuntimeError as exc:
                     self.logger.warning("%s；改為排隊", exc)
-            self.queue.add(title, body)
+            queued = self.queue.add(title, body)
+            self.logger.info("本機通知已排隊：%s", queued)
             try:
                 self._trigger()
             except RuntimeError as exc:

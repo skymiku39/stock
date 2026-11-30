@@ -93,3 +93,25 @@ def test_main_uses_explicit_root_for_config_and_database(monkeypatch, tmp_path) 
 
     assert seen["config_root"] == tmp_path.resolve()
     assert seen["db_root"] == tmp_path.resolve()
+
+
+def test_main_logger_goes_to_test_log_dir_not_project_log(monkeypatch, tmp_path) -> None:
+    import logging
+    from pathlib import Path
+
+    from bot import utils
+
+    monkeypatch.setattr(
+        "bot.cloud_sync_cli.load_config_from_env",
+        lambda *_args, **_kwargs: MagicMock(enabled=False),
+    )
+    assert main([]) == 2
+    expected = utils._LOG_DIR_CONTEXT.get().resolve()
+    project_log = (Path.cwd() / "log").resolve()
+    assert expected != project_log
+    files = [
+        Path(h.baseFilename).resolve()
+        for h in logging.getLogger("cloud-sync").handlers
+        if hasattr(h, "baseFilename")
+    ]
+    assert files and all(expected in f.parents for f in files)

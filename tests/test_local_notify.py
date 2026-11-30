@@ -108,3 +108,15 @@ def test_disabled_does_nothing(tmp_path):
     assert not notifier.enabled
     notifier.send("不會出現")
     assert notifier.queue.pending() == []
+
+
+def test_queue_refuses_relative_directory(tmp_path):
+    """佇列路徑不是絕對路徑時不寫檔（曾寫到少了冒號的相對路徑，通知從沒顯示）。"""
+    import pytest
+    from pathlib import Path
+    from bot.local_notify import PROJECT_ROOT, NotificationQueue
+
+    assert PROJECT_ROOT.is_absolute()
+    with pytest.raises(RuntimeError):
+        NotificationQueue(Path("C") / "skymiku" / "notifications").add("t", "b")
+    assert NotificationQueue(tmp_path / "n").add("t", "b").exists()

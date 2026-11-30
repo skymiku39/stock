@@ -48,6 +48,10 @@ def llm_provider_ready(values: Dict[str, Any]) -> bool:
         except ValueError:
             loopback = endpoint.hostname.lower() == "localhost"
         return bool(loopback and model)
+    if provider == "gemini_gateway":
+        endpoint = urlparse(str(values.get("GEMINI_GATEWAY_URL", "") or "").strip())
+        token = str(values.get("GEMINI_GATEWAY_TOKEN", "") or "").strip()
+        return endpoint.scheme in {"http", "https"} and bool(endpoint.hostname) and bool(token)
     return bool(str(values.get("GEMINI_API_KEY", "") or "").strip())
 
 
@@ -397,8 +401,21 @@ ENV_FIELDS: List[EnvField] = [
     # LLM provider
     EnvField(
         "LLM_PROVIDER", "LLM 提供者", "LLM 分析", "select",
-        default="gemini", options=["gemini", "codex_app_server"],
-        help="選擇 Gemini API 或本機 Codex App Server WebSocket",
+        default="gemini", options=["gemini", "codex_app_server", "gemini_gateway"],
+        help="選擇 Gemini API、本機 Codex App Server WebSocket，或 NAS 上的 Gemini 網頁閘道",
+    ),
+    EnvField(
+        "GEMINI_GATEWAY_URL", "Gemini 閘道位址", "LLM 分析", "str",
+        help="例如 http://<NAS 的 Tailscale 位址>:8816；LLM_PROVIDER=gemini_gateway 時使用",
+    ),
+    EnvField(
+        "GEMINI_GATEWAY_TOKEN", "Gemini 閘道 token", "LLM 分析", "password",
+        secret=True,
+        help="閘道管理者為 stock-bot 使用者產生的 token",
+    ),
+    EnvField(
+        "GEMINI_GATEWAY_MODEL", "Gemini 閘道模型", "LLM 分析", "str",
+        help="留空＝閘道為這個使用者設定的預設模型",
     ),
     EnvField(
         "CODEX_APP_SERVER_URL", "Codex App Server 位址", "LLM 分析", "str",

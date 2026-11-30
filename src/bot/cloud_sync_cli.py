@@ -104,7 +104,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     project = args.root.resolve() if args.root else Path.cwd()
-    logger = get_logger("cloud-sync", log_dir=project / "log")
+    # 未指定 --root 時不傳 log_dir，交給 get_logger 的 log_root 情境目錄
+    # （測試的 conftest 靠它把日誌導到暫存目錄；預設仍是 cwd 的 log/）。
+    logger = get_logger("cloud-sync", log_dir=(project / "log") if args.root else None)
     cfg = load_config_from_env(project)
     if not cfg.enabled:
         print(

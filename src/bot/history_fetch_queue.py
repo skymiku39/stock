@@ -554,14 +554,19 @@ def _status_summary_open_db(
     state = load_state(root)
     database = db or StockDB.open(path=default_db_path(root))
     pending = 0
+    empty = 0
     for sym in state.symbols:
         for y, m in state.months:
             if not _month_covered(database, sym, y, m, kind=state.kind):
-                pending += 1
+                if _known_empty(state, sym, y, m):
+                    empty += 1
+                else:
+                    pending += 1
     result = {
         "symbols": len(state.symbols),
         "months_per_symbol": len(state.months),
         "pending_months_est": pending,
+        "empty_months": empty,
         "cursor": {
             "symbol_index": state.symbol_index,
             "month_index": state.month_index,

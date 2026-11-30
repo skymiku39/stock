@@ -219,7 +219,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   `--stop-loss-pct` 覆寫）、`stop_near`（距停損價 3% 以內）、`add_buy`（跌幅已達階梯且張數低於
   `MAX_LOT_PER_SYMBOL`）。同一個訊號每個交易日只提醒一次。
 - 輸出在 `data/smile_watch/`：`status-<代號>.json`（最新狀態）、`alerts.jsonl`（每次提醒）、
-  `state.json`（當天已提醒的訊號）。提醒會跳本機通知（見下方）；有設定 Telegram 另外推播。
+  `state.json`（當天已提醒的訊號）。提醒會跳本機通知（見下方）；有設定 Telegram、Discord 私訊另外推播（各通道互不影響）。
   兩個通道各自送，任何一邊出錯都不影響另一邊。
 - **持股開盤跳空**（`open_gap`）：當天第一筆成交（MIS 開盤價 `o`；沒有 `o` 時用當天第一次拿到的
   成交價 `z`，不用委買委賣中間價）相對昨收的漲跌幅，絕對值達門檻就提醒一次，每檔每天最多一次，
@@ -322,6 +322,11 @@ uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 - 行情每次都重新抓（不沿用當天的快取）。為什麼：當天的行情快取可能是美股盤中抓的，不是收盤。重抓也會更新 `data/macro/` 當天的快取。
 - 候選新聞是規則篩選（同一件事越多家報導排越前面），只是之後交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
 - 排程設定：`SCHEDULER_OVERNIGHT_BRIEF_ENABLED`（預設 true）與 `SCHEDULER_OVERNIGHT_BRIEF_TIME`、`_END_TIME`、`_UPDATE_TIME`、`_UPDATE_END_TIME`。台股休市日不會另外判斷，平日都會產生。
+- 台指期夜盤：每次產生時一併抓 TAIFEX MIS 的盤後行情（`bot.night_futures`），寫進 `night_futures` 欄位、通知多一行、系統匣與儀表板也會顯示；同時存到 `data/night_futures/<夜盤開始日>.json` 與 `latest.json`，原始回應登錄為 `taifex_mis_night`。抓不到時只寫警告。
+  - 為什麼不用期交所 OpenAPI 的日報：日報收盤後才更新，夜盤那一列記在夜盤結束後那個交易日，早上 08:00 還拿不到昨晚的夜盤。
+  - 日期：檔名與 `session_date` 是夜盤「開始」那天（例：11-24 15:00～11-25 05:00 記為 11-24），`for_trading_day` 是它對應的下一個平日（不排除國定假日）。漲跌幅相對前一個日盤的結算價；`vs_spot_close_pct` 相對加權指數前一日收盤，含正逆價差。
+  - 單獨執行：`uv run --offline --no-sync python -m bot.night_futures --root .`（`--json` 印完整紀錄，`--no-save` 不寫 `data/night_futures/`）。夜盤進行中執行也可以，`closed` 會是 false。
+  - 夜盤目前只供參考，不進任何交易規則，也沒有歷史資料可回測（從 2026-11-25 起每天累積）。
 
 ## 一、每日操作流程
 
@@ -508,6 +513,45 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
    兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發。
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
+
+### 4.4.1 Discord 私訊通知
+
+盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
+失敗只記 `Discord 發送失敗：HTTP …`，不影響本機通知、Telegram 與盯盤。日誌不記 token。
+
+設定（只需做一次）：
+1. 到 Discord Developer Portal（`https://discord.com/developers/applications`）按 New Application，取個名字。
+2. 左側 Bot → Reset Token，複製 token 貼到 `.env` 的 `DISCORD_BOT_TOKEN`。不用開任何 Privileged Gateway Intents。
+3. 左側 OAuth2 → URL Generator：Scopes 勾 `bot`（權限不用勾），用產生的網址把 bot 加進**你自己的伺服器**
+   （沒有就在 Discord 按「＋」建一個只有你的伺服器）。bot 必須和你在同一個伺服器才能私訊你。
+4. 那個伺服器的「隱私設定」要開「允許來自伺服器成員的私人訊息」。
+5. Discord 設定 → 進階 → 開「開發者模式」，在自己的頭像按右鍵 →「複製使用者 ID」，貼到 `DISCORD_USER_ID`。
+6. 測試：`uv run python -m bot.discord_notify --test "測試訊息"`。回「Discord 已送出」就完成；
+   失敗看 `log/notifier_*.log`：代碼 50007 是 bot 沒和你在同一個伺服器或私訊被關，HTTP 401 是 token 錯。
+7. 盯盤與隔夜重點在下一次啟動時讀到新設定，不用重啟排程器。
+
+### 4.4.2 Gemini 網頁閘道（LLM 提供者）
+
+`LLM_PROVIDER=gemini_gateway` 時，研究、簡報、問答改送到 NAS 上的 gemini-browser-gateway
+（走 Google One 訂閱額度，不另計費）。程式在 `src/bot/gemini_gateway.py`。
+
+- 熔斷與排隊沿用 `data/llm_availability.json`（和 Codex 同一套）：同時間只送一個請求；失敗後暫停，
+  之後每 5 分鐘做一次健康檢查（不耗用額度），恢復就解除。換提供者後舊的「被擋」狀態不會沿用。
+- 訊息超過 `GEMINI_GATEWAY_ATTACH_THRESHOLD_CHARS`（預設 90000）時，整份 prompt 改成文字附件
+  `prompt.md`，訊息只放一句指令。**附件要閘道部署 `feat/attachments-request-log` 之後才支援**（2026-11-30 NAS 上是 0.2.0，還沒有）；
+  部署前超過門檻的任務（例如 `daily_brief`）不能用，模型可能只收到那句指令。
+- 每次請求帶 `client.app=stock-bot`、`task=<prompt_id>`、`ref=<股票代號>`，可在閘道的請求紀錄查。
+- 日誌與狀態檔不記 token。
+
+設定（只需做一次）：
+1. 在 NAS 的閘道建立使用者 `stock-bot`、產生 token（閘道的管理指令，見該專案 README）。
+2. `.env` 填 `GEMINI_GATEWAY_URL=http://<NAS 的 Tailscale 位址>:8816`、`GEMINI_GATEWAY_TOKEN=<token>`。
+3. 檢查連線與 token（不耗用額度）：`uv run python -m bot.gemini_gateway`，要看到「健康檢查：可用」。
+4. 實際送一則（用掉一次每日額度）：`uv run python -m bot.gemini_gateway --test "用一句話自我介紹"`。
+5. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `gemini_gateway`，重啟排程器。
+
+常見失敗：`gateway token rejected`＝token 錯或使用者被停用；`gateway not ready or Google login expired`
+＝NAS 上的 Google 登入失效，要到閘道重新登入；`gateway unreachable`＝Tailscale 沒連上。
 
 ### 4.5 程式當掉（未正常出場）
 

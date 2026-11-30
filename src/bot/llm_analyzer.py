@@ -140,6 +140,19 @@ class GeminiClient:
                 self.logger.info("Codex App Server 尚未設定，LLM 停用")
             return
 
+        if settings.llm_provider == "gemini_gateway":
+            from bot.gemini_gateway import client_from_settings
+            self._mode = "gemini_gateway"
+            self._enabled = settings.llm_enabled
+            if self._enabled:
+                self._client = client_from_settings(settings)
+                self.model = self._client.model
+                self.logger.info("Gemini 閘道已啟用 (model=%s)", self.model)
+            else:
+                self.model = settings.gemini_gateway_model or "auto"
+                self.logger.info("Gemini 閘道尚未設定網址或 token，LLM 停用")
+            return
+
         self._enabled = bool(self.api_key) and _HAS_GENAI
         if self._enabled:
             try:
@@ -169,8 +182,13 @@ class GeminiClient:
         *,
         max_output_tokens: int = 2048,
         temperature: float = 0.2,
+        task: str = "",
+        ref: str = "",
     ) -> tuple[Optional[str], Dict[str, Any]]:
-        """回傳 (text, metadata)。metadata 包含 latency_ms / tokens 等。"""
+        """回傳 (text, metadata)。metadata 包含 latency_ms / tokens 等。
+
+        ``task``、``ref`` 只有 Gemini 閘道會用到（寄件者標記）。
+        """
         meta: Dict[str, Any] = {"sdk": self._mode}
         if not self._enabled or self._client is None:
             return None, meta
@@ -182,6 +200,13 @@ class GeminiClient:
             text, codex_meta = ModelAvailability(self.root, self._client).generate(prompt)
             meta.update(codex_meta)
             return (text if text and "error" not in codex_meta else None), meta
+
+        if self._mode == "gemini_gateway":
+            from bot.model_availability import ModelAvailability
+            self._client.set_context(task=task, ref=ref)
+            text, gateway_meta = ModelAvailability(self.root, self._client).generate(prompt)
+            meta.update(gateway_meta)
+            return (text if text and "error" not in gateway_meta else None), meta
 
         t0 = time.time()
         # gemini-2.5 系列預設會 reasoning，會把 max_output_tokens 吃掉但不輸出
@@ -321,10 +346,15 @@ def gemini_call(
         })
         return None, info
 
+    call_kwargs: Dict[str, Any] = {}
+    if getattr(client, "_mode", "") == "gemini_gateway":
+        # 只有閘道認得寄件者標記；測試用的假 client 不必支援這兩個參數
+        call_kwargs = {"task": prompt.id, "ref": str(record_metadata.get("ticker") or "")}
     text, meta = client.generate_raw(
         rendered,
         max_output_tokens=prompt.max_output_tokens,
         temperature=prompt.temperature,
+        **call_kwargs,
     )
     info.update(meta)
     if meta.get('deferred'):
