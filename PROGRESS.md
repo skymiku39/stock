@@ -393,7 +393,8 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID`（兩個都填才啟用）。接進盯盤（與 Telegram、本機通知並列，互不影響）與美股隔夜重點 morning（任一通道送出就記 `notified_at`）。
   - 為什麼從夜盤分支拉出：正式排程直接跑工作目錄，切回 master 會讓夜盤功能消失。
   - 為什麼不用套件：只用既有的 requests，不需要 discord.py 與常駐的 gateway 連線。
-  - 未做：使用者還沒建 bot、還沒貼 `.env`，所以沒有實際送過；設定步驟在 `docs/operations.md` 4.4.1。
+  - 11-30 已實測：使用者建好 bot 並填入 `.env`，`python -m bot.discord_notify --test` 回「Discord 已送出」。第一次失敗是 HTTP 403、代碼 50278（bot 和使用者沒有共同伺服器）；用邀請連結（`scope=bot`、`permissions=0`）把 bot 加進使用者的伺服器後成功。設定步驟在 `docs/operations.md` 4.4.1。
+  - 未驗證：由排程觸發的盯盤提醒與隔夜重點還沒有實際經 Discord 送出過（最快是 12-01 早上的隔夜重點）。
 - 日 K 回補跑完後要產生 ETF 名單的因子報告（11-24 排程器仍在補各檔 2025-11 的資料）。
 - 排程設計備忘：exit 4=busy 60 秒後重試；exit 3=blocked/partial 依 `next_retry_epoch`；重試次數用完只照一般間隔執行，直到成功才歸零。
 
