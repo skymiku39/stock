@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-11-30（新分支 `feat/discord-dm-notify` 加 Discord 私訊通知；電腦時鐘快 35 秒導致券商庫存讀不到，已校時並確認恢復；提醒異常已加防護、Gemini 閘道 stock 端已實作待 NAS 部署；`feat/night-session-futures` 已推送未合併；PR #51 已合併；Tests workflow 先前被手動停用，11-25 重新啟用；#38 已關閉不做；模型額度擋到 12-06，Gemini 閘道待部署；M1 結束，策略方向待使用者決定）
+最後更新：2026-11-30（PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -409,6 +409,7 @@ otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則�
   - 未驗證：沒有 token，所以沒有對真的閘道送過請求（只測過 `/health` 可連、版本 0.2.0）。NAS 上的閘道還沒有附件功能，`daily_brief`（約 24 萬字）在部署 `feat/attachments-request-log` 前不能用。
   - 待使用者：部署閘道新版並實測附件 → 在 NAS 建 `stock-bot` 使用者與 token → 填 `.env` → 跑檢查指令 → 改 `LLM_PROVIDER` 並重啟排程器。
 - 2026-11-30 小修正：`history_fetch` 的 `status_summary` pending 不再含有效期內的空月份（另列 `empty_months`）；`free_sources/quota.py` 換日不再清掉每小時計數、狀態檔改原子寫入；`cloud_sync_cli` 的測試日誌不再寫進正式 `log/`。
+- 2026-11-30 PR #53 合併（使用者要求；issue #52；merge commit `ff4334c`）：GitHub Actions ubuntu、windows 都通過後才合併。本機分支與遠端分支 `feat/discord-dm-notify`、`feat/night-session-futures` 已刪除。這筆紀錄在分支 `docs/progress-pr53`，隨下一個 PR 進 master。
 - 2026-11-30 現況：`history_fetch` 還在補（游標 2022/07，pending 約 4,700 含空月份），ETF 名單因子報告仍未產生。
 - 日 K 回補跑完後要產生 ETF 名單的因子報告（11-24 排程器仍在補各檔 2025-11 的資料）。
 - 排程設計備忘：exit 4=busy 60 秒後重試；exit 3=blocked/partial 依 `next_retry_epoch`；重試次數用完只照一般間隔執行，直到成功才歸零。
