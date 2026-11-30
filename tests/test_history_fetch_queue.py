@@ -202,3 +202,23 @@ def test_exhausted_queue_adopts_tracked_universe_once_per_day_and_skips_known_em
     process_batch(root=root, batch_size=5, delay_sec=0, db=db)
     assert calls == [("NEW", 1)] and load_state(root).universe_date == "2026-02-21"
 
+
+
+def test_status_summary_excludes_known_empty_months_from_pending(
+    root: Path, db: StockDB, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bot import history_fetch_queue as queue
+
+    monkeypatch.setattr(queue, "now_tw", lambda: dt.datetime(2026, 2, 20, 15))
+    state = QueueState(
+        symbols=["A", "B"],
+        months=[(2026, 1), (2025, 12)],
+        empty_months={
+            "A:2025-12": "2026-02-10",   # 仍在 30 天有效期內
+            "B:2025-12": "2025-12-01",   # 已過期，應重新計入 pending
+        },
+    )
+    save_state(state, root)
+    result = queue._status_summary_open_db(root, db=db)
+    assert result["empty_months"] == 1
+    assert result["pending_months_est"] == 3

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -66,8 +67,13 @@ class QuotaTracker:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
-        if not isinstance(data, dict) or data.get("date") != today:
-            data = {"date": today, "count": 0, "stamps": []}
+        if not isinstance(data, dict):
+            data = {}
+        if data.get("date") != today:
+            # 換日只重置每日計數；每小時 / 每分鐘的時間戳依自己的視窗過濾，不受影響。
+            data = {"date": today, "count": 0, "stamps": data.get("stamps") or []}
+            if not isinstance(data["stamps"], list):
+                data["stamps"] = []
         data.setdefault("count", 0)
         data.setdefault("stamps", [])
         return data
@@ -109,7 +115,9 @@ class QuotaTracker:
             data["count"] += 1
             data["stamps"] = stamps
             self.directory.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(data), encoding="utf-8")
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self.path)
 
 
 def default_quota(

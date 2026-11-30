@@ -339,3 +339,27 @@ def test_quota_remaining(tmp_path):
     clock[0] += dt.timedelta(hours=1, seconds=1)               # 舊的請求出了小時視窗
     assert q.remaining() == 3
     assert QuotaTracker("y", directory=tmp_path).remaining() is None
+
+
+def test_quota_hourly_window_survives_midnight(tmp_path):
+    t = [dt.datetime(2026, 11, 24, 23, 50, tzinfo=TAIPEI)]
+    q = QuotaTracker("mid", per_hour=2, directory=tmp_path, now=lambda: t[0])
+    q.consume(); q.consume()
+    t[0] = dt.datetime(2026, 11, 25, 0, 5, tzinfo=TAIPEI)
+    with pytest.raises(QuotaExceeded):
+        q.consume()
+    assert q.used_today() == 0
+    t[0] = dt.datetime(2026, 11, 25, 0, 51, tzinfo=TAIPEI)
+    q.consume()
+
+
+def test_quota_state_written_atomically(tmp_path, monkeypatch):
+    import os
+    replaced = []
+    real = os.replace
+    monkeypatch.setattr(os, "replace", lambda a, b: (replaced.append((str(a), str(b))), real(a, b))[1])
+    q = QuotaTracker("atom", daily_limit=5, directory=tmp_path)
+    q.consume()
+    assert len(replaced) == 1 and replaced[0][1] == str(tmp_path / "atom.json")
+    assert replaced[0][0] != replaced[0][1]
+    assert [p.name for p in tmp_path.iterdir()] == ["atom.json"]
