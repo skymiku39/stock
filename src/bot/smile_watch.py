@@ -170,6 +170,53 @@ class SmileWatcher:
                 self._alerted = json.loads(self._state_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as exc:
                 self.logger.warning("讀取 %s 失敗，視為沒有提醒過：%s", self._state_path, exc)
+        self._alerted = self._sanitized(self._alerted)
+        self._merge_alert_log()
+
+    def _sanitized(self, state) -> dict:
+        """丟掉格式不對的條目（2026-11 曾出現鍵與欄位被截斷的條目，來源不明）。"""
+        clean, dropped = {}, []
+        for symbol, seen in (state.items() if isinstance(state, dict) else []):
+            day = seen.get("day") if isinstance(seen, dict) else None
+            signals = seen.get("signals") if isinstance(seen, dict) else None
+            if (isinstance(day, str) and len(day) == 10 and isinstance(signals, list)
+                    and all(isinstance(x, str) for x in signals)):
+                clean[symbol] = seen
+            else:
+                dropped.append(str(symbol))
+        if dropped:
+            self.logger.warning("state.json 有 %d 個格式不對的條目，已忽略：%s",
+                                len(dropped), "、".join(dropped[:10]))
+        return clean
+
+    def _merge_alert_log(self) -> None:
+        """把 alerts.jsonl 裡今天已發的訊號併回狀態：狀態檔被改壞或遺失時也不會重複提醒。"""
+        path = self.out_dir / "alerts.jsonl"
+        today = now_tw().date().isoformat()
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()[-500:]
+        except OSError:
+            return
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            symbol, signal = row.get("symbol"), row.get("signal")
+            day = str(row.get("day") or row.get("ts") or "")[:10]
+            if day != today or not isinstance(symbol, str) or not isinstance(signal, str):
+                continue
+            seen = self._alerted.get(symbol)
+            if not seen or seen.get("day") != today:
+                seen = {"day": today, "signals": []}
+            if signal not in seen["signals"]:
+                seen["signals"] = seen["signals"] + [signal]
+                self.logger.info("%s 今天的 %s 已在 alerts.jsonl，補回狀態", symbol, signal)
+            if signal == OPEN_GAP_SIGNAL:
+                seen["open_gap_checked"] = True
+            self._alerted[symbol] = seen
 
     def _write(self, path: Path, payload) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -200,6 +247,13 @@ class SmileWatcher:
             self._alerted[status.symbol] = seen
             self._write(self._state_path, self._alerted)
         return fresh
+
+    def open_gap_pending(self, symbols, day: str) -> list:
+        """今天還沒拿到第一筆成交、尚未判斷開盤跳空的代號。"""
+        return [s for s in symbols
+                if not ((self._alerted.get(s) or {}).get("day") == day
+                        and (self._alerted[s].get("open_gap_checked")
+                             or OPEN_GAP_SIGNAL in self._alerted[s].get("signals", [])))]
 
     def handle_open_gap(self, symbol: str, quote: Optional[dict], day: str, threshold_pct: float,
                         held: str = "") -> bool:
@@ -238,6 +292,13 @@ class SmileWatcher:
         self._alerted[symbol] = seen
         self._write(self._state_path, self._alerted)
         return fired
+
+
+def _gap_fields(quote: Optional[dict]) -> str:
+    """診斷用：跳空判斷會看的報價欄位。"""
+    if not quote:
+        return "無"
+    return str({k: quote.get(k) for k in ("quote_date", "open", "last_trade", "prev_close")})
 
 
 def first_trade_price(quote: Optional[dict], today: str) -> Optional[tuple]:
@@ -620,6 +681,12 @@ def main(argv=None) -> int:
                 for symbol, held in gap_held.items():
                     watcher.handle_open_gap(symbol, quotes.get(symbol), now.date().isoformat(),
                                             gap_pct, held)
+                if log_now:
+                    # 11-30 的 0050 開盤跳空到 10:47 才判斷到，當時沒有紀錄可查；留下報價欄位
+                    waiting = watcher.open_gap_pending(gap_held, now.date().isoformat())
+                    if waiting:
+                        logger.info("開盤跳空尚未判斷：%s", "；".join(
+                            f"{s} 報價={_gap_fields(quotes.get(s))}" for s in waiting))
             for symbol, engine in engines.items():
                 quote = quotes.get(symbol)
                 resolved = resolve_price(symbol, quote, now.date(), args.once, fugle, logger)

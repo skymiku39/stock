@@ -241,3 +241,30 @@ def test_telegram_failure_does_not_block_local_notify(tmp_path):
     watcher = SmileWatcher(tmp_path, make_notify_all([telegram, local.append]))
     assert watcher.handle_open_gap("1514", gap_quote(103.5), DAY, 3.0)
     assert len(local) == 1 and "持股開盤跳空 1514" in local[0]
+
+
+def test_state_drops_malformed_entries_and_merges_todays_alert_log(tmp_path):
+    """狀態檔被改壞（鍵與欄位被截斷）時不重複提醒：格式不對的丟掉、今天的提醒從 alerts.jsonl 補回。"""
+    import json as _json
+    from bot.smile_watch import OPEN_GAP_SIGNAL, SmileWatcher
+    from bot.utils import now_tw
+
+    today = now_tw().date().isoformat()
+    (tmp_path / "state.json").write_text(_json.dumps({
+        "0093": {"d": "2026-11-", "signals": [], "open_gap_checked": True},
+        "1": {"d": "2026", "signals": ["open_g"]},
+        "0050": {"day": today, "signals": [], "open_gap_checked": True},
+    }), encoding="utf-8")
+    (tmp_path / "alerts.jsonl").write_text(
+        _json.dumps({"signal": OPEN_GAP_SIGNAL, "symbol": "00935", "day": today}) + "\n"
+        + _json.dumps({"signal": "stop_near", "symbol": "1514", "ts": today + "T09:30:00+08:00"}) + "\n"
+        + _json.dumps({"signal": OPEN_GAP_SIGNAL, "symbol": "1513", "day": "2020-01-02"}) + "\n"
+        + "not json\n", encoding="utf-8")
+    sent = []
+    watcher = SmileWatcher(tmp_path, notify=sent.append)
+    assert set(watcher._alerted) == {"0050", "00935", "1514"}
+    assert watcher._alerted["1514"]["signals"] == ["stop_near"]
+    quote = {"quote_date": today, "open": 110.0, "prev_close": 100.0}
+    assert watcher.handle_open_gap("00935", quote, today, 3.0) is False and sent == []
+    assert watcher.open_gap_pending(["0050", "00935", "1513"], today) == ["1513"]
+    assert watcher.handle_open_gap("1513", quote, today, 3.0) is True and len(sent) == 1
