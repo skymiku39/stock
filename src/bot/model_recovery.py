@@ -16,13 +16,31 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
     an account/plan change. This only reopens the gate: a real model call still
     has to succeed and its answer still has to pass evidence verification.
     """
-    if settings.llm_provider != "codex_app_server":
+    if settings.llm_provider not in {"codex_app_server", "gemini_gateway"}:
         return 0.0
     path = Path(root) / "data" / "llm_availability.json"
     state = read_json(path)
     if not isinstance(state, dict) or not state:
         return 0.0
-    key = f"{settings.codex_app_server_url}|{settings.codex_app_server_model}|{settings.codex_app_server_effort}"
+
+    def build_client():
+        if settings.llm_provider == "gemini_gateway":
+            from bot.gemini_gateway import client_from_settings
+            return client_from_settings(settings)
+        return CodexAppServerClient(
+            url=settings.codex_app_server_url, model=settings.codex_app_server_model,
+            effort=settings.codex_app_server_effort,
+        )
+
+    # 指紋要和 ModelAvailability 的 key 相同（url|model|effort）；換提供者後指紋不同，
+    # 舊提供者留下的「被擋」狀態會在這裡重新探測，不會讓研究工作等到舊的重試時間。
+    if settings.llm_provider == "gemini_gateway":
+        if not settings.llm_enabled:
+            return 0.0
+        probe = build_client()
+        key = f"{probe.url}|{probe.model}|{probe.effort}"
+    else:
+        key = f"{settings.codex_app_server_url}|{settings.codex_app_server_model}|{settings.codex_app_server_effort}"
     stamp = time.time() if now is None else now
 
     def timestamp(value):
@@ -50,10 +68,7 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
         if not isinstance(state, dict) or not pending(state):
             return 0.0
         try:
-            client = CodexAppServerClient(
-                url=settings.codex_app_server_url, model=settings.codex_app_server_model,
-                effort=settings.codex_app_server_effort,
-            )
+            client = build_client()
             health = client.health(timeout=10)
         except Exception:
             health = {"available": False, "error_kind": "health_probe_failed"}

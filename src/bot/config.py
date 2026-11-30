@@ -349,14 +349,25 @@ class Settings(BaseSettings):
     etf_max_pct_chg_on_entry: float = 4.0
 
     # --- LLM provider ---
-    llm_provider: Literal["gemini", "codex_app_server"] = "gemini"
+    llm_provider: Literal["gemini", "codex_app_server", "gemini_gateway"] = "gemini"
     codex_app_server_url: str = "ws://127.0.0.1:4500"
     codex_app_server_model: str = "gpt-6-sol"
     codex_app_server_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "max"
     codex_app_server_timeout_seconds: int = Field(default=900, ge=1, le=3600)
 
+    # --- Gemini 網頁閘道（NAS 上的 gemini-browser-gateway；見 bot/gemini_gateway.py）---
+    gemini_gateway_url: str = ""
+    gemini_gateway_token: str = ""
+    gemini_gateway_model: str = ""  # 空白＝閘道為這個使用者設定的預設模型
+    gemini_gateway_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    gemini_gateway_attach_threshold_chars: int = Field(default=90000, ge=1000, le=100000)
+
     @property
     def llm_enabled(self) -> bool:
+        if self.llm_provider == "gemini_gateway":
+            parsed = urlparse(self.gemini_gateway_url.strip())
+            return (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+                    and bool(self.gemini_gateway_token.strip()))
         if self.llm_provider == "codex_app_server":
             parsed = urlparse(self.codex_app_server_url.strip())
             if parsed.scheme != "ws" or not parsed.hostname:

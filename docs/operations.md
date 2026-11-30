@@ -530,6 +530,29 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
    失敗看 `log/notifier_*.log`：代碼 50007 是 bot 沒和你在同一個伺服器或私訊被關，HTTP 401 是 token 錯。
 7. 盯盤與隔夜重點在下一次啟動時讀到新設定，不用重啟排程器。
 
+### 4.4.2 Gemini 網頁閘道（LLM 提供者）
+
+`LLM_PROVIDER=gemini_gateway` 時，研究、簡報、問答改送到 NAS 上的 gemini-browser-gateway
+（走 Google One 訂閱額度，不另計費）。程式在 `src/bot/gemini_gateway.py`。
+
+- 熔斷與排隊沿用 `data/llm_availability.json`（和 Codex 同一套）：同時間只送一個請求；失敗後暫停，
+  之後每 5 分鐘做一次健康檢查（不耗用額度），恢復就解除。換提供者後舊的「被擋」狀態不會沿用。
+- 訊息超過 `GEMINI_GATEWAY_ATTACH_THRESHOLD_CHARS`（預設 90000）時，整份 prompt 改成文字附件
+  `prompt.md`，訊息只放一句指令。**附件要閘道部署 `feat/attachments-request-log` 之後才支援**（2026-11-30 NAS 上是 0.2.0，還沒有）；
+  部署前超過門檻的任務（例如 `daily_brief`）不能用，模型可能只收到那句指令。
+- 每次請求帶 `client.app=stock-bot`、`task=<prompt_id>`、`ref=<股票代號>`，可在閘道的請求紀錄查。
+- 日誌與狀態檔不記 token。
+
+設定（只需做一次）：
+1. 在 NAS 的閘道建立使用者 `stock-bot`、產生 token（閘道的管理指令，見該專案 README）。
+2. `.env` 填 `GEMINI_GATEWAY_URL=http://<NAS 的 Tailscale 位址>:8816`、`GEMINI_GATEWAY_TOKEN=<token>`。
+3. 檢查連線與 token（不耗用額度）：`uv run python -m bot.gemini_gateway`，要看到「健康檢查：可用」。
+4. 實際送一則（用掉一次每日額度）：`uv run python -m bot.gemini_gateway --test "用一句話自我介紹"`。
+5. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `gemini_gateway`，重啟排程器。
+
+常見失敗：`gateway token rejected`＝token 錯或使用者被停用；`gateway not ready or Google login expired`
+＝NAS 上的 Google 登入失效，要到閘道重新登入；`gateway unreachable`＝Tailscale 沒連上。
+
 ### 4.5 程式當掉（未正常出場）
 
 如果程式意外終止，可能有未平倉的部位：

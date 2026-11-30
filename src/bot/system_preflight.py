@@ -209,6 +209,14 @@ def _service_checks(settings: Any, root: Path) -> List[SystemCheck]:
             "執行一次 stock-ask 或 stock-auto-research 確認實際連線",
             extra={"configured": bool(getattr(settings, "llm_enabled", False))},
         ))
+    if llm_provider == "gemini_gateway":
+        checks.append(SystemCheck(
+            "Gemini 閘道 LLM 設定",
+            "ok" if getattr(settings, "llm_enabled", False) else "warn",
+            f"提供者={llm_provider}；未執行模型呼叫",
+            "執行 python -m bot.gemini_gateway 檢查連線與 token（不耗用額度）",
+            extra={"configured": bool(getattr(settings, "llm_enabled", False))},
+        ))
     gemini_key = str(getattr(settings, "gemini_api_key", "") or "").strip()
     gemini_model = str(getattr(settings, "gemini_model", "") or "").strip()
     if gemini_key and gemini_model:
@@ -236,7 +244,7 @@ def _service_checks(settings: Any, root: Path) -> List[SystemCheck]:
     else:
         checks.append(SystemCheck(
             "Gemini LLM 設定", "info",
-            "目前選用 Codex App Server；Gemini API 未啟用",
+            "目前選用其他提供者；Gemini API 未啟用",
             extra={"configured": False, "selected": False},
         ))
 
