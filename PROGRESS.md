@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-11-30（新分支 `feat/discord-dm-notify` 加 Discord 私訊通知；電腦時鐘快 35 秒導致券商庫存讀不到，已校時並確認恢復；`feat/night-session-futures` 已推送未合併；PR #51 已合併；Tests workflow 先前被手動停用，11-25 重新啟用；#38 已關閉不做；模型額度擋到 12-06，Gemini 閘道待部署；M1 結束，策略方向待使用者決定）
+最後更新：2026-11-30（新分支 `feat/discord-dm-notify` 加 Discord 私訊通知；電腦時鐘快 35 秒導致券商庫存讀不到，已校時並確認恢復；提醒異常已加防護、Gemini 閘道 stock 端已實作待 NAS 部署；`feat/night-session-futures` 已推送未合併；PR #51 已合併；Tests workflow 先前被手動停用，11-25 重新啟用；#38 已關閉不做；模型額度擋到 12-06，Gemini 閘道待部署；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -395,6 +395,21 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 為什麼不用套件：只用既有的 requests，不需要 discord.py 與常駐的 gateway 連線。
   - 11-30 已實測：使用者建好 bot 並填入 `.env`，`python -m bot.discord_notify --test` 回「Discord 已送出」。第一次失敗是 HTTP 403、代碼 50278（bot 和使用者沒有共同伺服器）；用邀請連結（`scope=bot`、`permissions=0`）把 bot 加進使用者的伺服器後成功。設定步驟在 `docs/operations.md` 4.4.1。
   - 未驗證：由排程觸發的盯盤提醒與隔夜重點還沒有實際經 Discord 送出過（最快是 12-01 早上的隔夜重點）。
+- **2026-11-30 提醒異常的後續調查與防護（使用者要求把其他事項做完；子任務唯讀調查、主對話補防護）**：
+  - 本機通知不見的原因已查到：11-25 與 11-30 的 09:00 那輪把通知寫到 `C:\skymiku\stock\C\skymiku\stock\data
+otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則從沒顯示；排程工作在正確的佇列找不到東西，67 毫秒就結束。為什麼只有 09:00 那輪拿到這個路徑**未查明**。那 4 則與 `C:\skymiku\stock\C\` 資料夾還在，沒有動（待使用者決定刪除或補跳；11-25 的三則已超過 12 小時，補跳只會記為過期）。
+  - `state.json` 的截斷鍵：現行與歷史程式都寫不出 `d` 欄位或截斷的代號，來源**未查明**。它讓 00935、1513 的正確條目消失，所以 11-25 的 alerts.jsonl 才有重複列（已排除新舊程序重疊與讀檔失敗）。
+  - 推測（Claude，未證實）：截斷的字串（`00935`→`0093`、`day`→`d`、`open_gap`→`open_g`、`C:`→`C`）與結束時的 0xC0000005 都從 11-25 開始，那天起每輪券商登入都失敗（時鐘誤差），像是券商套件登入失敗後弄壞同一個行程的記憶體。時鐘 11-30 已校正，之後若不再出現可間接支持；要根治得把券商查詢移到獨立行程，還沒做。
+  - 0050 跳空到 10:47 才提醒：09:00、09:51 兩輪都沒拿到可用的第一筆成交，MIS 逾時只有兩次、解釋不了；當時沒有記錄報價欄位，**無法證實**。
+  - 防護（已實作）：盯盤啟動時丟掉格式不對的狀態條目，並把 alerts.jsonl 裡今天已發的訊號補回狀態（狀態檔壞掉也不重複提醒）；每 5 分鐘記錄尚未判斷開盤跳空的代號與報價欄位；通知佇列路徑改用 `os.path.abspath`、不是絕對路徑就拒絕寫入並記錯誤、排隊時把實際路徑寫進日誌。這些是「防止再發生、發生時看得到」，不是針對已證實原因的修正。排程器裡的盯盤下一輪啟動就用新程式。
+- **2026-11-30 Gemini 網頁閘道供應者（stock 端已實作；NAS 端待使用者）**：
+  - 新增 `src/bot/gemini_gateway.py`、`LLM_PROVIDER=gemini_gateway`，設定 `GEMINI_GATEWAY_URL`／`TOKEN`／`MODEL`／`TIMEOUT_SECONDS`／`ATTACH_THRESHOLD_CHARS`；檢查指令 `python -m bot.gemini_gateway`（不耗額度）、`--test "訊息"`（耗一次）。步驟在 `docs/operations.md` 4.4.2。
+  - 決策：閘道用戶端做成和 `CodexAppServerClient` 相同的介面，直接沿用 `ModelAvailability` 的熔斷與單一請求鎖。為什麼：閘道同時只處理一個請求、每人最多 2 個排隊，本來就需要排隊；不必另寫一套狀態檔。`model_recovery` 一併支援閘道，換提供者後舊的「被擋到 12-06」狀態會重新探測，不會讓 research 繼續等。
+  - 決策：超過 90,000 字時整份 prompt 當附件 `prompt.md`、訊息只放一句指令（Claude 選的做法；沒有把 prompt 拆成指令與素材兩段，因為各 prompt 範本結構不同）。
+  - 未驗證：沒有 token，所以沒有對真的閘道送過請求（只測過 `/health` 可連、版本 0.2.0）。NAS 上的閘道還沒有附件功能，`daily_brief`（約 24 萬字）在部署 `feat/attachments-request-log` 前不能用。
+  - 待使用者：部署閘道新版並實測附件 → 在 NAS 建 `stock-bot` 使用者與 token → 填 `.env` → 跑檢查指令 → 改 `LLM_PROVIDER` 並重啟排程器。
+- 2026-11-30 小修正：`history_fetch` 的 `status_summary` pending 不再含有效期內的空月份（另列 `empty_months`）；`free_sources/quota.py` 換日不再清掉每小時計數、狀態檔改原子寫入；`cloud_sync_cli` 的測試日誌不再寫進正式 `log/`。
+- 2026-11-30 現況：`history_fetch` 還在補（游標 2022/07，pending 約 4,700 含空月份），ETF 名單因子報告仍未產生。
 - 日 K 回補跑完後要產生 ETF 名單的因子報告（11-24 排程器仍在補各檔 2025-11 的資料）。
 - 排程設計備忘：exit 4=busy 60 秒後重試；exit 3=blocked/partial 依 `next_retry_epoch`；重試次數用完只照一般間隔執行，直到成功才歸零。
 
