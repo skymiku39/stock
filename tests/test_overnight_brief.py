@@ -471,6 +471,25 @@ def test_telegram_not_sent_for_preopen_or_no_notify(tmp_path):
     assert tg.sent == []
 
 
+def test_discord_sent_alongside_and_isolated(tmp_path):
+    n, tg, dc = FakeNotifier(), FakeTelegram(boom=True), FakeTelegram()
+    brief = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=tg, discord_notifier=dc)
+    assert dc.sent == n.sent and len(dc.sent) == 1 and brief["notified_at"]
+
+    class BadLocal:
+        def send(self, text):
+            raise OSError("x")
+
+    root = tmp_path / "only-discord"
+    brief = _brief(root, _t(24, 8), notifier=BadLocal(), telegram_notifier=FakeTelegram(ok=False),
+                   discord_notifier=FakeTelegram())
+    assert brief["notified_at"] == brief["generated_at"]
+    root = tmp_path / "discord-off"
+    dc = FakeTelegram(enabled=False)
+    _brief(root, _t(24, 8), notifier=FakeNotifier(), discord_notifier=dc)
+    assert dc.sent == []
+
+
 def _night_record(session_date="2026-11-23", closed=True):
     return {"status": "ok", "error": "", "fetched_at": "2026-11-24T08:00:00+08:00",
             "spot_close": 36000.0,

@@ -380,9 +380,9 @@ def us_sentiment_section(root: Path, day: dt.date) -> dict:
 
 def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, notifier=None,
                 notify: bool = True, summarize=None, collect_results: Optional[dict] = None,
-                telegram_notifier=None, night_loader=None) -> dict:
+                telegram_notifier=None, night_loader=None, discord_notifier=None) -> dict:
     root = Path(root)
-    # 只有正式路徑（兩個通知器都沒注入）才從設定建立 Telegram；測試注入本機假通知器時不會連網
+    # 只有正式路徑（沒注入本機通知器）才從設定建立 Telegram 與 Discord；測試注入本機假通知器時不會連網
     default_telegram = notifier is None
     # 夜盤同理：只有行情也走正式路徑（沒注入 macro_loader）時才連 TAIFEX
     default_night = macro_loader is None and night_loader is None
@@ -495,6 +495,17 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                 telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
             if telegram_notifier is not None and telegram_notifier.enabled:
                 if telegram_notifier.send_plain(text):
+                    sent = True
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # Discord 私訊：同樣互不影響；沒設定就略過
+            if discord_notifier is None and default_telegram:
+                from bot.config import Settings
+                from bot.discord_notify import DiscordNotifier
+                s = Settings()
+                discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
+            if discord_notifier is not None and discord_notifier.enabled:
+                if discord_notifier.send_plain(text):
                     sent = True
         except Exception:  # noqa: BLE001
             pass

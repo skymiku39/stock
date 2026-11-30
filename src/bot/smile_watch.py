@@ -504,6 +504,7 @@ def main(argv=None) -> int:
     from bot.config import Settings
     from bot.local_notify import LocalNotifier
     from bot.market_source import TwsePublicMarketSource
+    from bot.discord_notify import DiscordNotifier
     from bot.notifier import TelegramNotifier
 
     logger = get_logger("smile-watch")
@@ -550,7 +551,8 @@ def main(argv=None) -> int:
     notifier = TelegramNotifier(base_settings.telegram_bot_token, base_settings.telegram_chat_id,
                                 logger)
     local = LocalNotifier(base_settings.local_notify_enabled, logger=logger)
-    senders = [n.send for n in (notifier, local) if n.enabled]
+    discord = DiscordNotifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger)
+    senders = [n.send for n in (notifier, local, discord) if n.enabled]
 
     notify_all = make_notify_all(senders, logger)
     gap_pct = load_open_gap_pct(Path(args.config)) if args.config else DEFAULT_OPEN_GAP_PCT
@@ -577,6 +579,7 @@ def main(argv=None) -> int:
                     if h else "目前沒有庫存", t.reference)
     logger.info("Telegram %s", "已啟用" if notifier.enabled else "未設定")
     logger.info("本機通知 %s", f"已啟用（{local.mode}）" if local.enabled else "已停用")
+    logger.info("Discord 私訊 %s", "已啟用" if discord.enabled else "未設定")
 
     fugle = build_fugle_client(base_settings)
     logger.info("富果報價備援 %s", "已啟用" if fugle else "未設定金鑰，不啟用")

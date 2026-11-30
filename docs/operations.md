@@ -219,7 +219,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   `--stop-loss-pct` 覆寫）、`stop_near`（距停損價 3% 以內）、`add_buy`（跌幅已達階梯且張數低於
   `MAX_LOT_PER_SYMBOL`）。同一個訊號每個交易日只提醒一次。
 - 輸出在 `data/smile_watch/`：`status-<代號>.json`（最新狀態）、`alerts.jsonl`（每次提醒）、
-  `state.json`（當天已提醒的訊號）。提醒會跳本機通知（見下方）；有設定 Telegram 另外推播。
+  `state.json`（當天已提醒的訊號）。提醒會跳本機通知（見下方）；有設定 Telegram、Discord 私訊另外推播（各通道互不影響）。
   兩個通道各自送，任何一邊出錯都不影響另一邊。
 - **持股開盤跳空**（`open_gap`）：當天第一筆成交（MIS 開盤價 `o`；沒有 `o` 時用當天第一次拿到的
   成交價 `z`，不用委買委賣中間價）相對昨收的漲跌幅，絕對值達門檻就提醒一次，每檔每天最多一次，
@@ -513,6 +513,22 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
    兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發。
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
+
+### 4.4.1 Discord 私訊通知
+
+盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
+失敗只記 `Discord 發送失敗：HTTP …`，不影響本機通知、Telegram 與盯盤。日誌不記 token。
+
+設定（只需做一次）：
+1. 到 Discord Developer Portal（`https://discord.com/developers/applications`）按 New Application，取個名字。
+2. 左側 Bot → Reset Token，複製 token 貼到 `.env` 的 `DISCORD_BOT_TOKEN`。不用開任何 Privileged Gateway Intents。
+3. 左側 OAuth2 → URL Generator：Scopes 勾 `bot`（權限不用勾），用產生的網址把 bot 加進**你自己的伺服器**
+   （沒有就在 Discord 按「＋」建一個只有你的伺服器）。bot 必須和你在同一個伺服器才能私訊你。
+4. 那個伺服器的「隱私設定」要開「允許來自伺服器成員的私人訊息」。
+5. Discord 設定 → 進階 → 開「開發者模式」，在自己的頭像按右鍵 →「複製使用者 ID」，貼到 `DISCORD_USER_ID`。
+6. 測試：`uv run python -m bot.discord_notify --test "測試訊息"`。回「Discord 已送出」就完成；
+   失敗看 `log/notifier_*.log`：代碼 50007 是 bot 沒和你在同一個伺服器或私訊被關，HTTP 401 是 token 錯。
+7. 盯盤與隔夜重點在下一次啟動時讀到新設定，不用重啟排程器。
 
 ### 4.5 程式當掉（未正常出場）
 

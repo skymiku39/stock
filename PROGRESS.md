@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-11-25（新分支 `feat/night-session-futures` 補台指期夜盤，尚未提交；PR #51 已合併；Tests workflow 先前被手動停用，11-25 重新啟用；#38 已關閉不做；模型額度擋到 12-06，Gemini 閘道待部署；M1 結束，策略方向待使用者決定）
+最後更新：2026-11-30（新分支 `feat/discord-dm-notify` 加 Discord 私訊通知；電腦時鐘快 35 秒導致券商庫存讀不到，已校時並確認恢復；`feat/night-session-futures` 已推送未合併；PR #51 已合併；Tests workflow 先前被手動停用，11-25 重新啟用；#38 已關閉不做；模型額度擋到 12-06，Gemini 閘道待部署；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -382,6 +382,18 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 順手修正：日報的 `TradingSession` 原本在解析時被丟掉，近月價差靠排序剛好取到日盤列；現在明確排除「盤後」列。
   - 實測：真實 MIS 回應取到 TXFL6 38,482（−4.57%，低 37,730，04:59:57，TC）；日報價差仍取到日盤 40,324。隔夜重點端對端只在暫存資料夾跑過（`--slot preopen --no-notify`），正式排程要明天 08:00 才會第一次帶出夜盤。
   - 未做：夜盤進行中的即時監控或通知（例如美股開盤後夜盤急跌）、夜盤歷史回補、把夜盤納入情緒或大跌判斷。
+- **2026-11-30 今天的提醒調查（使用者問「今天的股票怎麼沒有提醒」）**：
+  - 開盤跳空提醒有發：09:04 00935 +4.0%、10:47 0050 +3.2%，Telegram 兩則都到（使用者手機有收到）。
+  - 電腦本機通知：0050 在 history 記為 shown；00935 在 09:04:54 有排隊、排程工作「SkyMiku Stock Local Notify」也有啟動並在同一秒結束，但 history 沒有任何紀錄、佇列也是空的，斷在哪裡未查明。
+  - 0050 開盤就跳空，提醒卻到 10:47 才發；當天上午 mis.twse.com.tw 多次逾時，可能有關，未證實。
+  - **券商庫存整天讀不到**（`Sign data is timeout.`）：這台電腦時鐘比 NTP 快約 35 秒，Windows Time 服務沒有在跑。使用者在一般權限的 PowerShell 執行校時被拒（Access is denied），要改用系統管理員身分；若公司原則鎖住要找 IT。15:02 使用者以系統管理員啟動 Windows Time（設為自動）並校時後，時差降到 0.01 秒內；唯讀查券商庫存（`fetch_real_holdings`）成功。
+  - 順帶看到：`data/smile_watch/state.json` 有 `"0093"`、`"1"`、`"15"` 這類截斷的鍵（欄位是 `d` 不是 `day`），來源未查；11-25 的 alerts.jsonl 有重複列。10:47 那輪結束碼 0xC0000005（結束時當掉，提醒已送出）。
+- **2026-11-30 Discord bot 私訊通知（使用者選 Bot 私訊、不用 Webhook；分支 `feat/discord-dm-notify`，從 `feat/night-session-futures` 拉出）**：
+  - 新增 `src/bot/discord_notify.py`：`POST /users/@me/channels` 開私訊頻道（程序內快取）再送訊息；拿掉 Telegram 的 HTML 標記、截到 2000 字、不解析 @提及；被限流且等待 ≤5 秒時重試一次；日誌不記 token。CLI `python -m bot.discord_notify --test "訊息"`。
+  - 設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID`（兩個都填才啟用）。接進盯盤（與 Telegram、本機通知並列，互不影響）與美股隔夜重點 morning（任一通道送出就記 `notified_at`）。
+  - 為什麼從夜盤分支拉出：正式排程直接跑工作目錄，切回 master 會讓夜盤功能消失。
+  - 為什麼不用套件：只用既有的 requests，不需要 discord.py 與常駐的 gateway 連線。
+  - 未做：使用者還沒建 bot、還沒貼 `.env`，所以沒有實際送過；設定步驟在 `docs/operations.md` 4.4.1。
 - 日 K 回補跑完後要產生 ETF 名單的因子報告（11-24 排程器仍在補各檔 2025-11 的資料）。
 - 排程設計備忘：exit 4=busy 60 秒後重試；exit 3=blocked/partial 依 `next_retry_epoch`；重試次數用完只照一般間隔執行，直到成功才歸零。
 
