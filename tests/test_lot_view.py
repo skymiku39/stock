@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bot import portfolio, smile_watch
+from bot import broker_query, smile_watch
 from bot.lot_view import Lot, Sale, rematch_latest_first
 
 REMAINING = [Lot("2026-11-03", 1, 88425), Lot("2026-11-06", 1, 79813),
@@ -56,11 +56,11 @@ def test_watch_uses_recomputed_average_and_writes_detail(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     asked = {}
 
-    def fake(settings, lots_since=None):
+    def fake(settings, lots_since=None, **kwargs):
         asked.update(lots_since or {})
         return _snapshot({"1514": {"remaining": REMAINING, "sales": [SALE]}})
 
-    monkeypatch.setattr(portfolio, "fetch_shioaji_positions", fake)
+    monkeypatch.setattr(broker_query, "fetch_positions_isolated", fake)
     settings = SimpleNamespace(model_copy=lambda update: SimpleNamespace(**update))
     found = smile_watch.fetch_real_holdings(settings, ["1514"], {"1514": "2026-11-23"})
     assert asked == {"1514": "2026-11-23"}
@@ -76,8 +76,8 @@ def test_watch_uses_recomputed_average_and_writes_detail(tmp_path, monkeypatch):
     assert tray_status.read_cost_note(tmp_path, "1514", 4, 78.01) == ""  # 狀態檔還是帳面均價
 
     # 對不起來時沿用券商帳面均價，並清掉舊的明細檔
-    monkeypatch.setattr(portfolio, "fetch_shioaji_positions",
-                        lambda settings, lots_since=None: _snapshot({}, error="boom"))
+    monkeypatch.setattr(broker_query, "fetch_positions_isolated",
+                        lambda settings, **kwargs: _snapshot({}, error="boom"))
     found = smile_watch.fetch_real_holdings(settings, ["1514"], {"1514": "2026-11-23"})
     assert found == {"1514": smile_watch.Holding("1514", 4, 78.01)}
     assert not (tmp_path / "data/smile_watch/lots-1514.json").exists()

@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-11-30（PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
+最後更新：2026-12-01（盯盤的券商查詢已搬到獨立行程，分支 `fix/broker-query-subprocess`；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -410,6 +410,14 @@ otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則�
   - 待使用者：部署閘道新版並實測附件 → 在 NAS 建 `stock-bot` 使用者與 token → 填 `.env` → 跑檢查指令 → 改 `LLM_PROVIDER` 並重啟排程器。
 - 2026-11-30 小修正：`history_fetch` 的 `status_summary` pending 不再含有效期內的空月份（另列 `empty_months`）；`free_sources/quota.py` 換日不再清掉每小時計數、狀態檔改原子寫入；`cloud_sync_cli` 的測試日誌不再寫進正式 `log/`。
 - 2026-11-30 PR #53 合併（使用者要求；issue #52；merge commit `ff4334c`）：GitHub Actions ubuntu、windows 都通過後才合併。本機分支與遠端分支 `feat/discord-dm-notify`、`feat/night-session-futures` 已刪除。這筆紀錄在分支 `docs/progress-pr53`，隨下一個 PR 進 master。
+- **2026-12-01 盯盤的券商查詢搬到獨立行程（使用者決定；分支 `fix/broker-query-subprocess`，尚無 issue）**：
+  - 新增 `src/bot/broker_query.py`：`fetch_positions_isolated` 啟動 `python -m bot.broker_query` 子行程登入並查庫存、逐筆明細、已實現損益，結果寫成 JSON 檔交回，回傳和 `fetch_shioaji_positions` 相同的快照。`smile_watch.fetch_real_holdings` 改用它；盯盤行程不再載入券商套件（實測查詢前後 `shioaji` 都不在 `sys.modules`）。
+  - 為什麼：11-25 起的狀態檔截斷鍵、通知寫到錯誤路徑、結束時 0xC0000005，推測是券商套件登入失敗後弄壞同一行程的記憶體。這個推測仍未證實；搬出去之後即使再發生，也只影響用完即結束的子行程。
+  - 決策：結果用暫存檔而不是標準輸出；子行程結束碼不是 0 但結果檔完整時照常使用並記警告。為什麼：結果檔是整份寫完才換名，結束時才當掉不影響內容；記下結束碼才能知道套件是否還在當。
+  - 決策：金鑰由子行程自己讀 `.env`，命令列只帶「實際帳戶」旗標與逐筆明細的起始日。逾時 120 秒強制結束；逾時、沒有結果檔、結果讀不懂都當成查詢失敗（盯盤沿用上一次的庫存）。
+  - 範圍：只改盯盤。儀表板與 `position_safety` 的 `fetch_broker_positions` 仍在自己的行程裡查，沒有動。
+  - 實測：經子行程唯讀查實際帳戶 2.5 秒、無錯誤，1514 逐筆 4 筆、賣出 1 筆。新增 `tests/test_broker_query.py`（含一個真的啟動子行程、不連線的測試）。
+  - 未驗證：排程器裡的盯盤要下一輪啟動才用新程式；登入失敗時子行程是否真的會當掉、搬出去後截斷鍵是否不再出現，都要等實際發生才知道。
 - 2026-11-30 現況：`history_fetch` 還在補（游標 2022/07，pending 約 4,700 含空月份），ETF 名單因子報告仍未產生。
 - 日 K 回補跑完後要產生 ETF 名單的因子報告（11-24 排程器仍在補各檔 2025-11 的資料）。
 - 排程設計備忘：exit 4=busy 60 秒後重試；exit 3=blocked/partial 依 `next_retry_epoch`；重試次數用完只照一般間隔執行，直到成功才歸零。

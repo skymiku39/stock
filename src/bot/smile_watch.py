@@ -462,11 +462,12 @@ def fetch_real_holdings(settings, symbols, latest_first_since: Optional[dict] = 
 
     latest_first_since：{代號: 日期}，這些標的的均價改用「賣出先扣最近買進」重算。
     """
-    from bot.portfolio import fetch_shioaji_positions
+    # 券商登入與查詢在獨立行程做，這個長時間執行的行程不載入券商連線（原因見 bot/broker_query.py）。
+    from bot.broker_query import fetch_positions_isolated
     real = settings.model_copy(update={"simulation": False})
     rules = {s: d for s, d in (latest_first_since or {}).items() if s in symbols and d}
-    snapshot = (fetch_shioaji_positions(real, lots_since=rules) if rules
-                else fetch_shioaji_positions(real))
+    snapshot = fetch_positions_isolated(real, lots_since=rules or None,
+                                        logger=get_logger("smile-watch"))
     if snapshot.error:
         raise RuntimeError(f"讀取券商庫存失敗：{snapshot.error}")
     try:
