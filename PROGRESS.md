@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，尚無 issue、未開 PR；發現「Evidenced Paper Follow」排程工作從 11-10 起空轉，待使用者決定是否停用；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
+最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，尚無 issue、未開 PR；發現「Evidenced Paper Follow」排程工作從 11-24 起空轉（跟單已於 11-10 完成，重開機後被再次啟動並因策略規則已改而無限重試），待使用者決定是否停用；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -431,7 +431,11 @@ otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則�
   - 全套 `2024 passed`。
   - **財報回補 2316、1519、7722、7788**（2024-01～2026-10、季報到 2026Q3；Claude 依「能做的都做」與 11-25 同類回補的前例直接寫入正式庫，沒有另外問）：季報 8→42、月營收 12→127；前後快照（`work/financial-backfill-20261202/`）比對，既有列的數值 0 筆改變、0 筆消失。7788 在 2024-09 以前沒有資料（上市前）。原因：FinMind 核對的 9 項缺資料裡 6 項是 2316 缺 2025Q4、2026Q1，另外三檔掛著的也是同一類（每日收集只寫最新一期，前季沒補）；2881、2882、2887 的 2026Q3 EPS 是資料庫晚幾小時才寫入，下次核對會自己消掉。**未驗證**：要等 12-02 21:00 的核對才知道警告有沒有清掉。調查還看到 `quarterly_report` 有 1,749 檔只有 2 季，核對範圍外所以不會報，是否要補沒有決定。
   - ETF 持股 00986A、00402A 的警告是來源頁 11-28～12-01 四天沒更新（raw 的雜湊相同），12-02 已更新到 11-27，警告自行消失；抓取本身每天成功。`data_freshness.py:201` 註解寫「固定晚兩個交易日」，實際不固定，沒有改。
-  - **發現：排程工作「SkyMiku Stock Evidenced Paper Follow」從 11-10 起空轉**（`scripts/continue_paper_follow.ps1` 迴圈跑 `bot.paper_follow`，輸出在 `work/sustained-paper-20261106/follower/`）。狀態一直是 `reconstructing`，約每 35 秒重跑一次，每次都重播 11-05 同一筆 2330 模擬買進，在正式 `log/broker_*.log`、`strategy_*.log` 各寫一筆「下單」（12-01 一天 2,586 筆），`runs/` 已有 18,323 個資料夾、`process.log` 20 MB。**不是真實委託**：用的是 `bot.paper_broker.PaperApi`（本機撮合、不連線），`status.json` 的 `external_orders` 為 0。本檔先前沒有記錄這個工作。為什麼卡在 `reconstructing` 沒有查。沒有停用（不是這次建立的），待使用者決定。
+  - **發現：排程工作「SkyMiku Stock Evidenced Paper Follow」空轉**（`scripts/continue_paper_follow.ps1` 迴圈跑 `bot.paper_follow`，輸出在 `work/sustained-paper-20261106/follower/`）。狀態一直是 `reconstructing`，約每 35 秒重跑一次，每次都重播 11-05 同一筆 2330 模擬買進，在正式 `log/broker_*.log`、`strategy_*.log` 各寫一筆「下單」（12-01 一天 2,586 筆），`runs/` 已有 18,323 個資料夾、`process.log` 20 MB。**不是真實委託**：用的是 `bot.paper_broker.PaperApi`（本機撮合、不連線），`status.json` 的 `external_orders` 為 0。本檔先前沒有記錄這個工作。沒有停用（不是這次建立的），待使用者決定。
+    - **原因（12-02 查明）**：這個跟單其實在 11-10 09:00 就完成了（`checkpoint.json` 的 `state=complete`、`lifecycle_complete=true`；2330 於 11-09、0050 於 11-10 出清，已實現 +6,460 與 +843 元），程式正常結束。排程工作的觸發條件是「登入時」，11-24 14:09 重開機後 14:25 登入又被啟動一次，所以空轉是從 **11-24 14:28** 開始（`runs/` 的資料夾時間；上面寫的 11-10 是錯的）。
+    - 重新啟動後每一輪都在 `SmileAccount.__init__` 的「父帳戶重建」檢查失敗（`failure.json`：ValueError）：它用現行策略重播 11-05 的行情，要和 11-06 存下的父帳戶狀態完全一致。但 11-10、11-11 之後微笑規則改了（標準價跟漲預設開啟、狀態檔多了 `disabled`、`cooldown_until`、`distribution_per_share`、`_account`），重播變成標準價 2285、以 2270 買進，父帳戶是標準價 2250、以 2235 買進，永遠對不上。
+    - 為什麼停不下來：程式一啟動就把 `status.json` 蓋成 `reconstructing`，失敗時不會寫回 `lifecycle_complete`；`continue_paper_follow.ps1` 只在結束碼 73 或 `lifecycle_complete` 為 true 時跳出，其餘一律 30 秒後重試。所以「已完成」的工作被重新啟動後反而變成無限重試。
+    - 影響：只有日誌洗版、`runs/` 堆積（每輪一個資料夾）、每 33 秒一次 `uv run`，以及每輪開一次正式資料庫；沒有任何外部委託，父帳戶與已完成的結果檔（`checkpoint.json`、`runs/aed9e8b3…/result.json`）沒有被改。之後每次登入都會再啟動。
   - 執行期驗證（唯讀查日誌）：12-01 盯盤六輪結束碼都是 0，沒有 0xC0000005；`state.json` 沒有截斷鍵（12-01 09:00 啟動時清掉 3 個舊的壞條目）；`C:\skymiku\stock\C\` 沒有再出現；券商查詢沒有失敗。只有一天，還不能說搬到子行程後異常就不會再發生。
   - **Discord 仍未確認由排程送出過**：成功時不寫日誌（只有失敗才寫），12-01 08:00 的隔夜重點 `notified_at` 有值但只要本機通知排進佇列就會記；12-01 沒有盯盤提醒。要確認得請使用者看 Discord 有沒有收到 12-01 08:00 那則，或讓成功也寫一行日誌（沒做）。
   - 12-01 的 1513、1514 開盤跳空：09:00:56 記了「尚未判斷」，之後沒有再出現紀錄，狀態檔標成已判斷；當天是否真的判斷過未查明。
