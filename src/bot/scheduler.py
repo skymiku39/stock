@@ -559,6 +559,10 @@ class Scheduler:
         """Apply the same due/window/idempotence rules to daemon and --once runs."""
         if job.is_running():
             return False
+        if job.name == "smile_watch":
+            from bot import watch_control
+            if watch_control.watch_paused(self.project_root):  # 系統匣暫停盯盤
+                return False
         if job.name == "research":
             from bot.model_recovery import refresh_blocked_model
             recovered_at = refresh_blocked_model(self.project_root, self.settings)

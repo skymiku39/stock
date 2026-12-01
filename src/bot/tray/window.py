@@ -9,6 +9,7 @@ import dataclasses
 
 import customtkinter as ctk
 
+from bot.tray import control
 from bot.tray import settings as tray_settings
 from bot.tray import status as tray_status
 
@@ -36,12 +37,15 @@ def _font(size: int = 13, weight: str = "normal") -> ctk.CTkFont:
     return ctk.CTkFont(family=FONT_FAMILY, size=size, weight=weight)
 
 
-def content_signature(snap, busy: str = "") -> tuple:
-    """畫面內容有沒有變。讀取時間與心跳秒數每輪都不同，另外就地更新，不算在內。"""
+def content_signature(snap, busy: str = "", autostart: bool = False) -> tuple:
+    """畫面內容有沒有變。讀取時間與心跳秒數每輪都不同，另外就地更新，不算在內。
+
+    autostart 不在快照裡（是登錄檔的狀態），由 render 查好帶進來，開關才會跟著實際狀態重畫。
+    """
     data = dataclasses.asdict(snap)
     data.pop("read_at", None)
     data.pop("heartbeat_age_seconds", None)
-    return busy, repr(data)
+    return busy, autostart, repr(data)
 
 
 def scheduler_line(snap) -> str:
@@ -177,7 +181,8 @@ class StatusWindow:
         self.updated.configure(text=f"更新於 {snap.read_at[11:19]}")
         self.headline.configure(text=busy or snap.headline)
 
-        signature = content_signature(snap, busy)
+        autostart = control.autostart_enabled()
+        signature = content_signature(snap, busy, autostart)
         if signature == self._signature:
             # 內容沒變就不重畫（重建元件會閃一下），只更新心跳那一行
             if self._scheduler_label is not None:
@@ -274,3 +279,33 @@ class StatusWindow:
                 self._row(card, "主動式減碼最多：" + "、".join(focus.top_reduces))
         else:
             self._row(card, "還沒有產生", color=CLR_TEXT_MUTED)
+
+        self._manage_card(snap, autostart)
+
+    def _buttons(self, card, *items) -> None:
+        """一行按鈕；items 是 (文字, 動作)。"""
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", pady=2)
+        for index, (text, command) in enumerate(items):
+            ctk.CTkButton(row, text=text, command=command, font=_font(13),
+                          **BUTTON_STYLE).pack(side="left", padx=(0 if index == 0 else 8, 0))
+
+    def _manage_card(self, snap, autostart: bool) -> None:
+        app = self.app
+        card = self._section("管理")
+        self._buttons(card, ("立即收集", app.collect_now), ("重啟排程器", app.restart_scheduler))
+        self._buttons(
+            card,
+            ("恢復盯盤" if snap.watch_paused else "暫停盯盤", app.toggle_watch),
+            ("恢復通知", app.resume_notify) if snap.notify_paused_until
+            else ("通知暫停 1 小時", lambda: app.pause_notify(60)))
+        self._buttons(card, ("解除拉閘" if snap.kill_switch else "拉閘（Kill Switch）",
+                             app.toggle_kill_switch))
+        var = ctk.BooleanVar(value=autostart)
+
+        def on_toggle() -> None:
+            app.toggle_autostart()
+            var.set(control.autostart_enabled())  # 失敗時撥回實際狀態
+
+        ctk.CTkSwitch(card, text="登入時自動啟動", variable=var, command=on_toggle,
+                      font=_font(12), text_color=CLR_TEXT_SECONDARY).pack(anchor="w", pady=(6, 2))
