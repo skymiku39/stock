@@ -291,3 +291,11 @@ def test_state_drops_malformed_entries_and_merges_todays_alert_log(tmp_path):
     assert watcher.handle_open_gap("00935", quote, today, 3.0) is False and sent == []
     assert watcher.open_gap_pending(["0050", "00935", "1513"], today) == ["1513"]
     assert watcher.handle_open_gap("1513", quote, today, 3.0) is True and len(sent) == 1
+
+
+def test_open_gap_below_threshold_is_logged(tmp_path, caplog):
+    import logging
+    watcher = SmileWatcher(tmp_path, None, logging.getLogger("t-gap"))
+    with caplog.at_level(logging.INFO, logger="t-gap"):
+        assert not watcher.handle_open_gap("1514", gap_quote(101.0), DAY, 3.0)
+    assert "1514 開盤跳空已判斷" in caplog.text and "+1.00%" in caplog.text

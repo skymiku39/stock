@@ -289,6 +289,10 @@ class SmileWatcher:
             if self.notify:
                 self.notify(text)
             seen["signals"] = seen["signals"] + [OPEN_GAP_SIGNAL]
+        else:
+            # 沒達門檻也記一行，否則事後分不出「判斷過、沒事」和「根本沒判斷到」。
+            self.logger.info("%s 開盤跳空已判斷：%s %.2f、昨收 %.2f、%+.2f%%，未達 ±%g%%",
+                             symbol, basis, price, prev_close, gap_pct, threshold_pct)
         seen["open_gap_checked"] = True
         self._alerted[symbol] = seen
         self._write(self._state_path, self._alerted)
