@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，尚無 issue、未開 PR；「Evidenced Paper Follow」排程工作 11-24 起空轉（跟單 11-10 已完成，重開機後被再次啟動），12-02 已停用；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
+最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，issue #56、PR #57 已開，等 GitHub Actions 與使用者決定合併；「Evidenced Paper Follow」排程工作 11-24 起空轉（跟單 11-10 已完成，重開機後被再次啟動），12-02 已停用；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -418,7 +418,7 @@ otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則�
   - 範圍：只改盯盤。儀表板與 `position_safety` 的 `fetch_broker_positions` 仍在自己的行程裡查，沒有動。
   - 實測：經子行程唯讀查實際帳戶 2.5 秒、無錯誤，1514 逐筆 4 筆、賣出 1 筆。新增 `tests/test_broker_query.py`（含一個真的啟動子行程、不連線的測試）。
   - 未驗證：排程器裡的盯盤要下一輪啟動才用新程式；登入失敗時子行程是否真的會當掉、搬出去後截斷鍵是否不再出現，都要等實際發生才知道。
-- **2026-12-02 盤點與收尾（使用者要求「把你能做的都先做起來」；分支 `feat/tray-management`，從 `docs/progress-pr55` 拉出，尚無 issue、未開 PR）**：
+- **2026-12-02 盤點與收尾（使用者要求「把你能做的都先做起來」；分支 `feat/tray-management`，從 `docs/progress-pr55` 拉出；issue #56、PR #57 於 12-02 開立，尚未合併）**：
   - 清理：丟棄 11-11 的 stash（只有本檔一段過期紀錄）；里程碑「M1 波段策略證據」已關閉。
   - **系統匣第 3 階段（管理動作）**：`src/bot/tray/control.py`、`src/bot/watch_control.py`；選單「管理」與主視窗底部「管理」卡片。立即收集一次（依序跑 `bot.daily_collection` 與 `bot.daily_research --collect-only`）、排程器啟動／停止／重啟、盯盤開關、盯盤通知暫停（1 小時／到今天結束）、Kill Switch、登入時自動啟動。說明在 `docs/operations.md`「〇・六」。
     - 決策：盯盤與通知的暫停寫在控制檔 `data/control/watch_control.json`，排程器（不啟動 `smile_watch`）與盯盤（登入券商前與每輪開頭檢查）都讀它。為什麼：系統匣是前台、不直接碰背景行程；控制檔壞掉一律當成沒有暫停，不能因此讓盯盤停掉。
