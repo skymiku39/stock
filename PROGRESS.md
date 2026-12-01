@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，尚無 issue、未開 PR；發現「Evidenced Paper Follow」排程工作從 11-24 起空轉（跟單已於 11-10 完成，重開機後被再次啟動並因策略規則已改而無限重試）；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
+最後更新：2026-12-02（系統匣第 3、4 階段與 macro 快取修正在分支 `feat/tray-management`，尚無 issue、未開 PR；「Evidenced Paper Follow」排程工作 11-24 起空轉（跟單 11-10 已完成，重開機後被再次啟動），12-02 已停用；PR #55 已合併並關閉 #54：盯盤的券商查詢搬到獨立行程；PR #53 已合併並關閉 #52：夜盤、Discord 私訊、Gemini 閘道 stock 端、提醒防護都在 master；`feat/discord-dm-notify`、`feat/night-session-futures` 已刪除；Gemini 閘道待 NAS 部署與 token；模型額度擋到 12-06；M1 結束，策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
