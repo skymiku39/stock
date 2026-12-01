@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import queue
 import socket
@@ -24,6 +25,8 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
+from bot import watch_control
+from bot.tray import control
 from bot.tray import settings as tray_settings
 from bot.tray import status as tray_status
 from bot.utils import get_logger, now_tw
@@ -155,6 +158,7 @@ class TrayApp:
         self._icon_level = None
         self._busy = ""  # 進行中的工作，顯示在選單與視窗
         self._opening_dashboard = False
+        self._managing = False  # 同時只跑一個管理動作
 
     def save_settings(self) -> None:
         try:
@@ -205,6 +209,123 @@ class TrayApp:
         except Exception:  # noqa: BLE001
             self.logger.exception("通知失敗：%s", title)
 
+    # ---- 管理動作 ----------------------------------------------------------
+    def confirm(self, title: str, message: str) -> bool:
+        from tkinter import messagebox
+        return bool(messagebox.askyesno(title, message, parent=self.tk))
+
+    def _run_managed(self, label: str, work: Callable[[], str]) -> None:
+        """耗時的管理動作放 daemon 執行緒，結果丟回 Tk 執行緒用通知顯示。"""
+        import threading
+        if self._managing:
+            self.notify("還有管理動作在進行", "等它結束再試。")
+            return
+        self._managing = True
+        self._busy = label
+
+        def run():
+            try:
+                result = work()
+                self.actions.put(lambda: self.notify(APP_NAME, result))
+            except control.ControlError as exc:
+                message = str(exc)
+                self.actions.put(lambda: self.notify("沒有執行", message))
+            except Exception:  # noqa: BLE001
+                self.logger.exception("管理動作失敗：%s", label)
+                self.actions.put(lambda: self.notify("管理動作失敗", "請看 log 的 tray 紀錄。"))
+            finally:
+                self._busy = ""
+                self._managing = False
+                self.actions.put(self.refresh)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def collect_now(self) -> None:
+        self._run_managed("正在收集資料…", lambda: control.run_collection(self.root))
+
+    def start_scheduler(self) -> None:
+        def work():
+            control.start_scheduler()
+            return "排程器已啟動"
+        self._run_managed("正在啟動排程器…", work)
+
+    def stop_scheduler(self) -> None:
+        if not self.confirm("停止排程器", "停止後背景的收集與盯盤都會停，直到再啟動。\n"
+                            "盤中停止時，盯盤會中斷。要停止嗎？"):
+            return
+
+        def work():
+            control.stop_scheduler(self.root)
+            return "排程器已停止"
+        self._run_managed("正在停止排程器…", work)
+
+    def restart_scheduler(self) -> None:
+        if not self.confirm("重啟排程器", "盤中重啟時，盯盤會中斷到下一分鐘重新啟動。要重啟嗎？"):
+            return
+
+        def work():
+            control.restart_scheduler(self.root)
+            return "排程器已重啟"
+        self._run_managed("正在重啟排程器…", work)
+
+    def toggle_watch(self) -> None:
+        paused = watch_control.watch_paused(self.root)  # 讀檔案本身，快照最多晚 15 秒
+        if not paused:
+            if not self.confirm("暫停盯盤", "暫停後不會判斷停損與獲利，也不會有提醒，"
+                                "直到你恢復盯盤。要暫停嗎？"):
+                return
+        try:
+            watch_control.set_watch_paused(self.root, not paused)
+        except OSError as exc:
+            self.notify("沒有執行", f"寫入控制檔失敗：{exc}")
+            return
+        self.refresh()
+
+    def pause_notify(self, minutes: Optional[int]) -> None:
+        now = now_tw()
+        if minutes is None:
+            until = now.replace(hour=23, minute=59, second=59, microsecond=0)
+        else:
+            until = now + dt.timedelta(minutes=minutes)
+        try:
+            watch_control.set_notify_pause(self.root, until)
+        except OSError as exc:
+            self.notify("沒有執行", f"寫入控制檔失敗：{exc}")
+            return
+        self.refresh()
+
+    def resume_notify(self) -> None:
+        try:
+            watch_control.set_notify_pause(self.root, None)
+        except OSError as exc:
+            self.notify("沒有執行", f"寫入控制檔失敗：{exc}")
+            return
+        self.refresh()
+
+    def toggle_kill_switch(self) -> None:
+        if control.kill_switch_engaged(self.root):
+            if not self.confirm("解除 Kill Switch", "解除後新進場單可以再送出。要解除嗎？"):
+                return
+
+            def work():
+                control.release_kill_switch(self.root)
+                return "Kill Switch 已解除"
+            self._run_managed("正在解除 Kill Switch…", work)
+        else:
+            if not self.confirm("拉起 Kill Switch", "拉起後正式與模擬的新進場單都會被拒絕。要拉起嗎？"):
+                return
+
+            def work():
+                control.engage_kill_switch(self.root)
+                return "Kill Switch 已拉起"
+            self._run_managed("正在拉起 Kill Switch…", work)
+
+    def toggle_autostart(self) -> None:
+        try:
+            control.set_autostart(self.root, not control.autostart_enabled())
+        except control.ControlError as exc:
+            self.notify("沒有執行", str(exc))
+
     # ---- 選單 --------------------------------------------------------------
     def _post(self, fn: Callable[[], None]) -> Callable:
         """選單動作在 pystray 的執行緒觸發，轉交給 Tk 的執行緒執行。"""
@@ -237,6 +358,26 @@ class TrayApp:
                     Item("log 資料夾", self._post(lambda: self.open_path("log"))),
                     Item(f"儀表板連結 {DASHBOARD_URL}（用預設瀏覽器）",
                          self._post(self.open_dashboard_in_browser)),
+                )),
+                Item("管理", Menu(
+                    Item("立即收集一次", self._post(self.collect_now)),
+                    Item("排程器", Menu(
+                        Item("啟動", self._post(self.start_scheduler)),
+                        Item("停止", self._post(self.stop_scheduler)),
+                        Item("重啟", self._post(self.restart_scheduler)),
+                    )),
+                    Item("盯盤（實際持股提醒）", self._post(self.toggle_watch),
+                         checked=lambda _item: not self.snapshot.watch_paused),
+                    Item("盯盤通知", Menu(
+                        Item("暫停 1 小時", self._post(lambda: self.pause_notify(60))),
+                        Item("暫停到今天結束", self._post(lambda: self.pause_notify(None))),
+                        Item("恢復通知", self._post(self.resume_notify),
+                             enabled=lambda _item: bool(self.snapshot.notify_paused_until)),
+                    )),
+                    Item("Kill Switch", self._post(self.toggle_kill_switch),
+                         checked=lambda _item: bool(self.snapshot.kill_switch)),
+                    Item("登入時自動啟動", self._post(self.toggle_autostart),
+                         checked=lambda _item: control.autostart_enabled()),
                 )),
                 Menu.SEPARATOR,
                 Item("重新整理", self._post(self.refresh)),
@@ -335,7 +476,10 @@ def main(argv=None) -> int:
     if acquire_single_instance() is None:
         print("Stock Lab 系統匣已經在執行。")
         return 0
-    app = TrayApp(args.root.resolve())
+    root = args.root.resolve()
+    # 登入時由 Run 機碼啟動，工作目錄不是專案根目錄，而日誌（log/）是相對路徑
+    os.chdir(root)
+    app = TrayApp(root)
     if args.show:
         app.actions.put(app.show_window)
     return app.run()

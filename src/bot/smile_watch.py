@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from bot import watch_control
 from bot.smile_curve import SmileCurveEngine, SmileLot
 from bot.trade_cost import buy_cash_required
 from bot.utils import configure_utf8_stdio, get_logger, now_tw
@@ -353,9 +354,22 @@ def read_other_holdings(root: Path) -> dict:
         return {}
 
 
-def make_notify_all(senders: list, logger=None) -> Callable[[str], None]:
-    """逐一送出；任何一個通道（例如 Telegram）出錯都不影響其他通道（例如本機通知）。"""
+def make_notify_all(senders: list, logger=None,
+                    paused: Optional[Callable[[], bool]] = None) -> Callable[[str], None]:
+    """逐一送出；任何一個通道（例如 Telegram）出錯都不影響其他通道（例如本機通知）。
+
+    paused 回傳 True（系統匣暫停通知）時一個通道都不送，只在日誌留一筆。提醒紀錄 alerts.jsonl
+    與狀態檔照常寫，所以暫停期間的訊號恢復後不會補發（已知取捨）。paused 自己出錯當成沒暫停。
+    """
     def notify_all(text: str) -> None:
+        try:
+            is_paused = bool(paused()) if paused else False
+        except Exception:  # noqa: BLE001 - 控制檔問題不能讓提醒停掉
+            is_paused = False
+        if is_paused:
+            if logger:
+                logger.warning("盯盤通知暫停中，未送出：%s", text.replace("\n", "｜"))
+            return
         for send in senders:
             try:
                 send(text)
@@ -570,6 +584,11 @@ def main(argv=None) -> int:
     from bot.notifier import TelegramNotifier
 
     logger = get_logger("smile-watch")
+    root = Path.cwd()
+    if not args.once and watch_control.watch_paused(root):
+        # 要在登入券商之前檢查：排程器每分鐘會再啟動，不能每次都登入
+        logger.info("盯盤已由系統匣暫停，結束")
+        return 0
     if args.config:
         targets = load_targets(Path(args.config))
         if not targets:
@@ -616,7 +635,9 @@ def main(argv=None) -> int:
     discord = DiscordNotifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger)
     senders = [n.send for n in (notifier, local, discord) if n.enabled]
 
-    notify_all = make_notify_all(senders, logger)
+    notify_all = make_notify_all(
+        senders, logger,
+        paused=lambda: watch_control.notify_paused_until(root, now_tw()) is not None)
     gap_pct = load_open_gap_pct(Path(args.config)) if args.config else DEFAULT_OPEN_GAP_PCT
     target_symbols = [t.symbol for t in targets]
 
@@ -650,6 +671,9 @@ def main(argv=None) -> int:
     last_logged = float("-inf")
     while True:
         now = now_tw()
+        if not args.once and watch_control.watch_paused(root):
+            logger.info("盯盤已由系統匣暫停，結束")
+            return 0
         if not args.once and now.time() >= dt.time(13, 30):
             logger.info("收盤，結束盯盤")
             return 0
