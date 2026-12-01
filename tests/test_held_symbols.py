@@ -2,7 +2,7 @@
 import json
 from types import SimpleNamespace
 
-from bot import active_etf, daily_collection, portfolio, smile_watch
+from bot import active_etf, broker_query, daily_collection, smile_watch
 from bot.held_symbols import load_held_symbols, load_seen, record_held, seen_path
 
 
@@ -50,8 +50,8 @@ def test_smile_watch_records_every_broker_position(tmp_path, monkeypatch):
     positions = [SimpleNamespace(symbol="1514", qty=5, avg_price=82.12),
                  SimpleNamespace(symbol="2603", qty=0.5, avg_price=200.0),  # 零股、不在盯盤名單
                  SimpleNamespace(symbol="2330", qty=0, avg_price=0.0)]
-    monkeypatch.setattr(portfolio, "fetch_shioaji_positions",
-                        lambda settings: SimpleNamespace(error="", positions=positions))
+    monkeypatch.setattr(broker_query, "fetch_positions_isolated",
+                        lambda settings, **kwargs: SimpleNamespace(error="", positions=positions))
     settings = SimpleNamespace(model_copy=lambda update: SimpleNamespace(**update))
     found = smile_watch.fetch_real_holdings(settings, ["1514"])
     assert found == {"1514": smile_watch.Holding("1514", 5, 82.12)}
@@ -68,7 +68,7 @@ def test_smile_watch_writes_all_holdings_snapshot(tmp_path, monkeypatch):
     settings = SimpleNamespace(model_copy=lambda update: SimpleNamespace(**update))
     path = tmp_path / "data" / "smile_watch" / "holdings.json"
 
-    monkeypatch.setattr(portfolio, "fetch_shioaji_positions", lambda settings: SimpleNamespace(
+    monkeypatch.setattr(broker_query, "fetch_positions_isolated", lambda settings, **kwargs: SimpleNamespace(
         error="", asof="2026-11-20T13:00:00+08:00", positions=common, share_positions=shares))
     smile_watch.fetch_real_holdings(settings, ["1514"])
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -76,7 +76,7 @@ def test_smile_watch_writes_all_holdings_snapshot(tmp_path, monkeypatch):
     assert [(h["symbol"], h["shares"]) for h in data["holdings"]] == [("1514", 5000.0), ("2603", 300.0)]
 
     # 以股為單位的查詢沒有結果時，用整張的結果換算
-    monkeypatch.setattr(portfolio, "fetch_shioaji_positions", lambda settings: SimpleNamespace(
+    monkeypatch.setattr(broker_query, "fetch_positions_isolated", lambda settings, **kwargs: SimpleNamespace(
         error="", asof="2026-11-20T13:30:00+08:00", positions=common, share_positions=[]))
     smile_watch.fetch_real_holdings(settings, ["1514"])
     data = json.loads(path.read_text(encoding="utf-8"))
