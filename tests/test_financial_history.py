@@ -219,9 +219,12 @@ def test_main_symbols_file_and_allow_missing_are_passed_through(tmp_path, monkey
 
     def fake(root, symbols, start, end, **kw):
         seen.update(symbols=symbols, allow_missing=kw['allow_missing'])
+        seen['keep'] = kw['keep_existing']
         out = {'monthly': [], 'quarterly': [], 'errors': [], 'complete': True}
         if kw['allow_missing']:
             out['missing'] = [{'symbol': '2845'}]
+        if kw['keep_existing']:
+            out['kept'] = []
         return out
 
     monkeypatch.setattr(fh, 'backfill_history', fake)
@@ -229,11 +232,53 @@ def test_main_symbols_file_and_allow_missing_are_passed_through(tmp_path, monkey
     path.write_text('2002\n2845\n', encoding='utf-8')
     out = tmp_path / 'out.json'
     assert fh.main(['--root', str(tmp_path), '--symbols-file', str(path), '--start', '2025-01',
-                    '--end', '2025-01', '--output', str(out), '--allow-missing']) == 0
-    assert seen == {'symbols': ['2002', '2845'], 'allow_missing': True}
+                    '--end', '2025-01', '--output', str(out), '--allow-missing', '--keep-existing']) == 0
+    assert seen == {'symbols': ['2002', '2845'], 'allow_missing': True, 'keep': True}
     assert fh.main(['--root', str(tmp_path), '--symbols', '2330', '--start', '2025-01',
                     '--end', '2025-01', '--output', str(out)]) == 0
-    assert seen == {'symbols': ['2330'], 'allow_missing': False}
+    assert seen == {'symbols': ['2330'], 'allow_missing': False, 'keep': False}
     with pytest.raises(SystemExit):
         fh.main(['--root', str(tmp_path), '--symbols', '2330', '--symbols-file', str(path),
                  '--start', '2025-01', '--end', '2025-01', '--output', str(out)])
+
+
+# --- #60：keep_existing 不覆蓋既有資料 ---
+import json as _json
+
+from bot.stock_db import MonthlyRevenue as DbMonthlyRevenue
+
+
+def _seed_existing(root):
+    with SourceRegistry(root) as registry:
+        registry.db.upsert_monthly_revenue(DbMonthlyRevenue(
+            symbol='2330', year_month='2025-01', revenue=55.0, source_url='old', retrieved_at='2025-02-10'))
+        before = registry.db.conn.execute(
+            "SELECT * FROM monthly_revenue WHERE symbol='2330' AND year_month='2025-01'").fetchone()
+    path = root / 'data/fundamentals/2330/monthly_revenue.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_json.dumps([{'year': 2025, 'month': 1, 'revenue': 55.0}]), encoding='utf-8')
+    return tuple(before), path
+
+
+def _row(root):
+    with SourceRegistry(root) as registry:
+        return tuple(registry.db.conn.execute(
+            "SELECT * FROM monthly_revenue WHERE symbol='2330' AND year_month='2025-01'").fetchone())
+
+
+def test_keep_existing_leaves_existing_rows_and_files_untouched(tmp_path):
+    before, path = _seed_existing(tmp_path)
+    result = _backfill(tmp_path, _MonthSession(), allow_missing=True, keep_existing=True)
+    assert _row(tmp_path) == before
+    assert _json.loads(path.read_text(encoding='utf-8')) == [{'year': 2025, 'month': 1, 'revenue': 55.0}]
+    assert result['kept'] == [{'domain': 'monthly', 'symbol': '2330', 'period': '2025-01'}]
+    assert result['monthly'] == [] and result['complete'] is True
+    # 已有的期別不算缺
+    assert [m['symbol'] for m in result['missing']] == ['2303']
+
+
+def test_default_still_rewrites_existing_rows(tmp_path):
+    before, _ = _seed_existing(tmp_path)
+    result = _backfill(tmp_path, _MonthSession(), allow_missing=True)
+    assert _row(tmp_path) != before and 'kept' not in result
+    assert [m['symbol'] for m in result['monthly']] == ['2330']

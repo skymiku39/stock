@@ -174,10 +174,12 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 **歷史月營收與季報回補**（`bot.financial_history`）從 MOPS 的全市場檔回補指定期間；已登錄的原始檔
 直接重用，不會重複下載。代號可用 `--symbols 2002,2845` 或 `--symbols-file`（`data/lowprice_universe/latest.json`
 取所有列，或純文字一行一個代號）。`--allow-missing` 把「該公司該期沒有資料」（上市前、下市後）
-記在輸出的 `missing`，不算進 `errors`，結束碼只反映請求與解析有沒有失敗：
+記在輸出的 `missing`，不算進 `errors`，結束碼只反映請求與解析有沒有失敗。`--keep-existing` 讓資料庫
+已有的公司期別保持原樣（記在 `kept`，`data/fundamentals` 既有期別也不動），只補缺的；不加時會用歷史檔的值
+重寫既有列：
 
 ```powershell
-.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --output work\lowprice-financial-backfill\result-real.json
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --keep-existing --output work\lowprice-financial-backfill\result-real.json
 ```
 
 寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，

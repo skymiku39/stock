@@ -177,9 +177,12 @@ def _fetch(registry, session, source, period, url, metadata, parser, *, refresh=
 
 def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                      markets=('sii', 'otc'), refresh=False, session=None, progress=None, quarterly_end=None,
-                     delay_seconds=0.0, retries=0, sleep=None, allow_missing=False):
+                     delay_seconds=0.0, retries=0, sleep=None, allow_missing=False, keep_existing=False):
     """allow_missing=True：某公司某期沒有資料（上市前、下市後）記在 result['missing']，不算錯誤；
-    complete 只看請求與解析有沒有失敗。預設維持原行為（缺的期別算 errors）。"""
+    complete 只看請求與解析有沒有失敗。預設維持原行為（缺的期別算 errors）。
+
+    keep_existing=True：資料庫已有的 (公司, 期別) 不重寫（monthly_revenue、quarterly_report、
+    data/fundamentals 的既有期別都保持原樣），記在 result['kept']；只補缺的期別。"""
     from bot.monthly_revenue_research import materialize_monthly_revenue_slice
     from bot.quarterly_research import materialize_quarterly_slice
     root = Path(root)
@@ -193,6 +196,12 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
     result = {'symbols': sorted(targets), 'start': start, 'end': end, 'monthly': [], 'quarterly': [], 'errors': []}
     histories = {symbol: {'monthly': {}, 'quarterly': {}} for symbol in targets}
     with SourceRegistry(root) as registry:
+        existing = {'monthly': set(), 'quarterly': set()}
+        if keep_existing:
+            result['kept'] = []
+            for domain, sql in (('monthly', 'SELECT symbol, year_month FROM monthly_revenue'),
+                                ('quarterly', 'SELECT symbol, period FROM quarterly_report')):
+                existing[domain] = {(s, p) for s, p in registry.db.conn.execute(sql) if s in targets}
         for year, month in periods:
             period = f'{year:04d}-{month:02d}'
             for market in markets:
@@ -210,6 +219,10 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                     parsed_rows = [_parse_one_revenue(row) for row in rows]
                     for parsed in parsed_rows:
                         if parsed.ticker not in targets:
+                            continue
+                        if (parsed.ticker, period) in existing['monthly']:
+                            histories[parsed.ticker]['monthly'][period] = asdict(parsed)
+                            result['kept'].append({'domain': 'monthly', 'symbol': parsed.ticker, 'period': period})
                             continue
                         item = materialize_monthly_revenue_slice(
                             root=root, db=registry.db, source_document_id=document.document_id,
@@ -250,6 +263,9 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                         if parsed is None:
                             raise ValueError('invalid historical quarterly company row')
                         histories[symbol]['quarterly'][period] = parsed
+                        if (symbol, period) in existing['quarterly']:
+                            result['kept'].append({'domain': 'quarterly', 'symbol': symbol, 'period': period})
+                            continue
                         # Canonical facts preserve the source's YTD basis. Snapshot code can
                         # derive single-quarter deltas separately from the complete raw history.
                         item = _decumulate_quarterlies(symbol, [parsed])[0]
@@ -275,8 +291,13 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
             path = root / 'data/fundamentals' / symbol / filename
             previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
             merged = {key(row): row for row in previous}
-            merged.update(history[domain])
-            if history[domain]:
+            if keep_existing:
+                added = {k: v for k, v in history[domain].items() if k not in merged}
+                merged.update(added)
+            else:
+                added = history[domain]
+                merged.update(added)
+            if added:
                 atomic_json(path, [merged[k] for k in sorted(merged)])
     gaps = result.setdefault('missing', []) if allow_missing else result['errors']
     for symbol in sorted(targets):
@@ -323,6 +344,8 @@ def main(argv=None):
     parser.add_argument('--start', required=True)
     parser.add_argument('--end', required=True)
     parser.add_argument('--refresh', action='store_true')
+    parser.add_argument('--keep-existing', action='store_true',
+                        help='Do not rewrite company periods already in the database; only fill gaps')
     parser.add_argument('--quarterly-end', help='Explicit last required quarterly period, e.g. 2026Q2')
     parser.add_argument('--delay-seconds', type=float, default=3.0)
     parser.add_argument('--retries', type=int, default=3)
@@ -335,12 +358,14 @@ def main(argv=None):
                               refresh=args.refresh, quarterly_end=args.quarterly_end,
                               delay_seconds=args.delay_seconds, retries=args.retries,
                               progress=lambda row: print(json.dumps(row), flush=True),
-                              allow_missing=args.allow_missing)
+                              allow_missing=args.allow_missing, keep_existing=args.keep_existing)
     atomic_json(args.output, result)
     summary = {'complete': result['complete'], 'monthly': len(result['monthly']),
                'quarterly': len(result['quarterly']), 'errors': result['errors']}
     if args.allow_missing:
         summary['missing'] = len(result['missing'])
+    if args.keep_existing:
+        summary['kept'] = len(result['kept'])
     print(json.dumps(summary, ensure_ascii=False))
     return 0 if result['complete'] else 2
 
