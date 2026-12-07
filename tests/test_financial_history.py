@@ -158,3 +158,82 @@ def test_fetch_reuse_raw_does_not_sleep(tmp_path):
         session = _Session()
         document, rows = _call(registry, session, sleeps, delay_seconds=2.0, retries=3)
         assert rows == _CSV and session.calls == 0 and sleeps == []
+
+
+# --- #60：--symbols-file 與 --allow-missing ---
+from bot import financial_history as fh
+
+_JAN = '公司代號,資料年月,營業收入-當月營收,營業收入-去年當月營收\n2330,114/1,100,90\n'.encode('utf-8')
+
+
+class _MonthSession:
+    def __init__(self, status=200):
+        self.status = status
+
+    def get(self, url, timeout=None):
+        return _Resp(self.status, _JAN)
+
+
+def _backfill(tmp_path, session, **kw):
+    return fh.backfill_history(tmp_path, ['2330', '2303'], '2025-01', '2025-01', markets=('sii',),
+                               session=session, sleep=lambda s: None, **kw)
+
+
+def test_without_allow_missing_missing_company_is_an_error(tmp_path):
+    result = _backfill(tmp_path, _MonthSession())
+    assert [m['symbol'] for m in result['monthly']] == ['2330']
+    assert result['errors'] == [{'domain': 'monthly', 'symbol': '2303', 'period': '2025-01',
+                                 'error': 'missing company data'}]
+    assert result['complete'] is False and 'missing' not in result
+
+
+def test_allow_missing_records_gaps_separately(tmp_path):
+    result = _backfill(tmp_path, _MonthSession(), allow_missing=True)
+    assert result['errors'] == [] and result['complete'] is True
+    assert result['missing'] == [{'domain': 'monthly', 'symbol': '2303', 'period': '2025-01',
+                                  'error': 'missing company data'}]
+
+
+def test_allow_missing_still_fails_on_request_errors(tmp_path):
+    result = _backfill(tmp_path, _MonthSession(status=404), allow_missing=True)
+    assert result['complete'] is False
+    assert [e['market'] for e in result['errors']] == ['sii']
+    assert {m['symbol'] for m in result['missing']} == {'2330', '2303'}
+
+
+def test_symbols_file_reads_lowprice_universe_json_all_rows(tmp_path):
+    path = tmp_path / 'latest.json'
+    path.write_text(json.dumps({'rows': [{'symbol': '2002', 'liquidity_pass': True},
+                                         {'symbol': '2845', 'liquidity_pass': False}]}), encoding='utf-8')
+    assert fh.load_symbols_file(path) == ['2002', '2845']
+
+
+def test_symbols_file_reads_plain_text(tmp_path):
+    path = tmp_path / 'symbols.txt'
+    path.write_text('\ufeff2002\n\n2845  # 遠東銀\n2002\n', encoding='utf-8')
+    assert fh.load_symbols_file(path) == ['2002', '2845']
+
+
+def test_main_symbols_file_and_allow_missing_are_passed_through(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(root, symbols, start, end, **kw):
+        seen.update(symbols=symbols, allow_missing=kw['allow_missing'])
+        out = {'monthly': [], 'quarterly': [], 'errors': [], 'complete': True}
+        if kw['allow_missing']:
+            out['missing'] = [{'symbol': '2845'}]
+        return out
+
+    monkeypatch.setattr(fh, 'backfill_history', fake)
+    path = tmp_path / 'symbols.txt'
+    path.write_text('2002\n2845\n', encoding='utf-8')
+    out = tmp_path / 'out.json'
+    assert fh.main(['--root', str(tmp_path), '--symbols-file', str(path), '--start', '2025-01',
+                    '--end', '2025-01', '--output', str(out), '--allow-missing']) == 0
+    assert seen == {'symbols': ['2002', '2845'], 'allow_missing': True}
+    assert fh.main(['--root', str(tmp_path), '--symbols', '2330', '--start', '2025-01',
+                    '--end', '2025-01', '--output', str(out)]) == 0
+    assert seen == {'symbols': ['2330'], 'allow_missing': False}
+    with pytest.raises(SystemExit):
+        fh.main(['--root', str(tmp_path), '--symbols', '2330', '--symbols-file', str(path),
+                 '--start', '2025-01', '--end', '2025-01', '--output', str(out)])

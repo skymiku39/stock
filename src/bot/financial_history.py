@@ -177,7 +177,9 @@ def _fetch(registry, session, source, period, url, metadata, parser, *, refresh=
 
 def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                      markets=('sii', 'otc'), refresh=False, session=None, progress=None, quarterly_end=None,
-                     delay_seconds=0.0, retries=0, sleep=None):
+                     delay_seconds=0.0, retries=0, sleep=None, allow_missing=False):
+    """allow_missing=True：某公司某期沒有資料（上市前、下市後）記在 result['missing']，不算錯誤；
+    complete 只看請求與解析有沒有失敗。預設維持原行為（缺的期別算 errors）。"""
     from bot.monthly_revenue_research import materialize_monthly_revenue_slice
     from bot.quarterly_research import materialize_quarterly_slice
     root = Path(root)
@@ -276,17 +278,37 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
             merged.update(history[domain])
             if history[domain]:
                 atomic_json(path, [merged[k] for k in sorted(merged)])
+    gaps = result.setdefault('missing', []) if allow_missing else result['errors']
     for symbol in sorted(targets):
         for year, month in periods:
             period = f'{year:04d}-{month:02d}'
             if period not in histories[symbol]['monthly']:
-                result['errors'].append({'domain': 'monthly', 'symbol': symbol, 'period': period, 'error': 'missing company data'})
+                gaps.append({'domain': 'monthly', 'symbol': symbol, 'period': period, 'error': 'missing company data'})
         for year, quarter in quarters:
             period = f'{year}Q{quarter}'
             if period not in histories[symbol]['quarterly']:
-                result['errors'].append({'domain': 'quarterly', 'symbol': symbol, 'period': period, 'error': 'missing company data'})
+                gaps.append({'domain': 'quarterly', 'symbol': symbol, 'period': period, 'error': 'missing company data'})
     result['complete'] = not result['errors']
     return result
+
+
+def load_symbols_file(path: Path) -> list[str]:
+    """JSON（lowprice_universe 的輸出，取 rows 的所有代號，不只通過流動性的）或純文字一行一個代號。"""
+    text = Path(path).read_text(encoding='utf-8-sig')
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        symbols = [str(row['symbol']).strip() for row in data.get('rows') or []]
+    elif isinstance(data, list):
+        symbols = [str(row.get('symbol') if isinstance(row, dict) else row).strip() for row in data]
+    else:
+        symbols = [line.split('#', 1)[0].strip() for line in text.splitlines()]
+    symbols = list(dict.fromkeys(s for s in symbols if s))
+    if not symbols:
+        raise ValueError(f'no symbols in {path}')
+    return symbols
 
 
 def main(argv=None):
@@ -294,7 +316,10 @@ def main(argv=None):
     configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path.cwd())
-    parser.add_argument('--symbols', required=True)
+    chosen = parser.add_mutually_exclusive_group(required=True)
+    chosen.add_argument('--symbols', help='Comma-separated company symbols')
+    chosen.add_argument('--symbols-file', type=Path,
+                        help='data/lowprice_universe/latest.json (all rows) or a text file with one symbol per line')
     parser.add_argument('--start', required=True)
     parser.add_argument('--end', required=True)
     parser.add_argument('--refresh', action='store_true')
@@ -302,14 +327,21 @@ def main(argv=None):
     parser.add_argument('--delay-seconds', type=float, default=3.0)
     parser.add_argument('--retries', type=int, default=3)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--allow-missing', action='store_true',
+                        help='Record company periods without data (before listing, after delisting) in missing, not errors')
     args = parser.parse_args(argv)
-    result = backfill_history(args.root.resolve(), args.symbols.split(','), args.start, args.end,
+    symbols = load_symbols_file(args.symbols_file) if args.symbols_file else args.symbols.split(',')
+    result = backfill_history(args.root.resolve(), symbols, args.start, args.end,
                               refresh=args.refresh, quarterly_end=args.quarterly_end,
                               delay_seconds=args.delay_seconds, retries=args.retries,
-                              progress=lambda row: print(json.dumps(row), flush=True))
+                              progress=lambda row: print(json.dumps(row), flush=True),
+                              allow_missing=args.allow_missing)
     atomic_json(args.output, result)
-    print(json.dumps({'complete': result['complete'], 'monthly': len(result['monthly']),
-                      'quarterly': len(result['quarterly']), 'errors': result['errors']}, ensure_ascii=False))
+    summary = {'complete': result['complete'], 'monthly': len(result['monthly']),
+               'quarterly': len(result['quarterly']), 'errors': result['errors']}
+    if args.allow_missing:
+        summary['missing'] = len(result['missing'])
+    print(json.dumps(summary, ensure_ascii=False))
     return 0 if result['complete'] else 2
 
 
