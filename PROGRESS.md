@@ -117,6 +117,11 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-08 #63 注意股與處置股（分支 `feat/63-trading-alerts`）**：
+  - 新表 `trading_attention`（鍵：市場、代號、公告日、注意交易資訊）、`trading_disposal`（鍵：市場、代號、公布日、處置起迄）、`trading_status_snapshots`（變更交易、暫停交易、上櫃管理股等，只有當下）。新模組 `bot.trading_alerts`；每日收集新增 `trading_alerts` 步驟（最近 14 天＋當天快照）；`data_freshness` 加「注意股／處置股」；`validate_sources` 加 `check_trading_alerts`。為什麼收 14 天：每日收集在隔天凌晨跑，重疊收可以補上漏收的日子，已有的列不會重寫。
+  - 實際回補 2026-06-01～12-08：上市注意 3,055、上市處置 280、上櫃注意 3,097、上櫃處置 476 筆，重收新增 0；12-08 交易狀態快照 61 列。
+  - 核對：上市 OpenAPI 處置快照（另一個端點）10 筆全部找得到，名稱、公布日、處置起迄、處置措施都相同；OpenAPI 的 `NumberOfAnnouncement` 全是 1，和網頁的「累計」意思不同，不比。OpenAPI 注意股快照當時是空的。
+  - 770 檔低價股近 183 天（06-09～12-08）：被列注意股 176 檔（天數 1～2：98、3～5：48、6～10：25、11～20：4、21 以上：1）；有處置 50 檔（1 次 31、2～3 次 17、4 次以上 2）。輸出 `data/lowprice_universe/trading_alerts_report.json`。
 - **2026-12-08 #62 集保戶股權分散表（分支 `feat/62-shareholding`）**：
   - 新表 `shareholding_distribution`（代號、資料日期、分級 1～17、人數、股數、占比＋來源欄位），新模組 `bot.shareholding`。原始 CSV 登錄為 `tdcc_shareholding`。每日收集新增 `shareholding` 步驟（一天一次，同一週不重寫）；`data_freshness` 加「集保股權分散表」（9 天 warn、16 天 fail）；`validate_sources` 加 `check_shareholding`（讀資料庫最新一週，不連網）。
   - 為什麼不加進 `canonical_audit` 的表清單：那份清單也是雲端同步的範圍，每週會多推約 7 萬列到雲端；改在收集時嚴格檢查（表頭、日期、每檔 17 級、合計），並保留來源連結與讀回檢查。

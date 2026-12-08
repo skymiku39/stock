@@ -189,6 +189,15 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   （`avg_volume`、`not_traded_every_day`、`insufficient_sessions`）。某天沒有該檔的行情算成交量 0。
 - 上櫃日報的成交量不含盤後定價，比資料庫的上櫃成交量少一些，門檻對上櫃略偏嚴格。
 
+**注意股與處置股**（#63）每日收集會自動收最近 14 天與當天的交易狀態快照。回補區間、輸出名單分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --start 2026-06-01 --end 2026-12-08
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe	rading_alerts_report.json
+```
+
+查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
+
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
 
