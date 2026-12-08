@@ -31,6 +31,8 @@ OUTPUT_REL = "data/price_crosscheck"
 PRICE_TOLERANCE = 0.005
 TPEX_VOLUME_TOLERANCE = 0.03
 MIN_QUOTES = 300          # 少於這個數量視為尚未公布或回應異常，不快取、不核對
+# 上市成交量約 14:45 後才含盤後零股（#73 實測 14:44 仍缺、14:47 已含）；收盤當天這之前抓的只用不存
+FINAL_AFTER = dt.time(15, 0)
 MAX_LISTED = 50
 
 
@@ -64,9 +66,18 @@ def parse_tpex_quotes(payload: dict) -> Dict[str, dict]:
     return _parse(payload, "tpex", "代號", ("開盤", "最高", "最低", "收盤", "成交股數"))
 
 
-def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict] = fetch_json) -> Dict[str, dict]:
-    """兩個市場的單日行情；原始回應只有在內容完整時才存檔（避免把「尚未公布」的空回應當成結果）。"""
+def is_final(day: dt.date, now: Optional[dt.datetime] = None) -> bool:
+    """day 的全市場與逐檔日 K 是否已是最終值：之前的日子都是；當天要到 FINAL_AFTER 之後。"""
+    now = now or now_tw()
+    return day < now.date() or (day == now.date() and now.time() >= FINAL_AFTER)
+
+
+def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict] = fetch_json,
+                       now: Optional[dt.datetime] = None) -> Dict[str, dict]:
+    """兩個市場的單日行情；原始回應只有在內容完整、而且已是最終值時才存檔
+    （避免把「尚未公布」的空回應或收盤當天還沒含零股的版本當成結果）。"""
     cache = Path(root) / CACHE_REL
+    final = is_final(day, now)
     quotes: Dict[str, dict] = {}
     for market, url, parser in (
         ("twse", TWSE_URL.format(ymd=day.strftime("%Y%m%d")), parse_twse_quotes),
@@ -80,7 +91,7 @@ def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict]
         parsed = parser(payload)
         if len(parsed) < MIN_QUOTES:
             raise ValueError(f"{market} 全市場行情只有 {len(parsed)} 檔，可能尚未公布")
-        if not path.exists():
+        if not path.exists() and final:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         quotes.update(parsed)

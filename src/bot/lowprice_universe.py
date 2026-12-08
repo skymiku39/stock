@@ -131,8 +131,11 @@ def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
         seen.clear()
         try:
             load_market_quotes(root, day, fetcher=counted)
-            have.add(day)
-            fetched.append(day.isoformat())
+            if all((cache / f"{m}-{day.isoformat()}.json").exists() for m, _, _ in _MARKETS):
+                have.add(day)
+                fetched.append(day.isoformat())
+            else:   # 收盤當天 15:00 前：不是最終值，沒有存檔（#73）
+                incomplete.append(day.isoformat())
         except ValueError:
             last_url, last_payload = seen[-1] if seen else ("", {})
             if seen and _quote_count(last_url, last_payload) == 0 and (today - day).days >= HOLIDAY_GRACE_DAYS:
