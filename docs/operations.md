@@ -189,6 +189,20 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   （`avg_volume`、`not_traded_every_day`、`insufficient_sessions`）。某天沒有該檔的行情算成交量 0。
 - 上櫃日報的成交量不含盤後定價，比資料庫的上櫃成交量少一些，門檻對上櫃略偏嚴格。
 
+**歷史月營收與季報回補**（`bot.financial_history`）從 MOPS 的全市場檔回補指定期間；已登錄的原始檔
+直接重用，不會重複下載。代號可用 `--symbols 2002,2845` 或 `--symbols-file`（`data/lowprice_universe/latest.json`
+取所有列，或純文字一行一個代號）。`--allow-missing` 把「該公司該期沒有資料」（上市前、下市後）
+記在輸出的 `missing`，不算進 `errors`，結束碼只反映請求與解析有沒有失敗。`--keep-existing` 讓資料庫
+已有的公司期別保持原樣（記在 `kept`，`data/fundamentals` 既有期別也不動），只補缺的；不加時會用歷史檔的值
+重寫既有列：
+
+```powershell
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --keep-existing --output work\lowprice-financial-backfill\result-real.json
+```
+
+寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，
+寫回前要確認雲端備份是新的。
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
 `src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
