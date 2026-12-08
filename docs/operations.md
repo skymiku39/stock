@@ -171,6 +171,24 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 結束碼 0 全部一致、1 名單內有標的尚未入庫或全市場日報沒有該代號、2 有價格不符。
 結果在 `data/price_crosscheck/<日期>.json`。
 
+**低價股流動性名單**（#59）用同一份全市場日報快取，列出收盤低於 30 元的普通股，並標出
+是否通過流動性門檻（20 日均量 ≥ 1,000 張，且 20 天每天都有成交）。不寫資料庫，也還沒加進排程器，
+要手動執行：
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_universe --root C:\skymiku\stock
+```
+
+- 預設日期是資料庫日 K 的最新日期，可用 `--date YYYY-MM-DD` 指定；該日必須已在快取裡。
+- 會先把 `data/cache/market_daily/` 往回補到 `--sessions`（預設 60）個交易日：每次請求間隔 3 秒，
+  單次最多 `--max-requests`（預設 60）次，沒補完下次接續；往回最多走 150 個日曆天。
+  休市日記在 `data/lowprice_universe/non_trading_days.json`，之後不再問。`--no-fetch` 只用現有快取。
+- 門檻可調：`--max-price`、`--min-avg-lots`、`--window`。
+- 輸出 `data/lowprice_universe/<日期>.json` 與 `latest.json`：參數、使用的交易日、各關檔數，以及每檔的
+  收盤價、20 日均量、20 日最低量、20 日均成交值、有成交的天數、沒通過的原因
+  （`avg_volume`、`not_traded_every_day`、`insufficient_sessions`）。某天沒有該檔的行情算成交量 0。
+- 上櫃日報的成交量不含盤後定價，比資料庫的上櫃成交量少一些，門檻對上櫃略偏嚴格。
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
 `src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
