@@ -10,6 +10,9 @@ price_history 是未還原價格。除權息日的跳空不是真實下跌，回
 - cash_dividend：TPEx 直接提供；TWSE 只有「權值＋息值」，僅在 kind 為「息」時等於現金股利，
   「權息」時無法拆分，存 NULL。
 - stock_per_1000：每仟股無償配股數（僅 TPEx 提供）。
+
+#61：低價股名單的歷年現金股利也從這張表來（`--start/--end` 一次查一段區間，每個市場一次請求）。
+「有沒有配現金」：kind 為「息」或「權息」就算有配，「權」算沒配；年度用除息日的年份。
 """
 from __future__ import annotations
 
@@ -133,6 +136,37 @@ def parse_tpex(payload: dict, *, url: str = "", retrieved_at: str = "") -> List[
     return [r for r in rows if r["ex_date"] and r["symbol"]]
 
 
+def fetch_range(
+    start: dt.date,
+    end: dt.date,
+    *,
+    session: Optional[requests.Session] = None,
+    fetcher=fetch_json,
+    now: Optional[str] = None,
+    registry=None,
+) -> List[dict]:
+    """一次查一段區間（上市、上櫃各一次請求）；有 registry 時把兩份原始回應登錄為來源文件。"""
+    import json
+
+    stamp = now or dt.datetime.now().isoformat(timespec="seconds")
+    as_of = f"{start.isoformat()}~{end.isoformat()}"
+    rows: List[dict] = []
+    for source, url, parser in (
+        ("twse_ex_rights", TWSE_URL.format(start=start.strftime("%Y%m%d"), end=end.strftime("%Y%m%d")), parse_twse),
+        ("tpex_ex_rights", TPEX_URL.format(start=start.strftime("%Y/%m/%d"), end=end.strftime("%Y/%m/%d")), parse_tpex),
+    ):
+        payload = fetcher(url, session=session)
+        parsed = parser(payload, url=url, retrieved_at=stamp)   # 欄位不符直接丟例外，不保存
+        if registry is not None:
+            # 資料列靠 source_url 與 retrieved_at 對回這份原始回應（不改 ex_rights_events 的結構）
+            registry.capture_document(
+                source, json.dumps(payload, ensure_ascii=False), source_url=url, source_ref=as_of,
+                title=f"{source} {as_of}", kind="http_response", suffix="json", mime_type="application/json",
+                as_of=as_of, retrieved_at=stamp, metadata={"rows": len(parsed)})
+        rows += parsed
+    return rows
+
+
 def fetch_year(
     year: int,
     *,
@@ -154,12 +188,21 @@ _COLUMNS = (
 )
 
 
-def save_events(db, rows: Iterable[dict]) -> int:
+def save_events(db, rows: Iterable[dict], *, keep_existing: bool = False) -> int:
+    """keep_existing=True：已有的 (symbol, ex_date) 不覆寫（回補用）；回傳實際新增或覆寫的筆數。"""
     data = [tuple(r[c] for c in _COLUMNS) for r in rows]
     if not data:
         return 0
+    verb = "INSERT OR IGNORE" if keep_existing else "INSERT OR REPLACE"
+    if keep_existing:
+        with db.transaction(immediate=True) as c:
+            before = c.execute("SELECT COUNT(*) FROM ex_rights_events").fetchone()[0]
+            c.executemany(
+                f"{verb} INTO ex_rights_events ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' for _ in _COLUMNS)})",
+                data)
+            return c.execute("SELECT COUNT(*) FROM ex_rights_events").fetchone()[0] - before
     sql = (
-        f"INSERT OR REPLACE INTO ex_rights_events ({', '.join(_COLUMNS)}) "
+        f"{verb} INTO ex_rights_events ({', '.join(_COLUMNS)}) "
         f"VALUES ({', '.join('?' for _ in _COLUMNS)})"
     )
     with db.transaction(immediate=True) as c:
@@ -178,6 +221,39 @@ def load_events(db, symbol: str, *, start: str = "", end: str = "") -> List[dict
         args.append(end)
     cur = db.conn.execute(sql + " ORDER BY ex_date", args)
     return [dict(row) for row in cur.fetchall()]
+
+
+CASH_KINDS = {"息", "權息"}
+
+
+def cash_dividend_years(db, symbols: Iterable[str], start_year: int, end_year: int) -> dict:
+    """每檔每年（除息日年份）有沒有配現金股利與每股現金合計。
+
+    回傳 {symbol: {year: {"paid": bool, "cash": float|None, "events": int}}}；沒有事件的年度 paid=False。
+    cash：該年「息」「權息」列的現金合計；有任何一列金額未知（上市「權息」）就是 None。
+    """
+    wanted = sorted(set(symbols))
+    out = {s: {y: {"paid": False, "cash": 0.0, "events": 0} for y in range(start_year, end_year + 1)}
+           for s in wanted}
+    if not wanted:
+        return out
+    marks = ",".join("?" for _ in wanted)
+    cur = db.conn.execute(
+        f"SELECT symbol, ex_date, kind, cash_dividend FROM ex_rights_events "
+        f"WHERE symbol IN ({marks}) AND ex_date >= ? AND ex_date <= ?",
+        (*wanted, f"{start_year}-01-01", f"{end_year}-12-31"))
+    for symbol, ex_date, kind, cash in cur.fetchall():
+        if kind not in CASH_KINDS:
+            continue
+        cell = out[symbol][int(str(ex_date)[:4])]
+        cell["paid"] = True
+        cell["events"] += 1
+        cell["cash"] = None if cell["cash"] is None or cash is None else round(cell["cash"] + float(cash), 6)
+    for years in out.values():
+        for cell in years.values():
+            if not cell["paid"]:
+                cell["cash"] = 0.0
+    return out
 
 
 def verify_against_price_history(db, symbol: str) -> List[dict]:
@@ -210,11 +286,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--to-year", type=int, default=dt.date.today().year)
     parser.add_argument("--universe", default="config/backtest_universe.json",
                         help="只保存這份清單內的標的；空字串表示全部")
+    parser.add_argument("--symbols-file", type=Path,
+                        help="改用這份清單（例如 data/lowprice_universe/latest.json），取代 --universe")
+    parser.add_argument("--start", help="YYYY-MM-DD；和 --end 一起用時一次查整段區間，並登錄原始回應")
+    parser.add_argument("--end", help="YYYY-MM-DD")
+    parser.add_argument("--keep-existing", action="store_true", help="已有的 (代號, 除權息日) 不覆寫")
+    parser.add_argument("--summary", type=Path,
+                        help="輸出每檔每年有沒有配現金股利（JSON）；年度範圍取 --start/--end 的年份")
+    parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--db", default="", help="資料庫路徑，預設為正式資料庫")
     args = parser.parse_args(argv)
 
-    symbols = set(load_universe(Path(args.universe))) if args.universe else None
-    db = StockDB.open(path=Path(args.db) if args.db else default_db_path(Path.cwd()))
+    if args.symbols_file:
+        from bot.financial_history import load_symbols_file
+        symbols = set(load_symbols_file(args.symbols_file))
+    else:
+        symbols = set(load_universe(Path(args.universe))) if args.universe else None
+    if bool(args.start) != bool(args.end):
+        parser.error("--start 與 --end 要一起給")
+    if args.start:
+        return _run_range(args, symbols)
+    db = StockDB.open(path=Path(args.db) if args.db else default_db_path(args.root))
     try:
         for year in range(args.from_year, args.to_year + 1):
             rows = fetch_year(year)
@@ -223,6 +315,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"{year}: 儲存 {save_events(db, rows)} 筆", flush=True)
     finally:
         db.close()
+    return 0
+
+
+def _run_range(args, symbols) -> int:
+    import json
+
+    from bot.runtime_state import atomic_json
+    from bot.source_registry import SourceRegistry
+    from bot.stock_db import StockDB, default_db_path
+
+    start, end = dt.date.fromisoformat(args.start), dt.date.fromisoformat(args.end)
+    root = args.root.resolve()
+    with SourceRegistry(root) as registry:
+        rows = fetch_range(start, end, registry=registry)
+    fetched = len(rows)
+    if symbols is not None:
+        rows = [r for r in rows if r["symbol"] in symbols]
+    db = StockDB.open(path=Path(args.db) if args.db else default_db_path(root))
+    try:
+        saved = save_events(db, rows, keep_existing=args.keep_existing)
+        keys = {(r["symbol"], r["ex_date"]) for r in rows}
+        stored = sum(1 for k in keys if db.conn.execute(
+            "SELECT 1 FROM ex_rights_events WHERE symbol=? AND ex_date=?", k).fetchone())
+        if stored != len(keys):
+            raise ValueError(f"readback {stored} of {len(keys)} events")
+        result = {"start": args.start, "end": args.end, "fetched": fetched, "matched": len(rows),
+                  "unique_events": len(keys), "saved": saved, "readback": stored}
+        if args.summary:
+            wanted = sorted(symbols) if symbols is not None else sorted({r["symbol"] for r in rows})
+            years = cash_dividend_years(db, wanted, start.year, end.year)
+            listed = dict(db.conn.execute("SELECT symbol, listed_date FROM stock_info").fetchall())
+            atomic_json(args.summary, {"start_year": start.year, "end_year": end.year,
+                                       "symbols": {s: {"listed_date": listed.get(s, ""),
+                                                       "years": {str(y): v for y, v in ys.items()}}
+                                                   for s, ys in years.items()}})
+            result["summary"] = str(args.summary)
+    finally:
+        db.close()
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
