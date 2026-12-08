@@ -17,6 +17,7 @@
 | 估值 (上櫃) | `tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis` | 估值面 (上櫃) | 否 | 本地 cache |
 | **股利分派 (上市)** | `openapi.twse.com.tw/v1/opendata/t187ap45_L` | 現金/股票股利 (依股利年度彙總) | 否 | 舊端點 `t187ap46_L_ex` 已失效；本地 history 累積舊年度 |
 | **股利分派 (上櫃)** | `mopsfin.twse.com.tw/opendata/t187ap45_O.csv` | 股利 (上櫃 CSV) | 否 | 本地 cache |
+| 除權息結果（歷年現金股利） | TWSE `TWT49U`／TPEx `exDailyQ`（`bot.ex_rights`） | 回測除權息調整；低價股「近 5 年配現金股利年數」（#61，除息日年份；「息」「權息」算有配） | 否 | 可指定區間，一次查五年；上市「權息」列拆不出現金金額（存 NULL）。`--start/--end` 回補時原始回應登錄為 `twse_ex_rights`／`tpex_ex_rights`；每日收集更新今年（回測名單＋低價股名單） |
 | 季報 EPS/三率 | `openapi.twse.com.tw/v1/opendata/t187ap06_L_*` (+ TPEx) | EPS、毛利率/營益率/淨利率（只有最新一季，累計值轉單季） | 否 | 本地 cache `data/fundamentals/<ticker>/quarterlies_raw.json` |
 | 歷史月營收／季報（回補） | `mopsov.twse.com.tw/nas/t21/{sii,otc}/t21sc03_{民國年}_{月}.csv`、`mopsov.twse.com.tw/mops/web/ajax_t163sb04`（POST） | 指定期間的月營收與累計損益表 | 否 | `python -m bot.financial_history`；預設每次請求間隔 3 秒、重試 3 次；原始檔留在 `data/raw/*_history_*` |
 | 日 K 線 | TWSE `STOCK_DAY` / TPEx `tradingStock` | 技術面 K 線 | 否 | 本地 SQLite `price_history`；上櫃成交量含盤後定價交易（見 `bot.price_crosscheck`） |

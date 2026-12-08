@@ -194,6 +194,11 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ```powershell
 .venv\Scripts\python.exe -m bot.shareholding --root C:\skymiku\stock --import-cache --report data\lowprice_universe\latest.json --output data\lowprice_universe\shareholding_report.json
+**低價股歷年現金股利**（#61）用除權息結果表一次查一段區間（每個市場一次請求），只存名單內的標的，
+已有的事件不覆寫；`--summary` 輸出每檔每年有沒有配現金股利與每股現金（上市「權息」列為 null）：
+
+```powershell
+.venv\Scripts\python.exe -m bot.ex_rights --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2021-01-01 --end 2025-12-31 --keep-existing --summary data\lowprice_universe\cash_dividend_years.json
 ```
 
 **歷史月營收與季報回補**（`bot.financial_history`）從 MOPS 的全市場檔回補指定期間；已登錄的原始檔

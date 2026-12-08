@@ -226,13 +226,17 @@ def collect_extended_prices(root, symbols, target, previous, *, budget=None, del
 
 
 def collect_ex_rights(root):
-    """更新今年的除權息事件（只存回測名單內的標的，與 `bot.ex_rights` 的預設一致）。
+    """更新今年的除權息事件（只存回測名單與低價股名單內的標的）。
 
     為什麼每天做：回測靠這張表調整除權息跳空；只在回補時抓一次的話，新的除權息日會被當成下跌。
     """
     from bot import ex_rights
     from bot.backtest_universe import load_universe
     symbols = set(load_universe(Path(root) / "config/backtest_universe.json"))
+    lowprice = Path(root) / "data/lowprice_universe/latest.json"
+    if lowprice.exists():   # #61：低價股名單的新除息事件也要收，配息門檻才會跟著更新
+        from bot.financial_history import load_symbols_file
+        symbols |= set(load_symbols_file(lowprice))
     year = now_tw().year
     rows = [r for r in ex_rights.fetch_year(year) if r["symbol"] in symbols]
     db = StockDB.open(root=root)
