@@ -335,6 +335,29 @@ def _shareholding(root: Path, now: dt.datetime) -> Dict[str, Any]:
     return _check(name, status, f"最新一週 {latest}（{age} 天前），{symbols} 檔", latest=latest, age_days=age)
 
 
+def _trading_alerts(root: Path, now: dt.datetime) -> Dict[str, Any]:
+    """注意股、處置股（#63）：交易所幾乎每個交易日都有注意股公告，最新公告日落後太多代表沒在收。"""
+    import sqlite3
+
+    name = "注意股／處置股"
+    path = root / "data/stock.db"
+    if not path.exists():
+        return _check(name, INFO, "找不到 data/stock.db")
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        notice = con.execute("SELECT MAX(notice_date) FROM trading_attention").fetchone()[0]
+        snapshot = con.execute("SELECT MAX(snapshot_date) FROM trading_status_snapshots").fetchone()[0]
+    except sqlite3.OperationalError:
+        notice = snapshot = None
+    finally:
+        con.close()
+    if not notice:
+        return _check(name, WARN, "還沒有資料")
+    # 每日收集在隔天凌晨才收前一天的公告，所以容許落後 2 個交易日
+    check = _dated(notice, expected_market_date(now), name, 3, 5, f"（交易狀態快照 {snapshot or '沒有'}）")
+    return check
+
+
 def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
     state = read_json(root / "data/llm_availability.json")
     if not state:
@@ -369,6 +392,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _dated(_newest_date_in_names(root / "data/chips"), expected, "籌碼（三大法人、融資券）", 2, 4),
         lambda: _dated(_newest_date_in_names(root / "data/macro"), expected, "跨市場總經", 2, 4),
         lambda: _shareholding(root, now),
+        lambda: _trading_alerts(root, now),
         lambda: _model(root, now),
     ]
     checks: List[Dict[str, Any]] = []

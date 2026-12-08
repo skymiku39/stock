@@ -15,6 +15,7 @@ def network_side_collections_are_stubbed(monkeypatch):
         "status": "ok", "collected_at": collection.now_tw().isoformat(), "feeds_total": 1, "feeds_seen": 1})
     monkeypatch.setattr(collection, "collect_ex_rights", lambda root: {"status": "ok"})
     monkeypatch.setattr(collection, "collect_shareholding", lambda root: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_trading_alerts", lambda root: {"status": "ok"})
     monkeypatch.setattr(collection, "crosscheck_prices", lambda root, date, expected=(): {"status": "ok", "date": date})
 
 

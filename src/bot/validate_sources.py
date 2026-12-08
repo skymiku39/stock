@@ -546,6 +546,29 @@ def check_shareholding(root: Path) -> CheckResult:
     return r
 
 
+def check_trading_alerts(root: Path) -> CheckResult:
+    """#63：資料庫裡的注意股、處置股（不連網）。日期合理、處置起日不晚於迄日。"""
+    from bot.stock_db import StockDB
+    r = CheckResult(name="注意股/處置股 (trading_attention, trading_disposal)", layer="persist")
+    try:
+        db = StockDB.open(root=root)
+        try:
+            attention, latest = db.conn.execute(
+                "SELECT COUNT(*), MAX(notice_date) FROM trading_attention").fetchone()
+            disposal, inverted = db.conn.execute(
+                "SELECT COUNT(*), SUM(start_date > end_date) FROM trading_disposal").fetchone()
+        finally:
+            db.close()
+        r.rows, r.sample_date = attention + disposal, latest or ""
+        r.details.update(attention=attention, disposal=disposal, inverted_periods=inverted or 0)
+        r.ok = bool(attention) and not inverted
+        if not r.ok:
+            r.error = "還沒有資料" if not attention else f"{inverted} 筆處置起日晚於迄日"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
 def check_news(root: Path) -> CheckResult:
     from bot.news_fetcher import fetch_today_news
     r = CheckResult(name="新聞 (鉅亨網)", layer="parse")
@@ -1096,6 +1119,7 @@ def _run_all_checks(
         lambda: check_chips(root),
         lambda: check_distribution(root),
         lambda: check_shareholding(root),
+        lambda: check_trading_alerts(root),
         lambda: check_news(root),
         lambda: check_web_search(root),
         lambda: check_rss_feeds(root),

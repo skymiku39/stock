@@ -258,8 +258,14 @@ def collect_shareholding(root):
     return collect(root)
 
 
+def collect_trading_alerts(root):
+    """注意股、處置股（最近 14 天，漏收的日子會補上）與今天的交易狀態快照（#63）。"""
+    from bot.trading_alerts import collect_daily
+    return collect_daily(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding",)
+ONCE_A_DAY = ("shareholding", "trading_alerts")
 
 
 def collect_daily_inputs(root, settings, *, force=False):
