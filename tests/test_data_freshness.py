@@ -199,3 +199,21 @@ def test_etf_holdings_monthly_rule_unchanged(monkeypatch):
     assert ok["status"] == "ok"
     stale = _etf_check(monkeypatch, {"E1": daily, "M1": [dt.date(2026, 10, 1), dt.date(2026, 9, 1)]}, now)
     assert stale["status"] == "warn" and "M1（2026-10-01）" in stale["detail"]
+
+
+def test_shareholding_check_states(tmp_path):
+    from bot.stock_db import StockDB
+    now = dt.datetime(2026, 12, 8, 18, tzinfo=TZ)
+    (tmp_path / "data").mkdir()
+    assert fresh._shareholding(tmp_path, now)["status"] == "info"
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert fresh._shareholding(tmp_path, now)["status"] == "warn"      # 表在但沒有資料
+        db.conn.execute("INSERT INTO shareholding_distribution (symbol, data_date, level, holders, shares, pct) "
+                        "VALUES ('2002', '2026-12-04', 17, 1, 1, 100)")
+        db.conn.commit()
+    finally:
+        db.close()
+    assert fresh._shareholding(tmp_path, now)["status"] == "ok"
+    assert fresh._shareholding(tmp_path, dt.datetime(2026, 12, 15, tzinfo=TZ))["status"] == "warn"
+    assert fresh._shareholding(tmp_path, dt.datetime(2026, 12, 25, tzinfo=TZ))["status"] == "fail"

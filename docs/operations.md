@@ -189,6 +189,13 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   （`avg_volume`、`not_traded_every_day`、`insufficient_sessions`）。某天沒有該檔的行情算成交量 0。
 - 上櫃日報的成交量不含盤後定價，比資料庫的上櫃成交量少一些，門檻對上櫃略偏嚴格。
 
+**集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
+匯入舊快取、輸出名單的股東人數與大戶占比分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.shareholding --root C:\skymiku\stock --import-cache --report data\lowprice_universe\latest.json --output data\lowprice_universe\shareholding_report.json
+```
+
 **歷史月營收與季報回補**（`bot.financial_history`）從 MOPS 的全市場檔回補指定期間；已登錄的原始檔
 直接重用，不會重複下載。代號可用 `--symbols 2002,2845` 或 `--symbols-file`（`data/lowprice_universe/latest.json`
 取所有列，或純文字一行一個代號）。`--allow-missing` 把「該公司該期沒有資料」（上市前、下市後）

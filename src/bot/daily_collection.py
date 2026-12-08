@@ -248,6 +248,16 @@ def collect_ex_rights(root):
             "stored_this_year": stored, "latest_ex_date": latest}
 
 
+def collect_shareholding(root):
+    """集保戶股權分散表（#62）：來源只有最新一週，那一週已經收過就不再寫入。"""
+    from bot.shareholding import collect
+    return collect(root)
+
+
+# 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
+ONCE_A_DAY = ("shareholding",)
+
+
 def collect_daily_inputs(root, settings, *, force=False):
     with FileLock(Path(root) / 'data/.daily-inputs.lock'):
         return _collect_daily_inputs(root, settings, force=force)
@@ -330,6 +340,15 @@ def _collect_daily_inputs(root, settings, *, force=False):
             result["ex_rights"] = collect_ex_rights(root)
         except Exception as exc:
             result["ex_rights"] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
+    for key in ONCE_A_DAY:
+        old = previous.get(key, {}) if previous.get("date") == date else {}
+        if not force and old.get("status") == "ok":
+            result[key] = old
+            continue
+        try:
+            result[key] = globals()[f"collect_{key}"](root)
+        except Exception as exc:
+            result[key] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
     result["complete"] = not result["errors"] and now_tw().date().isoformat() == date
     result["finished_at"] = now_tw().isoformat()
     atomic_json(path, result)
