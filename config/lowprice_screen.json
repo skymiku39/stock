@@ -1,0 +1,31 @@
+{
+  "_說明": "低價股篩選門檻（#64）。null 代表不設門檻、只在報表當參考。改門檻不用改程式。",
+  "price": {
+    "max_close": 30.0
+  },
+  "liquidity": {
+    "min_avg_lots": 1000.0,
+    "require_all_days_traded": true
+  },
+  "concentration": {
+    "_說明": "#67（2026-12-09）：大戶占比、股東人數、注意股都只當參考；只排除名單日在處置期間（或已公告即將處置）的股票。",
+    "exclude_disposal": true,
+    "max_pct_1000": null,
+    "min_holders": null,
+    "max_attention_days": null,
+    "attention_window_days": 60,
+    "alerts_max_stale_days": 5
+  },
+  "financial": {
+    "revenue_months": 12,
+    "min_eps_ttm_exclusive": 0.0,
+    "dividend_years": 5,
+    "min_paid_years": 3,
+    "dividend_coverage_file": "data/lowprice_universe/cash_dividend_years.json"
+  },
+  "reference": {
+    "rs_sessions": 60,
+    "atr_sessions": 14,
+    "accel_months": 3
+  }
+}
