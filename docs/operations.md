@@ -203,6 +203,16 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ```powershell
 .venv\Scripts\python.exe -m bot.shareholding --root C:\skymiku\stock --import-cache --report data\lowprice_universe\latest.json --output data\lowprice_universe\shareholding_report.json
+```
+
+歷史週別從集保網站個股查詢補（一檔一週一次，每次先取新的表單驗證碼；770 檔約 3.6 萬次、12 小時）。
+只補比資料庫最新全市場週更早的週；每查完一檔才寫入，中斷後重跑會跳過已存的週，失敗的週下次再查。
+`--status` 每查完一檔更新進度：
+
+```powershell
+.venv\Scripts\python.exe -m bot.shareholding --root C:\skymiku\stock --no-fetch --backfill-web data\lowprice_universe\latest.json --pause 1.0 --status work\shareholding_backfill\status.json
+```
+
 **低價股歷年現金股利**（#61）用除權息結果表一次查一段區間（每個市場一次請求），只存名單內的標的，
 已有的事件不覆寫；`--summary` 輸出每檔每年有沒有配現金股利與每股現金（上市「權息」列為 null）：
 

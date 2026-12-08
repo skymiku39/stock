@@ -17,6 +17,10 @@
     python -m bot.shareholding --root C:\\skymiku\\stock
     python -m bot.shareholding --root C:\\skymiku\\stock --import-cache
     python -m bot.shareholding --root C:\\skymiku\\stock --report data\\lowprice_universe\\latest.json --output x.json
+    python -m bot.shareholding --root C:\\skymiku\\stock --no-fetch --backfill-web data\\lowprice_universe\\latest.json
+
+歷史回補（`--backfill-web`）查集保網站個股查詢頁，一檔一週一次，存滿 17 級（第 16 級網站只在不是 0 時才列，
+正負號換成開放資料的寫法），quality_status 標 `web`。
 """
 from __future__ import annotations
 
@@ -25,7 +29,9 @@ import csv
 import datetime as dt
 import io
 import json
+import re
 import statistics
+import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -122,8 +128,10 @@ def parse_cached_json(items: List[dict]) -> dict:
 
 
 def stored_dates(db) -> List[str]:
+    """已有全市場資料的週別。網站回補（只有名單內幾百檔）的週別不算，免得擋掉全市場檔。"""
     return [r[0] for r in db.conn.execute(
-        "SELECT DISTINCT data_date FROM shareholding_distribution ORDER BY data_date")]
+        "SELECT data_date FROM shareholding_distribution GROUP BY data_date "
+        "HAVING COUNT(DISTINCT symbol) >= ? ORDER BY data_date", (MIN_SYMBOLS,))]
 
 
 def save(db, parsed: dict, *, source_url: str, retrieved_at: str, quality_status: str,
@@ -196,6 +204,184 @@ def import_cache(root: Path) -> List[dict]:
     return out
 
 
+# ---- 歷史回補：集保網站個股查詢（#62 後續，使用者 2026-12-09 決定 770 檔全補） ----
+# 開放資料只給最新一週；網站「集保戶股權分散表查詢」可以查約一年內每一週，但一次只能查一檔一週，
+# 而且每次查詢都要先取得一次新的表單驗證碼。網站只在「差異數調整」不是 0 時列出第 16 級，
+# 而且人數空白、正負號和開放資料相反；回補時換成開放資料的寫法存滿 17 級（人數空白存 0），
+# quality_status 標 `web`。
+
+WEB_URL = "https://www.tdcc.com.tw/portal/zh/smWeb/qryStock"
+WEB_SOURCE = "tdcc_shareholding_web"
+WEB_BANDS = ("1-999", "1,000-5,000", "5,001-10,000", "10,001-15,000", "15,001-20,000",
+             "20,001-30,000", "30,001-40,000", "40,001-50,000", "50,001-100,000",
+             "100,001-200,000", "200,001-400,000", "400,001-600,000", "600,001-800,000",
+             "800,001-1,000,000", "1,000,001以上")
+WEB_NO_DATA = "查無此資料"
+_WEB_DATE = re.compile(r"資料日期[：:]\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日")
+
+
+def parse_web_dates(html: str) -> List[str]:
+    """查詢頁的週別下拉選單（YYYYMMDD → ISO 日期，新到舊）。"""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    return [_iso(o.get("value", "")) for o in soup.select("select#scaDate option") if o.get("value")]
+
+
+def parse_web_page(html: str, symbol: str, data_date: str) -> Optional[List[dict]]:
+    """一檔一週的查詢結果。查無資料（那週還沒掛牌等）回傳 None；格式不符丟 ValueError。"""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    rows = [[td.get_text(strip=True) for td in tr.find_all("td")] for tr in soup.select("table.table tr")]
+    rows = [r for r in rows if r]
+    if len(rows) == 1 and rows[0] == [WEB_NO_DATA]:
+        return None
+    found = _WEB_DATE.findall(soup.get_text())
+    if len(found) != 1:
+        raise ValueError(f"{symbol} {data_date}：找不到資料日期")
+    roc_year, month, day = (int(x) for x in found[0])
+    shown = dt.date(roc_year + 1911, month, day).isoformat()
+    if shown != data_date:
+        raise ValueError(f"{symbol}：查 {data_date}，頁面是 {shown}")
+    if len(rows) not in (16, 17) or any(len(r) != 5 for r in rows):
+        raise ValueError(f"{symbol} {data_date}：表格列數 {len(rows)}，預期 16 或 17")
+    out = []
+    for n, (no, band, holders, shares, pct) in enumerate(rows[:15], start=1):
+        if _int(no, "序") != n:
+            raise ValueError(f"{symbol} {data_date}：第 {n} 列序號是 {no}")
+        if band != WEB_BANDS[n - 1]:
+            raise ValueError(f"{symbol} {data_date}：第 {n} 級級距 {band!r}，預期 {WEB_BANDS[n - 1]!r}")
+        out.append({"level": n, "holders": _int(holders, "人數"), "shares": _int(shares, "股數"),
+                    "pct": float(pct.replace(",", ""))})
+    diff = {"level": LEVEL_DIFF, "holders": 0, "shares": 0, "pct": 0.0}
+    if len(rows) == 17:
+        no, band, holders, shares, pct = rows[15]
+        if _int(no, "序") != LEVEL_DIFF or not band.startswith("差異數調整"):
+            raise ValueError(f"{symbol} {data_date}：第 16 列不是差異數調整：{band!r}")
+        # 網站列的是「加上去」的調整（1～15 級合計 + 調整 = 合計），開放資料的第 16 級是「減掉」的數，正負相反
+        diff.update(holders=_int(holders, "人數") if holders else 0, shares=-_int(shares, "股數"),
+                    pct=-float(pct.replace(",", "")) + 0.0)
+    out.append(diff)
+    no, band, holders, shares, pct = rows[-1]
+    if _int(no, "序") != len(rows) or band.replace("　", "").replace(" ", "") != "合計":
+        raise ValueError(f"{symbol} {data_date}：最後一列不是合計：{band!r}")
+    out.append({"level": LEVEL_TOTAL, "holders": _int(holders, "人數"), "shares": _int(shares, "股數"),
+                "pct": float(pct.replace(",", ""))})
+    listed = sum(r["shares"] for r in out[:15])
+    if listed - diff["shares"] != out[-1]["shares"]:
+        raise ValueError(f"{symbol} {data_date}：1～15 級合計 − 第 16 級 ≠ 合計")
+    out = [dict(r, symbol=symbol, data_date=data_date) for r in out]
+    return out
+
+
+class WebClient:
+    """集保網站個股查詢。每次查詢先 GET 取得新的表單驗證碼再 POST（驗證碼只能用一次）。"""
+
+    def __init__(self, session=None, *, pause: float = 1.0, retries: int = 3):
+        if session is None:
+            from bot.chip_distribution import _session   # 沒有瀏覽器標頭時 TDCC 會無限轉址
+            session = _session()
+        self.session, self.pause, self.retries = session, pause, retries
+
+    def _form_page(self):
+        from bs4 import BeautifulSoup
+
+        resp = self.session.get(WEB_URL, timeout=30)
+        resp.raise_for_status()
+        html = resp.content.decode("utf-8")
+        soup = BeautifulSoup(html, "html.parser")
+        form = {i.get("name"): i.get("value", "") for i in soup.select("form#form1 input") if i.get("name")}
+        return html, form
+
+    def dates(self) -> List[str]:
+        return parse_web_dates(self._form_page()[0])
+
+    def query(self, symbol: str, data_date: str) -> str:
+        last: Optional[Exception] = None
+        for attempt in range(self.retries):
+            try:
+                time.sleep(self.pause * (1 + 4 * attempt))
+                _, form = self._form_page()
+                form.update({"scaDate": data_date.replace("-", ""), "sqlMethod": "StockNo",
+                             "stockNo": symbol, "stockName": ""})
+                resp = self.session.post(WEB_URL, data=form, timeout=30)
+                resp.raise_for_status()
+                return resp.content.decode("utf-8")
+            except Exception as exc:  # noqa: BLE001 - 網路錯誤重試，最後一次照樣丟出
+                last = exc
+        raise last  # type: ignore[misc]
+
+
+def backfill_web(root: Path, symbols: Sequence[str], *, client=None, status_path: Optional[Path] = None,
+                 limit_weeks: Optional[int] = None) -> dict:
+    """名單內每檔補網站上查得到、資料庫還沒有的週別。
+
+    只補比資料庫最新一個全市場週別更早的週，避免最新一週只有名單內的檔、擋到每日收集與檢查。
+    每檔查完才一起登錄原始資料（一檔一份 JSON：每週解析後的列）並寫入，所以中斷後重跑會從沒寫完的那檔接著查。
+    """
+    from bot.source_registry import SourceRegistry
+
+    root = Path(root)
+    client = client or WebClient()
+    site_dates = client.dates()
+    totals = {"symbols": len(symbols), "done": 0, "weeks_saved": 0, "rows_saved": 0, "no_data": 0,
+              "errors": [], "site_dates": [site_dates[-1], site_dates[0]] if site_dates else []}
+    with SourceRegistry(root) as registry:
+        db = registry.db
+        full = stored_dates(db)
+        if not full:
+            raise ValueError("資料庫還沒有全市場週別，先跑一次 collect")
+        targets = sorted(d for d in site_dates if d < full[-1])
+        if limit_weeks:
+            targets = targets[-limit_weeks:]
+        totals["target_weeks"] = len(targets)
+        for i, symbol in enumerate(symbols, start=1):
+            have = {r[0] for r in db.conn.execute(
+                "SELECT DISTINCT data_date FROM shareholding_distribution WHERE symbol=?", (symbol,))}
+            todo = [d for d in targets if d not in have]
+            weeks, no_data = {}, []
+            retrieved_at = now_tw().isoformat(timespec="seconds")
+            for day in todo:
+                try:
+                    parsed = parse_web_page(client.query(symbol, day), symbol, day)
+                except Exception as exc:  # noqa: BLE001 - 單週失敗記下來，下次重跑再補
+                    totals["errors"].append({"symbol": symbol, "data_date": day,
+                                             "error": f"{type(exc).__name__}: {exc}"[:200]})
+                    continue
+                if parsed is None:
+                    no_data.append(day)
+                else:
+                    weeks[day] = parsed
+            totals["no_data"] += len(no_data)
+            if weeks:
+                payload = json.dumps({"symbol": symbol, "url": WEB_URL, "weeks": weeks, "no_data": no_data},
+                                     ensure_ascii=False, sort_keys=True).encode("utf-8")
+                document = registry.capture_document(
+                    WEB_SOURCE, payload, source_url=WEB_URL, source_ref=f"shareholding_web:{symbol}",
+                    title=f"TDCC 集保戶股權分散表查詢 {symbol}（{min(weeks)}～{max(weeks)}，{len(weeks)} 週）",
+                    kind="parsed_response", suffix="json", mime_type="application/json",
+                    as_of=max(weeks), retrieved_at=retrieved_at,
+                    metadata={"weeks": len(weeks), "no_data": len(no_data)})
+                rows = [r for day in sorted(weeks) for r in weeks[day]]
+                saved = save(db, {"rows": rows}, source_url=WEB_URL, retrieved_at=retrieved_at,
+                             quality_status="web", source_record_id=document.document_id)
+                readback = db.conn.execute(
+                    "SELECT COUNT(*) FROM shareholding_distribution WHERE symbol=? AND quality_status='web' "
+                    f"AND data_date IN ({','.join('?' for _ in weeks)})", (symbol, *weeks)).fetchone()[0]
+                if readback != len(rows):
+                    raise ValueError(f"{symbol} 讀回 {readback} 筆，預期 {len(rows)}")
+                totals["weeks_saved"] += len(weeks)
+                totals["rows_saved"] += saved
+            totals["done"] = i
+            if status_path:
+                atomic_json(status_path, {**totals, "last_symbol": symbol,
+                                          "updated_at": now_tw().isoformat(timespec="seconds"),
+                                          "errors": totals["errors"][-50:], "error_count": len(totals["errors"])})
+    totals["error_count"] = len(totals["errors"])
+    return totals
+
+
 def summary(db, symbol: str, data_date: Optional[str] = None) -> Optional[dict]:
     """某檔某週（預設最新）的股東人數、400／1,000 張以上占比，與前一週的變化。"""
     dates = [r[0] for r in db.conn.execute(
@@ -263,6 +449,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-fetch", action="store_true", help="不下載最新一週")
     parser.add_argument("--report", type=Path, help="名單檔（latest.json 或一行一個代號），輸出分布")
     parser.add_argument("--output", type=Path, help="--report 的輸出 JSON")
+    parser.add_argument("--backfill-web", type=Path, help="名單檔：從集保網站補這些代號約一年內的週別")
+    parser.add_argument("--pause", type=float, default=1.0, help="--backfill-web 每次查詢前等幾秒")
+    parser.add_argument("--status", type=Path, help="--backfill-web 進度檔（每查完一檔更新）")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     out: dict = {}
@@ -270,6 +459,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out["import_cache"] = import_cache(root)
     if not args.no_fetch:
         out["collect"] = collect(root)
+    if args.backfill_web:
+        from bot.financial_history import load_symbols_file
+        result = backfill_web(root, load_symbols_file(args.backfill_web), client=WebClient(pause=args.pause),
+                              status_path=args.status)
+        out["backfill_web"] = {**result, "errors": result["errors"][:20]}
     if args.report:
         from bot.financial_history import load_symbols_file
         db = StockDB.open(root=root)
