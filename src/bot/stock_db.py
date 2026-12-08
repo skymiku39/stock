@@ -1112,6 +1112,22 @@ _SCHEMA: Dict[str, str] = {
 # in ALL_TABLES/SYNCABLE_TABLES because Google Sheets is not an immutable raw
 # archive and must not become the source of truth for downloaded documents.
 _INTERNAL_SCHEMA: Dict[str, str] = {
+    # #62 集保戶股權分散表：每週一份全市場檔，1～15 級持股級距、16 差異數調整、17 合計。
+    "shareholding_distribution": """
+        CREATE TABLE IF NOT EXISTS shareholding_distribution (
+            symbol           TEXT NOT NULL,
+            data_date        TEXT NOT NULL,
+            level            INTEGER NOT NULL,
+            holders          INTEGER NOT NULL,
+            shares           INTEGER NOT NULL,
+            pct              REAL NOT NULL,
+            source_url       TEXT NOT NULL DEFAULT '',
+            retrieved_at     TEXT NOT NULL DEFAULT '',
+            quality_status   TEXT NOT NULL DEFAULT 'unknown',
+            source_record_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (symbol, data_date, level)
+        )
+    """,
     "ex_rights_events": """
         CREATE TABLE IF NOT EXISTS ex_rights_events (
             symbol          TEXT NOT NULL,

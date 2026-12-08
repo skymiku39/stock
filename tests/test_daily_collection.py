@@ -14,6 +14,7 @@ def network_side_collections_are_stubbed(monkeypatch):
     monkeypatch.setattr(collection, "collect_rss_archive", lambda root, tracked=(): {
         "status": "ok", "collected_at": collection.now_tw().isoformat(), "feeds_total": 1, "feeds_seen": 1})
     monkeypatch.setattr(collection, "collect_ex_rights", lambda root: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_shareholding", lambda root: {"status": "ok"})
     monkeypatch.setattr(collection, "crosscheck_prices", lambda root, date, expected=(): {"status": "ok", "date": date})
 
 
@@ -346,3 +347,28 @@ def test_collection_fallback_only_runs_when_nothing_else_collected_recently(tmp_
     status(attempted_at="2026-11-17T12:00:00+08:00", collection_complete=True, official_complete=True)
     assert collection.collection_fallback_due(tmp_path, now) == (False, "complete")
 
+
+
+def test_shareholding_runs_once_per_day_and_retries_failures(tmp_path, monkeypatch):
+    from bot import watchlist
+    clock = [dt.datetime(2026, 12, 8, 10, tzinfo=dt.timezone(dt.timedelta(hours=8)))]
+    monkeypatch.setattr(collection, "now_tw", lambda: clock[0])
+    monkeypatch.setattr(watchlist, "load", lambda root: SimpleNamespace(items=[]))
+    monkeypatch.setattr(collection, "collect_news", lambda *a: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_price", lambda *a: {"status": "ok"})
+    outcomes = [ValueError("tdcc down"), {"status": "ok", "data_date": "2026-12-04"}]
+    calls = []
+
+    def collect(root):
+        calls.append(1)
+        value = outcomes.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    monkeypatch.setattr(collection, "collect_shareholding", collect)
+    settings = SimpleNamespace(symbols=["2330"])
+    first = collection.collect_daily_inputs(tmp_path, settings)
+    assert first["shareholding"]["status"] == "failed" and first["complete"]
+    assert collection.collect_daily_inputs(tmp_path, settings)["shareholding"]["data_date"] == "2026-12-04"
+    collection.collect_daily_inputs(tmp_path, settings)
+    assert len(calls) == 2

@@ -515,6 +515,37 @@ def check_distribution(root: Path) -> CheckResult:
     return r
 
 
+def check_shareholding(root: Path) -> CheckResult:
+    """#62：資料庫裡最新一週的集保戶股權分散表（不連網）。檔數夠、每檔 17 級、合計對得上。"""
+    from bot.shareholding import LEVEL_DIFF, LEVEL_TOTAL, MIN_SYMBOLS
+    from bot.stock_db import StockDB
+    r = CheckResult(name="集保/股權分散表 (shareholding_distribution)", layer="persist")
+    try:
+        db = StockDB.open(root=root)
+        try:
+            latest = db.conn.execute("SELECT MAX(data_date) FROM shareholding_distribution").fetchone()[0]
+            if not latest:
+                r.error = "還沒有資料"
+                return r
+            rows = db.conn.execute(
+                "SELECT symbol, level, shares FROM shareholding_distribution WHERE data_date=?", (latest,)).fetchall()
+        finally:
+            db.close()
+        levels: Dict[str, Dict[int, int]] = {}
+        for symbol, level, shares in rows:
+            levels.setdefault(symbol, {})[level] = shares
+        bad = [s for s, lv in levels.items()
+               if len(lv) != 17 or sum(lv[n] for n in range(1, 16)) - lv[LEVEL_DIFF] != lv[LEVEL_TOTAL]]
+        r.rows, r.sample_date = len(levels), latest
+        r.details["inconsistent"] = bad[:20]
+        r.ok = len(levels) >= MIN_SYMBOLS and not bad
+        if not r.ok:
+            r.error = f"{len(levels)} 檔，{len(bad)} 檔分級或合計不符"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
 def check_news(root: Path) -> CheckResult:
     from bot.news_fetcher import fetch_today_news
     r = CheckResult(name="新聞 (鉅亨網)", layer="parse")
@@ -1064,6 +1095,7 @@ def _run_all_checks(
         lambda: check_mops_material(root),
         lambda: check_chips(root),
         lambda: check_distribution(root),
+        lambda: check_shareholding(root),
         lambda: check_news(root),
         lambda: check_web_search(root),
         lambda: check_rss_feeds(root),

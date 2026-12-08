@@ -308,6 +308,33 @@ def _collection(root: Path, now: dt.datetime) -> Dict[str, Any]:
                   errors=errors[:10], blocking_warnings=blocking[:10])
 
 
+SHAREHOLDING_WARN_DAYS, SHAREHOLDING_FAIL_DAYS = 9, 16
+
+
+def _shareholding(root: Path, now: dt.datetime) -> Dict[str, Any]:
+    """集保戶股權分散表（#62）：每週五的資料，超過 9 天沒有新的一週就提醒。"""
+    import sqlite3
+
+    name = "集保股權分散表"
+    path = root / "data/stock.db"
+    if not path.exists():
+        return _check(name, INFO, "找不到 data/stock.db")
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        latest, symbols = con.execute(
+            "SELECT data_date, COUNT(DISTINCT symbol) FROM shareholding_distribution "
+            "WHERE data_date = (SELECT MAX(data_date) FROM shareholding_distribution)").fetchone()
+    except sqlite3.OperationalError:
+        latest, symbols = None, 0
+    finally:
+        con.close()
+    if not latest:
+        return _check(name, WARN, "還沒有資料")
+    age = (now.date() - dt.date.fromisoformat(latest)).days
+    status = OK if age <= SHAREHOLDING_WARN_DAYS else WARN if age <= SHAREHOLDING_FAIL_DAYS else FAIL
+    return _check(name, status, f"最新一週 {latest}（{age} 天前），{symbols} 檔", latest=latest, age_days=age)
+
+
 def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
     state = read_json(root / "data/llm_availability.json")
     if not state:
@@ -341,6 +368,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _etf_holdings(root, now),
         lambda: _dated(_newest_date_in_names(root / "data/chips"), expected, "籌碼（三大法人、融資券）", 2, 4),
         lambda: _dated(_newest_date_in_names(root / "data/macro"), expected, "跨市場總經", 2, 4),
+        lambda: _shareholding(root, now),
         lambda: _model(root, now),
     ]
     checks: List[Dict[str, Any]] = []

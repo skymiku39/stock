@@ -24,7 +24,7 @@
 | 全市場單日行情 | TWSE `MI_INDEX`（`type=ALLBUT0999`）／TPEx 上櫃日報（`afterTrading/otc`） | 日 K 交叉核對（`bot.price_crosscheck`）；低價股流動性名單（`bot.lowprice_universe`，收盤價、20 日均量／最低量／均成交值） | 否 | 原始回應快取在 `data/cache/market_daily/`，任一市場少於 300 檔不存檔，收盤當天 15:00 前抓的也不存檔（上市成交量約 14:45 後才含盤後零股，#73）；逐檔日 K（`STOCK_DAY`）當天 15:00 前抓到的當天那一列同樣不寫入；全市場日報只用來核對與篩選，不寫 `price_history`。上櫃日報成交量不含盤後定價，比逐檔端點少約 0～25% |
 | 全市場收盤均價 | `openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL` | ADR 溢價算現貨 | 否 | yfinance `.TW` |
 | 三大法人籌碼 | TWSE OpenAPI (法人/借券/融資) | 籌碼面 | 否 | 本地 cache |
-| 集保股權分散 | TDCC OpenData | 大戶 vs 散戶 | 否 | 本地 cache |
+| 集保股權分散 | TDCC OpenData `getOD.ashx?id=1-5` | 個股頁大戶 vs 散戶（`bot.chip_distribution`）；每週全市場存表 `shareholding_distribution`（`bot.shareholding`，#62：股東人數、400／1,000 張以上占比） | 否 | 只有最新一週（資料日期每週五），歷史從 2026-12-04 往後累積，另匯入舊快取 09-11、09-18、09-24 三週（quality_status=cached）。每日收集一天試一次，那一週已收過就不寫。表頭、日期、每檔 17 級與「1～15 級 − 第 16 級 = 第 17 級」都要對，單檔不符只拒收那一檔。沒有瀏覽器標頭會無限轉址。網站個股查詢（`smWeb/qryStock`）可查一年內各週，只用來核對 |
 | **法說會行事曆** | `mopsov.twse.com.tw/mops/web/ajax_t100sb02_1` | 法說會日曆 | 否 | 舊主機 `mops.twse.com.tw` 會被安全性阻擋；可用 `MOPS_HOST` 覆寫主機 |
 | **法說簡報原文** | MOPS 行事曆 `presentation_url` → `data/mops_downloads/` | `research_ticker` 的 `presentation_block` | 否 | 先讀本地 TXT/HTML/PDF；不足時自動下載近 2 場並抽字；失敗則該段為「(無)」 |
 | **量化證據** | 本地 fundamentals / chips / etf_holdings | `research_ticker` 的 `quant_block` | 否 | 基本面先讀 cache，空才補抓；籌碼用傳入或近 5 日；ETF 共識只讀本地持股 |
