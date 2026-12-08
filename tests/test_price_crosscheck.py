@@ -64,3 +64,28 @@ def test_unpublished_market_file_is_not_cached_or_trusted(tmp_path):
     with pytest.raises(ValueError, match="尚未公布"):
         check.crosscheck(tmp_path, DATE, fetcher=lambda url, **kw: {"stat": "很抱歉，沒有符合條件的資料!"})
     assert not (tmp_path / check.CACHE_REL).exists()
+
+
+# --- #73：收盤當天 15:00 前的版本只用不存 ---
+import datetime as _dt
+
+
+@pytest.mark.parametrize("hhmm, cached", [((14, 44), False), ((15, 0), True)])
+def test_same_day_quotes_are_cached_only_after_final_time(tmp_path, monkeypatch, hhmm, cached):
+    monkeypatch.setattr(check, "MIN_QUOTES", 1)
+    day = _dt.date(2026, 11, 16)
+    now = _dt.datetime(2026, 11, 16, *hhmm)
+    calls = []
+    quotes = check.load_market_quotes(tmp_path, day, now=now,
+                                      fetcher=_fetcher([["2330", "台積電", "1,000", "1", "1", "1", "1", "1", "1"]],
+                                                       [["6488", "環球晶", "1", "0", "1", "1", "1", "1,000"]], calls))
+    assert set(quotes) == {"2330", "6488"}
+    files = sorted(p.name for p in (tmp_path / check.CACHE_REL).glob("*.json")) if (tmp_path / check.CACHE_REL).exists() else []
+    assert files == (["tpex-2026-11-16.json", "twse-2026-11-16.json"] if cached else [])
+
+
+def test_is_final():
+    day = _dt.date(2026, 11, 16)
+    assert check.is_final(day, _dt.datetime(2026, 11, 17, 9, 0))
+    assert not check.is_final(day, _dt.datetime(2026, 11, 16, 14, 59))
+    assert check.is_final(day, _dt.datetime(2026, 11, 16, 15, 0))

@@ -229,3 +229,13 @@ def test_output_files_and_format(tmp_path, capsys):
                    "liquidity_pass": True, "liquidity_fail_reasons": []}
     assert "backfill" not in dated
     assert "收盤低於 30 元 3 檔" in capsys.readouterr().out
+
+
+def test_same_day_before_final_time_is_incomplete_not_cached(tmp_path, monkeypatch):
+    # #73：收盤當天 15:00 前抓到的日報不存，該日算 incomplete，往前一天照常補
+    monkeypatch.setattr(check, "now_tw", lambda: dt.datetime(2026, 12, 4, 14, 30))
+    calls = []
+    result = _backfill(tmp_path, calls, 1)
+    assert result["incomplete"] == ["2026-12-04"]
+    assert not (tmp_path / check.CACHE_REL / "twse-2026-12-04.json").exists()
+    assert lu.cached_sessions(tmp_path) == [dt.date(2026, 12, 3)]
