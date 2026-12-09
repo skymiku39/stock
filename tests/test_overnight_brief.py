@@ -201,7 +201,11 @@ def test_summarize_hook(tmp_path):
     def bad(_):
         raise ValueError("quota")
 
-    failed = _brief(tmp_path, _t(24, 8), notify=False, summarize=bad)
+    # 當天已有成功的摘要就沿用，不再呼叫模型
+    kept = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notify=False, summarize=bad)
+    assert kept["summary"]["points"] == ["重點一"]
+
+    failed = _brief(tmp_path / "other", _t(24, 8), notify=False, summarize=bad)
     assert failed["summary"]["status"] == "failed" and "quota" in failed["summary"]["note"]
 
 
@@ -338,10 +342,29 @@ def _patch_main(monkeypatch, tmp_path, collectors):
     monkeypatch.setattr(ob, "now_tw", lambda: _t(24, 8))
     real = ob.build_brief
 
+    seen = {}
+
     def wrapped(root, **kw):
+        seen.update(kw)
+        kw["summarize"] = None      # main 接上的模型摘要與走勢抓取都會連網，這裡換掉
+        kw["trend_loader"] = lambda: {}
         return real(root, macro_loader=lambda: _snap(), **kw)
 
     monkeypatch.setattr(ob, "build_brief", wrapped)
+    return seen
+
+
+def test_main_wires_model_summary_and_trend(tmp_path, monkeypatch, capsys):
+    from bot import overnight_brief_rich as rich
+
+    seen = _patch_main(monkeypatch, tmp_path, {})
+    assert ob.main(["--root", str(tmp_path), "--slot", "preopen", "--no-notify", "--no-collect"]) == 0
+    assert callable(seen["summarize"]) and seen["trend_loader"] is rich.fetch_trend
+    assert json.loads(capsys.readouterr().out)["summary"] == "pending_model"
+    seen.clear()
+    assert ob.main(["--root", str(tmp_path), "--slot", "preopen", "--no-notify", "--no-collect",
+                    "--no-model"]) == 0
+    assert seen["summarize"] is None
 
 
 def test_b6_main_collects_before_brief(tmp_path, monkeypatch, capsys):
@@ -419,10 +442,12 @@ class FakeTelegram:
         return self.ok
 
 
-def test_telegram_sent_with_same_text_when_configured(tmp_path):
+def test_telegram_gets_long_text_when_configured(tmp_path):
     n, tg = FakeNotifier(), FakeTelegram()
     brief = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=tg)
-    assert len(tg.sent) == 1 and tg.sent == n.sent
+    assert len(tg.sent) == 1 and len(n.sent) == 1
+    assert tg.sent[0].startswith("美股隔夜重點｜11-24（二）")
+    assert "📊 美股指數" in tg.sent[0] and "S&P 500" in tg.sent[0]
     assert brief["notified_at"] == brief["generated_at"]
     _brief(tmp_path, _t(24, 8, 5), notifier=n, telegram_notifier=tg)  # 已通知過，不重送
     assert len(tg.sent) == 1
@@ -474,7 +499,7 @@ def test_telegram_not_sent_for_preopen_or_no_notify(tmp_path):
 def test_discord_sent_alongside_and_isolated(tmp_path):
     n, tg, dc = FakeNotifier(), FakeTelegram(boom=True), FakeTelegram()
     brief = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=tg, discord_notifier=dc)
-    assert dc.sent == n.sent and len(dc.sent) == 1 and brief["notified_at"]
+    assert len(dc.sent) == 1 and "📊 美股指數" in dc.sent[0] and brief["notified_at"]
 
     class BadLocal:
         def send(self, text):
@@ -526,3 +551,92 @@ def test_night_futures_warnings_and_failure(tmp_path):
 def test_night_futures_skipped_when_macro_injected(tmp_path):
     brief = _brief(tmp_path, _t(24, 8), notify=False)
     assert brief["night_futures"]["status"] == "skipped"
+
+
+class FakeDiscord:
+    """有 send_embed 的 Discord 假通知器。"""
+
+    def __init__(self, embed_ok=True):
+        self.enabled = True
+        self.embed_ok = embed_ok
+        self.embeds = []
+        self.plain = []
+
+    def send_embed(self, embed, *, image=None, image_name="chart.png", content=""):
+        self.embeds.append({"embed": embed, "image": image, "image_name": image_name})
+        return self.embed_ok
+
+    def send_plain(self, text):
+        self.plain.append(text)
+        return True
+
+
+def _ok_summary(_brief_dict):
+    return {"status": "ok", "headline": "科技股反彈", "outlook": "留意半導體",
+            "points": [{"text": "輝達發表新晶片", "impact": "利多", "tw": ["2330"],
+                        "urls": ["http://x/1"]}],
+            "model": "m", "generated_at": "t", "note": ""}
+
+
+def test_discord_embed_with_chart_and_fallback(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    dc = FakeDiscord()
+    trend = {"^GSPC": [{"date": f"2026-11-{d:02d}", "close": 100.0 + d} for d in range(2, 24)]}
+    brief = _brief(tmp_path, _t(24, 8), notifier=FakeNotifier(), discord_notifier=dc,
+                   trend_loader=lambda: trend)
+    assert len(dc.embeds) == 1 and dc.plain == []
+    sent = dc.embeds[0]
+    assert sent["image"][:8] == b"\x89PNG\r\n\x1a\n" and sent["image_name"] == "overnight.png"
+    assert sent["embed"]["image"] == {"url": "attachment://overnight.png"}
+    names = [f["name"] for f in sent["embed"]["fields"]]
+    assert "📊 美股指數" in names and any("焦點新聞" in n for n in names)
+    assert any("模型摘要沒有產生" in n for n in names)
+    assert (tmp_path / "data" / "overnight_brief" / "2026-11-24.png").exists()
+    assert brief["market"]["trend"] == trend and brief["summary_notified_at"] == ""
+
+    root = tmp_path / "embed-fails"
+    dc = FakeDiscord(embed_ok=False)
+    brief = _brief(root, _t(24, 8), notifier=FakeNotifier(), discord_notifier=dc)
+    assert len(dc.plain) == 1 and brief["notified_at"]
+
+
+def test_summary_followup_sent_once_when_summary_arrives_late(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    n, tg, dc = FakeNotifier(), FakeTelegram(), FakeDiscord()
+
+    def unavailable(_):
+        return {"status": "unavailable", "points": [], "model": "", "generated_at": "",
+                "note": "額度用完"}
+
+    first = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=tg, discord_notifier=dc,
+                   summarize=unavailable)
+    assert first["notified_at"] and first["summary_notified_at"] == ""
+    assert n.sent[0].split("\n")[2] == "模型摘要沒有產生：額度用完"
+    assert "額度用完" in tg.sent[0]
+
+    late = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=tg,
+                  discord_notifier=dc, summarize=_ok_summary)
+    assert late["summary_notified_at"] == late["generated_at"]
+    assert len(n.sent) == 1                     # 本機通知不補送
+    assert len(tg.sent) == 2 and "模型摘要補送" in tg.sent[1] and "輝達發表新晶片" in tg.sent[1]
+    assert len(dc.embeds) == 2 and "模型摘要補送" in dc.embeds[1]["embed"]["title"]
+    assert dc.embeds[1]["image"] is None
+
+    again = _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg,
+                   discord_notifier=dc, summarize=_ok_summary)
+    assert len(tg.sent) == 2 and len(dc.embeds) == 2
+    assert again["summary_notified_at"] == late["summary_notified_at"]
+
+
+def test_summary_in_first_notice_needs_no_followup(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    n, dc = FakeNotifier(), FakeDiscord()
+    brief = _brief(tmp_path, _t(24, 8), notifier=n, discord_notifier=dc, summarize=_ok_summary)
+    assert n.sent[0].split("\n")[2] == "科技股反彈"
+    embed = dc.embeds[0]["embed"]
+    assert "科技股反彈" in embed["description"] and "留意半導體" in embed["description"]
+    points = next(f for f in embed["fields"] if "模型整理的重點" in f["name"])["value"]
+    assert "🔴 利多 輝達發表新晶片" in points and "[來源1](http://x/1)" in points and "2330" in points
+    assert brief["summary_notified_at"] == brief["generated_at"]
+    _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, discord_notifier=dc)
+    assert len(dc.embeds) == 1

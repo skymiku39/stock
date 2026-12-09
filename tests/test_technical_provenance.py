@@ -202,3 +202,30 @@ def test_yfinance_replayable_rows_do_not_upgrade_price_provenance(tmp_path: Path
         ) == []
     finally:
         db.close()
+
+
+# --- #73：收盤當天 15:00 前抓到的當天日 K 不回傳 ---
+import datetime as _dt
+
+import pytest
+
+
+@pytest.mark.parametrize("hhmm, dates", [((14, 30), ["2026-08-01"]), ((15, 1), ["2026-08-01", "2026-08-03"])])
+def test_same_day_twse_bar_is_dropped_before_final_time(tmp_path, monkeypatch, hhmm, dates):
+    payload = dict(PAYLOAD, data=PAYLOAD["data"] + [["115/08/03", "2000", "200000", "100", "106", "99", "104"]])
+
+    class Resp(FakeResponse):
+        def __init__(self):
+            self.content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        def json(self):
+            return payload
+
+    class Sess:
+        def get(self, url, timeout=20, allow_redirects=False):
+            return Resp()
+
+    from bot.utils import TW_TZ
+    monkeypatch.setattr("bot.technicals.now_tw", lambda: _dt.datetime(2026, 8, 3, *hhmm, tzinfo=TW_TZ))
+    result = fetch_monthly_kline_with_meta("2330", 2026, 8, session=Sess(), root=tmp_path)
+    assert [row["date"] for row in result.rows] == dates

@@ -1,0 +1,2181 @@
+{
+  "_說明": "#65 低價股名單：由 `python -m bot.lowprice_screen --export-universe` 產生，使用者確認後提交。status=not_passing 的標的仍收日 K，要不要移除由使用者決定。",
+  "updated": "2026-12-09",
+  "screen_as_of": "2026-12-08",
+  "include": [
+    "pass",
+    "insufficient"
+  ],
+  "symbols": [
+    {
+      "symbol": "1101",
+      "name": "台泥",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.4,
+        "avg_volume_lots": 25575.629,
+        "pct_1000": 51.3892,
+        "holders": 508298,
+        "revenue_change_pct": 0.24,
+        "eps_ttm": 0.31,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.4,
+          "avg_volume_lots": 25575.629,
+          "pct_1000": 51.3892,
+          "holders": 508298,
+          "revenue_change_pct": 0.24,
+          "eps_ttm": 0.31,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1227",
+      "name": "佳格",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 23.5,
+        "avg_volume_lots": 1054.711,
+        "pct_1000": 63.8924,
+        "holders": 52898,
+        "revenue_change_pct": 2.6,
+        "eps_ttm": 1.35,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 23.5,
+          "avg_volume_lots": 1054.711,
+          "pct_1000": 63.8924,
+          "holders": 52898,
+          "revenue_change_pct": 2.6,
+          "eps_ttm": 1.35,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1402",
+      "name": "遠東新",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.7,
+        "avg_volume_lots": 7994.669,
+        "pct_1000": 86.9737,
+        "holders": 86271,
+        "revenue_change_pct": 5.67,
+        "eps_ttm": 2.26,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.7,
+          "avg_volume_lots": 7994.669,
+          "pct_1000": 86.9737,
+          "holders": 86271,
+          "revenue_change_pct": 5.67,
+          "eps_ttm": 2.26,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1409",
+      "name": "新纖",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.05,
+        "avg_volume_lots": 6800.563,
+        "pct_1000": 57.8172,
+        "holders": 150350,
+        "revenue_change_pct": 3.77,
+        "eps_ttm": 2.18,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.05,
+          "avg_volume_lots": 6800.563,
+          "pct_1000": 57.8172,
+          "holders": 150350,
+          "revenue_change_pct": 3.77,
+          "eps_ttm": 2.18,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1416",
+      "name": "廣豐",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 17.2,
+        "avg_volume_lots": 11584.355,
+        "pct_1000": 56.5132,
+        "holders": 45621,
+        "revenue_change_pct": 41.0,
+        "eps_ttm": 1.16,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 17.2,
+          "avg_volume_lots": 11584.355,
+          "pct_1000": 56.5132,
+          "holders": 45621,
+          "revenue_change_pct": 41.0,
+          "eps_ttm": 1.16,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1605",
+      "name": "華新",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.3,
+        "avg_volume_lots": 20126.891,
+        "pct_1000": 71.2406,
+        "holders": 248332,
+        "revenue_change_pct": 1.89,
+        "eps_ttm": 4.86,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.3,
+          "avg_volume_lots": 20126.891,
+          "pct_1000": 71.2406,
+          "holders": 248332,
+          "revenue_change_pct": 1.89,
+          "eps_ttm": 4.86,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1608",
+      "name": "華榮",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 26.55,
+        "avg_volume_lots": 1363.876,
+        "pct_1000": 61.5863,
+        "holders": 48557,
+        "revenue_change_pct": 19.7,
+        "eps_ttm": 7.01,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 26.55,
+          "avg_volume_lots": 1363.876,
+          "pct_1000": 61.5863,
+          "holders": 48557,
+          "revenue_change_pct": 19.7,
+          "eps_ttm": 7.01,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1609",
+      "name": "大亞",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 27.0,
+        "avg_volume_lots": 2623.849,
+        "pct_1000": 27.5377,
+        "holders": 194360,
+        "revenue_change_pct": 16.57,
+        "eps_ttm": 2.64,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 27.0,
+          "avg_volume_lots": 2623.849,
+          "pct_1000": 27.5377,
+          "holders": 194360,
+          "revenue_change_pct": 16.57,
+          "eps_ttm": 2.64,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1714",
+      "name": "和桐",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 12.9,
+        "avg_volume_lots": 9746.403,
+        "pct_1000": 46.6712,
+        "holders": 104733,
+        "revenue_change_pct": 52.58,
+        "eps_ttm": 1.45,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 12.9,
+          "avg_volume_lots": 9746.403,
+          "pct_1000": 46.6712,
+          "holders": 104733,
+          "revenue_change_pct": 52.58,
+          "eps_ttm": 1.45,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1904",
+      "name": "正隆",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 19.85,
+        "avg_volume_lots": 1894.493,
+        "pct_1000": 63.6073,
+        "holders": 320869,
+        "revenue_change_pct": 6.65,
+        "eps_ttm": 2.43,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 19.85,
+          "avg_volume_lots": 1894.493,
+          "pct_1000": 63.6073,
+          "holders": 320869,
+          "revenue_change_pct": 6.65,
+          "eps_ttm": 2.43,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1907",
+      "name": "永豐餘",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.6,
+        "avg_volume_lots": 1068.458,
+        "pct_1000": 81.9685,
+        "holders": 81209,
+        "revenue_change_pct": 1.41,
+        "eps_ttm": 1.65,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.6,
+          "avg_volume_lots": 1068.458,
+          "pct_1000": 81.9685,
+          "holders": 81209,
+          "revenue_change_pct": 1.41,
+          "eps_ttm": 1.65,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "1909",
+      "name": "榮成",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 8.26,
+        "avg_volume_lots": 3363.499,
+        "pct_1000": 62.7694,
+        "holders": 84206,
+        "revenue_change_pct": 11.77,
+        "eps_ttm": 0.49,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 8.26,
+          "avg_volume_lots": 3363.499,
+          "pct_1000": 62.7694,
+          "holders": 84206,
+          "revenue_change_pct": 11.77,
+          "eps_ttm": 0.49,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2002",
+      "name": "中鋼",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 17.5,
+        "avg_volume_lots": 39666.212,
+        "pct_1000": 49.7609,
+        "holders": 1290161,
+        "revenue_change_pct": 4.53,
+        "eps_ttm": 0.03,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 17.5,
+          "avg_volume_lots": 39666.212,
+          "pct_1000": 49.7609,
+          "holders": 1290161,
+          "revenue_change_pct": 4.53,
+          "eps_ttm": 0.03,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2010",
+      "name": "春源",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.5,
+        "avg_volume_lots": 1064.017,
+        "pct_1000": 65.2743,
+        "holders": 33788,
+        "revenue_change_pct": 1.34,
+        "eps_ttm": 2.67,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.5,
+          "avg_volume_lots": 1064.017,
+          "pct_1000": 65.2743,
+          "holders": 33788,
+          "revenue_change_pct": 1.34,
+          "eps_ttm": 2.67,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2030",
+      "name": "彰源",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.4,
+        "avg_volume_lots": 2710.221,
+        "pct_1000": 49.8992,
+        "holders": 58965,
+        "revenue_change_pct": 14.42,
+        "eps_ttm": 2.73,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.4,
+          "avg_volume_lots": 2710.221,
+          "pct_1000": 49.8992,
+          "holders": 58965,
+          "revenue_change_pct": 14.42,
+          "eps_ttm": 2.73,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2034",
+      "name": "允強",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.6,
+        "avg_volume_lots": 1764.154,
+        "pct_1000": 47.7614,
+        "holders": 36720,
+        "revenue_change_pct": 2.43,
+        "eps_ttm": 0.42,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.6,
+          "avg_volume_lots": 1764.154,
+          "pct_1000": 47.7614,
+          "holders": 36720,
+          "revenue_change_pct": 2.43,
+          "eps_ttm": 0.42,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2103",
+      "name": "台橡",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 20.3,
+        "avg_volume_lots": 3598.136,
+        "pct_1000": 55.2342,
+        "holders": 81255,
+        "revenue_change_pct": 14.22,
+        "eps_ttm": 2.84,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 20.3,
+          "avg_volume_lots": 3598.136,
+          "pct_1000": 55.2342,
+          "holders": 81255,
+          "revenue_change_pct": 14.22,
+          "eps_ttm": 2.84,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2105",
+      "name": "正新",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.25,
+        "avg_volume_lots": 6236.528,
+        "pct_1000": 78.3758,
+        "holders": 78202,
+        "revenue_change_pct": 4.47,
+        "eps_ttm": 1.68,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.25,
+          "avg_volume_lots": 6236.528,
+          "pct_1000": 78.3758,
+          "holders": 78202,
+          "revenue_change_pct": 4.47,
+          "eps_ttm": 1.68,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2312",
+      "name": "金寶",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.35,
+        "avg_volume_lots": 13490.852,
+        "pct_1000": 42.9924,
+        "holders": 197566,
+        "revenue_change_pct": 3.43,
+        "eps_ttm": 1.2,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.35,
+          "avg_volume_lots": 13490.852,
+          "pct_1000": 42.9924,
+          "holders": 197566,
+          "revenue_change_pct": 3.43,
+          "eps_ttm": 1.2,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2323",
+      "name": "中環",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 10.75,
+        "avg_volume_lots": 17204.38,
+        "pct_1000": 40.4342,
+        "holders": 106151,
+        "revenue_change_pct": 16.79,
+        "eps_ttm": 3.38,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 10.75,
+          "avg_volume_lots": 17204.38,
+          "pct_1000": 40.4342,
+          "holders": 106151,
+          "revenue_change_pct": 16.79,
+          "eps_ttm": 3.38,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2324",
+      "name": "仁寶",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.55,
+        "avg_volume_lots": 38314.576,
+        "pct_1000": 55.1608,
+        "holders": 327691,
+        "revenue_change_pct": 16.34,
+        "eps_ttm": 2.1,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.55,
+          "avg_volume_lots": 38314.576,
+          "pct_1000": 55.1608,
+          "holders": 327691,
+          "revenue_change_pct": 16.34,
+          "eps_ttm": 2.1,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2331",
+      "name": "精英",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 14.6,
+        "avg_volume_lots": 1179.531,
+        "pct_1000": 54.4063,
+        "holders": 55296,
+        "revenue_change_pct": 5.45,
+        "eps_ttm": 0.57,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 14.6,
+          "avg_volume_lots": 1179.531,
+          "pct_1000": 54.4063,
+          "holders": 55296,
+          "revenue_change_pct": 5.45,
+          "eps_ttm": 0.57,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2352",
+      "name": "佳世達",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.8,
+        "avg_volume_lots": 6136.258,
+        "pct_1000": 42.9419,
+        "holders": 192062,
+        "revenue_change_pct": 3.29,
+        "eps_ttm": 0.97,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.8,
+          "avg_volume_lots": 6136.258,
+          "pct_1000": 42.9419,
+          "holders": 192062,
+          "revenue_change_pct": 3.29,
+          "eps_ttm": 0.97,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2353",
+      "name": "宏碁",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 28.15,
+        "avg_volume_lots": 13869.542,
+        "pct_1000": 35.182,
+        "holders": 377847,
+        "revenue_change_pct": 21.97,
+        "eps_ttm": 2.03,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 28.15,
+          "avg_volume_lots": 13869.542,
+          "pct_1000": 35.182,
+          "holders": 377847,
+          "revenue_change_pct": 21.97,
+          "eps_ttm": 2.03,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2365",
+      "name": "昆盈",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.45,
+        "avg_volume_lots": 1017.546,
+        "pct_1000": 19.1101,
+        "holders": 97780,
+        "revenue_change_pct": 15.89,
+        "eps_ttm": 0.51,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.45,
+          "avg_volume_lots": 1017.546,
+          "pct_1000": 19.1101,
+          "holders": 97780,
+          "revenue_change_pct": 15.89,
+          "eps_ttm": 0.51,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2369",
+      "name": "菱生",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 22.65,
+        "avg_volume_lots": 2109.858,
+        "pct_1000": 24.6146,
+        "holders": 127042,
+        "revenue_change_pct": 31.97,
+        "eps_ttm": 0.38,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 22.65,
+          "avg_volume_lots": 2109.858,
+          "pct_1000": 24.6146,
+          "holders": 127042,
+          "revenue_change_pct": 31.97,
+          "eps_ttm": 0.38,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2401",
+      "name": "凌陽",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 20.8,
+        "avg_volume_lots": 2291.914,
+        "pct_1000": 34.3186,
+        "holders": 131215,
+        "revenue_change_pct": 20.48,
+        "eps_ttm": 0.73,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 20.8,
+          "avg_volume_lots": 2291.914,
+          "pct_1000": 34.3186,
+          "holders": 131215,
+          "revenue_change_pct": 20.48,
+          "eps_ttm": 0.73,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2405",
+      "name": "輔信",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 13.35,
+        "avg_volume_lots": 1056.239,
+        "pct_1000": 19.089,
+        "holders": 96537,
+        "revenue_change_pct": 12.52,
+        "eps_ttm": 0.02,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 13.35,
+          "avg_volume_lots": 1056.239,
+          "pct_1000": 19.089,
+          "holders": 96537,
+          "revenue_change_pct": 12.52,
+          "eps_ttm": 0.02,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2489",
+      "name": "瑞軒",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.0,
+        "avg_volume_lots": 7619.852,
+        "pct_1000": 22.3853,
+        "holders": 134305,
+        "revenue_change_pct": 17.39,
+        "eps_ttm": 1.44,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.0,
+          "avg_volume_lots": 7619.852,
+          "pct_1000": 22.3853,
+          "holders": 134305,
+          "revenue_change_pct": 17.39,
+          "eps_ttm": 1.44,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2495",
+      "name": "普安",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 28.55,
+        "avg_volume_lots": 1250.629,
+        "pct_1000": 45.3514,
+        "holders": 38400,
+        "revenue_change_pct": 35.1,
+        "eps_ttm": 1.99,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 28.55,
+          "avg_volume_lots": 1250.629,
+          "pct_1000": 45.3514,
+          "holders": 38400,
+          "revenue_change_pct": 35.1,
+          "eps_ttm": 1.99,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2501",
+      "name": "國建",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 22.35,
+        "avg_volume_lots": 2092.859,
+        "pct_1000": 72.8079,
+        "holders": 43550,
+        "revenue_change_pct": 5.94,
+        "eps_ttm": 3.8,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 22.35,
+          "avg_volume_lots": 2092.859,
+          "pct_1000": 72.8079,
+          "holders": 43550,
+          "revenue_change_pct": 5.94,
+          "eps_ttm": 3.8,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2515",
+      "name": "中工",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 9.74,
+        "avg_volume_lots": 4393.944,
+        "pct_1000": 52.3855,
+        "holders": 140447,
+        "revenue_change_pct": 12.15,
+        "eps_ttm": 0.43,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 9.74,
+          "avg_volume_lots": 4393.944,
+          "pct_1000": 52.3855,
+          "holders": 140447,
+          "revenue_change_pct": 12.15,
+          "eps_ttm": 0.43,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2543",
+      "name": "皇昌",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.5,
+        "avg_volume_lots": 1984.097,
+        "pct_1000": 67.871,
+        "holders": 31463,
+        "revenue_change_pct": 44.8,
+        "eps_ttm": 3.02,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.5,
+          "avg_volume_lots": 1984.097,
+          "pct_1000": 67.871,
+          "holders": 31463,
+          "revenue_change_pct": 44.8,
+          "eps_ttm": 3.02,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2547",
+      "name": "日勝生",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 9.22,
+        "avg_volume_lots": 1238.523,
+        "pct_1000": 64.2522,
+        "holders": 73824,
+        "revenue_change_pct": 61.95,
+        "eps_ttm": 0.37,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 9.22,
+          "avg_volume_lots": 1238.523,
+          "pct_1000": 64.2522,
+          "holders": 73824,
+          "revenue_change_pct": 61.95,
+          "eps_ttm": 0.37,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2610",
+      "name": "華航",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.15,
+        "avg_volume_lots": 43001.51,
+        "pct_1000": 75.2309,
+        "holders": 214762,
+        "revenue_change_pct": 16.92,
+        "eps_ttm": 2.41,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.15,
+          "avg_volume_lots": 43001.51,
+          "pct_1000": 75.2309,
+          "holders": 214762,
+          "revenue_change_pct": 16.92,
+          "eps_ttm": 2.41,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2633",
+      "name": "台灣高鐵",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.75,
+        "avg_volume_lots": 5034.509,
+        "pct_1000": 85.3023,
+        "holders": 102876,
+        "revenue_change_pct": 3.21,
+        "eps_ttm": 1.22,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.75,
+          "avg_volume_lots": 5034.509,
+          "pct_1000": 85.3023,
+          "holders": 102876,
+          "revenue_change_pct": 3.21,
+          "eps_ttm": 1.22,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2801",
+      "name": "彰銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.3,
+        "avg_volume_lots": 21719.557,
+        "pct_1000": 74.6426,
+        "holders": 283449,
+        "revenue_change_pct": 12.71,
+        "eps_ttm": 1.75,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.3,
+          "avg_volume_lots": 21719.557,
+          "pct_1000": 74.6426,
+          "holders": 283449,
+          "revenue_change_pct": 12.71,
+          "eps_ttm": 1.75,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2812",
+      "name": "台中銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 15.9,
+        "avg_volume_lots": 10997.375,
+        "pct_1000": 53.6067,
+        "holders": 249883,
+        "revenue_change_pct": 11.81,
+        "eps_ttm": 1.52,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 15.9,
+          "avg_volume_lots": 10997.375,
+          "pct_1000": 53.6067,
+          "holders": 249883,
+          "revenue_change_pct": 11.81,
+          "eps_ttm": 1.52,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2820",
+      "name": "華票",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 15.9,
+        "avg_volume_lots": 3241.09,
+        "pct_1000": 60.1692,
+        "holders": 74195,
+        "revenue_change_pct": 39.31,
+        "eps_ttm": 1.78,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 15.9,
+          "avg_volume_lots": 3241.09,
+          "pct_1000": 60.1692,
+          "holders": 74195,
+          "revenue_change_pct": 39.31,
+          "eps_ttm": 1.78,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2834",
+      "name": "臺企銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 16.15,
+        "avg_volume_lots": 23464.305,
+        "pct_1000": 55.0011,
+        "holders": 395423,
+        "revenue_change_pct": 4.7,
+        "eps_ttm": 1.35,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 16.15,
+          "avg_volume_lots": 23464.305,
+          "pct_1000": 55.0011,
+          "holders": 395423,
+          "revenue_change_pct": 4.7,
+          "eps_ttm": 1.35,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2836",
+      "name": "高雄銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 11.4,
+        "avg_volume_lots": 1163.257,
+        "pct_1000": 82.2024,
+        "holders": 35322,
+        "revenue_change_pct": 8.22,
+        "eps_ttm": 0.8,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 11.4,
+          "avg_volume_lots": 1163.257,
+          "pct_1000": 82.2024,
+          "holders": 35322,
+          "revenue_change_pct": 8.22,
+          "eps_ttm": 0.8,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2838",
+      "name": "聯邦銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 18.65,
+        "avg_volume_lots": 1845.788,
+        "pct_1000": 88.7364,
+        "holders": 50871,
+        "revenue_change_pct": 10.58,
+        "eps_ttm": 1.38,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 18.65,
+          "avg_volume_lots": 1845.788,
+          "pct_1000": 88.7364,
+          "holders": 50871,
+          "revenue_change_pct": 10.58,
+          "eps_ttm": 1.38,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2845",
+      "name": "遠東銀",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 11.95,
+        "avg_volume_lots": 6775.185,
+        "pct_1000": 70.9705,
+        "holders": 100875,
+        "revenue_change_pct": 13.88,
+        "eps_ttm": 1.02,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 11.95,
+          "avg_volume_lots": 6775.185,
+          "pct_1000": 70.9705,
+          "holders": 100875,
+          "revenue_change_pct": 13.88,
+          "eps_ttm": 1.02,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2883",
+      "name": "凱基金",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.25,
+        "avg_volume_lots": 45047.936,
+        "pct_1000": 65.6697,
+        "holders": 724752,
+        "revenue_change_pct": 73.44,
+        "eps_ttm": 2.91,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.25,
+          "avg_volume_lots": 45047.936,
+          "pct_1000": 65.6697,
+          "holders": 724752,
+          "revenue_change_pct": 73.44,
+          "eps_ttm": 2.91,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2889",
+      "name": "國票金",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 14.15,
+        "avg_volume_lots": 6470.384,
+        "pct_1000": 68.5073,
+        "holders": 225572,
+        "revenue_change_pct": 63.06,
+        "eps_ttm": 1.17,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 14.15,
+          "avg_volume_lots": 6470.384,
+          "pct_1000": 68.5073,
+          "holders": 225572,
+          "revenue_change_pct": 63.06,
+          "eps_ttm": 1.17,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "2897",
+      "name": "王道銀行",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 10.15,
+        "avg_volume_lots": 3852.949,
+        "pct_1000": 82.1907,
+        "holders": 27175,
+        "revenue_change_pct": 25.77,
+        "eps_ttm": 0.88,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 10.15,
+          "avg_volume_lots": 3852.949,
+          "pct_1000": 82.1907,
+          "holders": 27175,
+          "revenue_change_pct": 25.77,
+          "eps_ttm": 0.88,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "3060",
+      "name": "銘異",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.4,
+        "avg_volume_lots": 1257.236,
+        "pct_1000": 12.1107,
+        "holders": 70410,
+        "revenue_change_pct": 25.08,
+        "eps_ttm": 1.4,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.4,
+          "avg_volume_lots": 1257.236,
+          "pct_1000": 12.1107,
+          "holders": 70410,
+          "revenue_change_pct": 25.08,
+          "eps_ttm": 1.4,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "3380",
+      "name": "明泰",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 28.2,
+        "avg_volume_lots": 1374.864,
+        "pct_1000": 63.4071,
+        "holders": 41923,
+        "revenue_change_pct": 15.86,
+        "eps_ttm": 0.12,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 28.2,
+          "avg_volume_lots": 1374.864,
+          "pct_1000": 63.4071,
+          "holders": 41923,
+          "revenue_change_pct": 15.86,
+          "eps_ttm": 0.12,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "3703",
+      "name": "欣陸",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.9,
+        "avg_volume_lots": 1273.581,
+        "pct_1000": 69.5762,
+        "holders": 33307,
+        "revenue_change_pct": 24.62,
+        "eps_ttm": 2.75,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.9,
+          "avg_volume_lots": 1273.581,
+          "pct_1000": 69.5762,
+          "holders": 33307,
+          "revenue_change_pct": 24.62,
+          "eps_ttm": 2.75,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "3717",
+      "name": "聯嘉投控",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "insufficient",
+      "added_values": {
+        "close": 19.35,
+        "avg_volume_lots": 2764.796,
+        "pct_1000": 27.0977,
+        "holders": 52129,
+        "revenue_change_pct": null,
+        "eps_ttm": 1.91,
+        "paid_years": 0
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "insufficient",
+        "values": {
+          "close": 19.35,
+          "avg_volume_lots": 2764.796,
+          "pct_1000": 27.0977,
+          "holders": 52129,
+          "revenue_change_pct": null,
+          "eps_ttm": 1.91,
+          "paid_years": 0
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "4167",
+      "name": "松瑞藥",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 16.65,
+        "avg_volume_lots": 1018.45,
+        "pct_1000": 34.3583,
+        "holders": 57215,
+        "revenue_change_pct": 1.26,
+        "eps_ttm": 2.59,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 16.65,
+          "avg_volume_lots": 1018.45,
+          "pct_1000": 34.3583,
+          "holders": 57215,
+          "revenue_change_pct": 1.26,
+          "eps_ttm": 2.59,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "4532",
+      "name": "瑞智",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 20.25,
+        "avg_volume_lots": 1023.945,
+        "pct_1000": 63.0116,
+        "holders": 19933,
+        "revenue_change_pct": 3.86,
+        "eps_ttm": 1.67,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 20.25,
+          "avg_volume_lots": 1023.945,
+          "pct_1000": 63.0116,
+          "holders": 19933,
+          "revenue_change_pct": 3.86,
+          "eps_ttm": 1.67,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "4720",
+      "name": "德淵",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.6,
+        "avg_volume_lots": 5851.235,
+        "pct_1000": 34.0692,
+        "holders": 16030,
+        "revenue_change_pct": 13.21,
+        "eps_ttm": 0.52,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.6,
+          "avg_volume_lots": 5851.235,
+          "pct_1000": 34.0692,
+          "holders": 16030,
+          "revenue_change_pct": 13.21,
+          "eps_ttm": 0.52,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "5009",
+      "name": "榮剛",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 27.9,
+        "avg_volume_lots": 1448.6,
+        "pct_1000": 43.482,
+        "holders": 80307,
+        "revenue_change_pct": 4.91,
+        "eps_ttm": 2.41,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 27.9,
+          "avg_volume_lots": 1448.6,
+          "pct_1000": 43.482,
+          "holders": 80307,
+          "revenue_change_pct": 4.91,
+          "eps_ttm": 2.41,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "5392",
+      "name": "能率",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.3,
+        "avg_volume_lots": 1039.4,
+        "pct_1000": 30.925,
+        "holders": 67583,
+        "revenue_change_pct": 3.42,
+        "eps_ttm": 0.76,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.3,
+          "avg_volume_lots": 1039.4,
+          "pct_1000": 30.925,
+          "holders": 67583,
+          "revenue_change_pct": 3.42,
+          "eps_ttm": 0.76,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "5864",
+      "name": "致和證",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 21.15,
+        "avg_volume_lots": 2529.15,
+        "pct_1000": 59.96,
+        "holders": 15301,
+        "revenue_change_pct": 311.85,
+        "eps_ttm": 11.34,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 21.15,
+          "avg_volume_lots": 2529.15,
+          "pct_1000": 59.96,
+          "holders": 15301,
+          "revenue_change_pct": 311.85,
+          "eps_ttm": 11.34,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "5880",
+      "name": "合庫金",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 26.0,
+        "avg_volume_lots": 18031.576,
+        "pct_1000": 72.6079,
+        "holders": 401426,
+        "revenue_change_pct": 1.35,
+        "eps_ttm": 1.55,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 26.0,
+          "avg_volume_lots": 18031.576,
+          "pct_1000": 72.6079,
+          "holders": 401426,
+          "revenue_change_pct": 1.35,
+          "eps_ttm": 1.55,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6005",
+      "name": "群益證",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 24.35,
+        "avg_volume_lots": 5954.236,
+        "pct_1000": 65.6782,
+        "holders": 119191,
+        "revenue_change_pct": 72.5,
+        "eps_ttm": 4.77,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 24.35,
+          "avg_volume_lots": 5954.236,
+          "pct_1000": 65.6782,
+          "holders": 119191,
+          "revenue_change_pct": 72.5,
+          "eps_ttm": 4.77,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6015",
+      "name": "宏遠證",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 13.6,
+        "avg_volume_lots": 1599.8,
+        "pct_1000": 42.8465,
+        "holders": 73047,
+        "revenue_change_pct": 176.82,
+        "eps_ttm": 4.63,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 13.6,
+          "avg_volume_lots": 1599.8,
+          "pct_1000": 42.8465,
+          "holders": 73047,
+          "revenue_change_pct": 176.82,
+          "eps_ttm": 4.63,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6016",
+      "name": "康和證",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 15.8,
+        "avg_volume_lots": 2551.95,
+        "pct_1000": 44.398,
+        "holders": 78861,
+        "revenue_change_pct": 114.36,
+        "eps_ttm": 6.2,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 15.8,
+          "avg_volume_lots": 2551.95,
+          "pct_1000": 44.398,
+          "holders": 78861,
+          "revenue_change_pct": 114.36,
+          "eps_ttm": 6.2,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6026",
+      "name": "福邦證",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 14.3,
+        "avg_volume_lots": 1119.35,
+        "pct_1000": 42.1412,
+        "holders": 43755,
+        "revenue_change_pct": 69.81,
+        "eps_ttm": 3.96,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 14.3,
+          "avg_volume_lots": 1119.35,
+          "pct_1000": 42.1412,
+          "holders": 43755,
+          "revenue_change_pct": 69.81,
+          "eps_ttm": 3.96,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6168",
+      "name": "宏齊",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 23.85,
+        "avg_volume_lots": 2838.525,
+        "pct_1000": 48.1348,
+        "holders": 34400,
+        "revenue_change_pct": 9.79,
+        "eps_ttm": 0.31,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 23.85,
+          "avg_volume_lots": 2838.525,
+          "pct_1000": 48.1348,
+          "holders": 34400,
+          "revenue_change_pct": 9.79,
+          "eps_ttm": 0.31,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6179",
+      "name": "亞通",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.55,
+        "avg_volume_lots": 3201.1,
+        "pct_1000": 31.1758,
+        "holders": 49554,
+        "revenue_change_pct": 72.4,
+        "eps_ttm": 1.7,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.55,
+          "avg_volume_lots": 3201.1,
+          "pct_1000": 31.1758,
+          "holders": 49554,
+          "revenue_change_pct": 72.4,
+          "eps_ttm": 1.7,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6233",
+      "name": "旺玖",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 23.05,
+        "avg_volume_lots": 1835.6,
+        "pct_1000": 27.7728,
+        "holders": 61249,
+        "revenue_change_pct": 3.73,
+        "eps_ttm": 0.52,
+        "paid_years": 3
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 23.05,
+          "avg_volume_lots": 1835.6,
+          "pct_1000": 27.7728,
+          "holders": 61249,
+          "revenue_change_pct": 3.73,
+          "eps_ttm": 0.52,
+          "paid_years": 3
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6244",
+      "name": "茂迪",
+      "market": "tpex",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 17.7,
+        "avg_volume_lots": 4063.85,
+        "pct_1000": 23.9413,
+        "holders": 94755,
+        "revenue_change_pct": 6.1,
+        "eps_ttm": 0.48,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 17.7,
+          "avg_volume_lots": 4063.85,
+          "pct_1000": 23.9413,
+          "holders": 94755,
+          "revenue_change_pct": 6.1,
+          "eps_ttm": 0.48,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6743",
+      "name": "安普新",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 29.45,
+        "avg_volume_lots": 1014.444,
+        "pct_1000": 59.1163,
+        "holders": 8370,
+        "revenue_change_pct": 13.97,
+        "eps_ttm": 1.75,
+        "paid_years": 5
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 29.45,
+          "avg_volume_lots": 1014.444,
+          "pct_1000": 59.1163,
+          "holders": 8370,
+          "revenue_change_pct": 13.97,
+          "eps_ttm": 1.75,
+          "paid_years": 5
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6901",
+      "name": "鑽石投資",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "insufficient",
+      "added_values": {
+        "close": 13.15,
+        "avg_volume_lots": 1531.573,
+        "pct_1000": 79.9924,
+        "holders": 23650,
+        "revenue_change_pct": -258.72,
+        "eps_ttm": 2.87,
+        "paid_years": 0
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "insufficient",
+        "values": {
+          "close": 13.15,
+          "avg_volume_lots": 1531.573,
+          "pct_1000": 79.9924,
+          "holders": 23650,
+          "revenue_change_pct": -258.72,
+          "eps_ttm": 2.87,
+          "paid_years": 0
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6962",
+      "name": "奕力-KY",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "insufficient",
+      "added_values": {
+        "close": 27.1,
+        "avg_volume_lots": 1751.584,
+        "pct_1000": 46.2765,
+        "holders": 31359,
+        "revenue_change_pct": 0.09,
+        "eps_ttm": 1.78,
+        "paid_years": 1
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "insufficient",
+        "values": {
+          "close": 27.1,
+          "avg_volume_lots": 1751.584,
+          "pct_1000": 46.2765,
+          "holders": 31359,
+          "revenue_change_pct": 0.09,
+          "eps_ttm": 1.78,
+          "paid_years": 1
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "6994",
+      "name": "富威電力",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "insufficient",
+      "added_values": {
+        "close": 15.6,
+        "avg_volume_lots": 1208.672,
+        "pct_1000": 35.3908,
+        "holders": 7022,
+        "revenue_change_pct": 79.7,
+        "eps_ttm": 3.19,
+        "paid_years": 1
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "insufficient",
+        "values": {
+          "close": 15.6,
+          "avg_volume_lots": 1208.672,
+          "pct_1000": 35.3908,
+          "holders": 7022,
+          "revenue_change_pct": 79.7,
+          "eps_ttm": 3.19,
+          "paid_years": 1
+        }
+      },
+      "status": "active"
+    },
+    {
+      "symbol": "9945",
+      "name": "潤泰新",
+      "market": "twse",
+      "added": "2026-12-09",
+      "added_as_of": "2026-12-08",
+      "added_result": "pass",
+      "added_values": {
+        "close": 25.45,
+        "avg_volume_lots": 5360.848,
+        "pct_1000": 62.3362,
+        "holders": 99874,
+        "revenue_change_pct": 37.98,
+        "eps_ttm": 6.39,
+        "paid_years": 4
+      },
+      "latest": {
+        "as_of": "2026-12-08",
+        "result": "pass",
+        "values": {
+          "close": 25.45,
+          "avg_volume_lots": 5360.848,
+          "pct_1000": 62.3362,
+          "holders": 99874,
+          "revenue_change_pct": 37.98,
+          "eps_ttm": 6.39,
+          "paid_years": 4
+        }
+      },
+      "status": "active"
+    }
+  ]
+}

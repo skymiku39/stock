@@ -14,6 +14,8 @@ def network_side_collections_are_stubbed(monkeypatch):
     monkeypatch.setattr(collection, "collect_rss_archive", lambda root, tracked=(): {
         "status": "ok", "collected_at": collection.now_tw().isoformat(), "feeds_total": 1, "feeds_seen": 1})
     monkeypatch.setattr(collection, "collect_ex_rights", lambda root: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_shareholding", lambda root: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_trading_alerts", lambda root: {"status": "ok"})
     monkeypatch.setattr(collection, "crosscheck_prices", lambda root, date, expected=(): {"status": "ok", "date": date})
 
 
@@ -346,3 +348,64 @@ def test_collection_fallback_only_runs_when_nothing_else_collected_recently(tmp_
     status(attempted_at="2026-11-17T12:00:00+08:00", collection_complete=True, official_complete=True)
     assert collection.collection_fallback_due(tmp_path, now) == (False, "complete")
 
+
+
+def test_shareholding_runs_once_per_day_and_retries_failures(tmp_path, monkeypatch):
+    from bot import watchlist
+    clock = [dt.datetime(2026, 12, 8, 10, tzinfo=dt.timezone(dt.timedelta(hours=8)))]
+    monkeypatch.setattr(collection, "now_tw", lambda: clock[0])
+    monkeypatch.setattr(watchlist, "load", lambda root: SimpleNamespace(items=[]))
+    monkeypatch.setattr(collection, "collect_news", lambda *a: {"status": "ok"})
+    monkeypatch.setattr(collection, "collect_price", lambda *a: {"status": "ok"})
+    outcomes = [ValueError("tdcc down"), {"status": "ok", "data_date": "2026-12-04"}]
+    calls = []
+
+    def collect(root):
+        calls.append(1)
+        value = outcomes.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    monkeypatch.setattr(collection, "collect_shareholding", collect)
+    settings = SimpleNamespace(symbols=["2330"])
+    first = collection.collect_daily_inputs(tmp_path, settings)
+    assert first["shareholding"]["status"] == "failed" and first["complete"]
+    assert collection.collect_daily_inputs(tmp_path, settings)["shareholding"]["data_date"] == "2026-12-04"
+    collection.collect_daily_inputs(tmp_path, settings)
+    assert len(calls) == 2
+
+
+def test_extended_symbols_include_lowprice_universe_and_survive_bad_file(tmp_path, monkeypatch):
+    """#65：低價股名單併入擴充名單；名單檔不存在或損毀時不影響其他來源。"""
+    from bot import active_etf
+    monkeypatch.setattr(active_etf, "load_active_etfs", lambda root: [])
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/backtest_universe.json").write_text('{"symbols": [{"symbol": "2303"}]}', encoding="utf-8")
+    assert collection.extended_price_symbols(tmp_path) == ["2303"]               # 檔案不存在
+    path = tmp_path / collection.LOWPRICE_UNIVERSE_REL
+    path.write_text('{"symbols": [{"symbol": "1101", "status": "active"}, '
+                    '{"symbol": "1314", "status": "not_passing"}]}', encoding="utf-8")
+    assert collection.extended_price_symbols(tmp_path) == ["1101", "1314", "2303"]  # not_passing 仍收
+    assert collection.extended_price_symbols(tmp_path, include_lowprice=False) == ["2303"]
+    for broken in ("{not json", '{"symbols": 5}', '["1101"]'):
+        path.write_text(broken, encoding="utf-8")
+        assert collection.extended_price_symbols(tmp_path) == ["2303"]
+
+
+def test_collect_ex_rights_includes_lowprice_universe(tmp_path, monkeypatch):
+    from bot import ex_rights
+    from bot.stock_db import StockDB
+    monkeypatch.setattr(collection, "now_tw", lambda: dt.datetime(2026, 11, 17, 15, tzinfo=dt.timezone(dt.timedelta(hours=8))))
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/backtest_universe.json").write_text('{"symbols": [{"symbol": "2303"}]}', encoding="utf-8")
+    (tmp_path / collection.LOWPRICE_UNIVERSE_REL).write_text('{"symbols": [{"symbol": "1101"}]}', encoding="utf-8")
+    monkeypatch.setattr(ex_rights, "fetch_year", lambda year: [
+        {"symbol": s, "ex_date": f"{year}-07-01", "kind": "息", "prev_close": 10.0, "reference_price": 9.0,
+         "value_total": 1.0, "cash_dividend": 1.0, "stock_per_1000": 0.0, "market": "twse", "source_url": "x",
+         "retrieved_at": "x"} for s in ("2303", "1101", "9999")])
+    REAL_COLLECT_EX_RIGHTS(tmp_path)
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert sorted(r[0] for r in db.conn.execute("SELECT symbol FROM ex_rights_events")) == ["1101", "2303"]
+    finally:
+        db.close()

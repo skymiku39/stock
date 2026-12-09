@@ -26,8 +26,9 @@ class FakeSession:
         self.responses = list(responses)
         self.calls = []
 
-    def post(self, url, json=None, headers=None, timeout=None):
-        self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+    def post(self, url, json=None, headers=None, timeout=None, data=None, files=None):
+        self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout,
+                           "data": data, "files": files})
         r = self.responses.pop(0)
         if isinstance(r, Exception):
             raise r
@@ -147,3 +148,30 @@ def test_success_is_logged_without_token(caplog):
         assert n.send_plain("美股隔夜重點（12-01）\n第二行") is True
     assert "Discord 已送出：美股隔夜重點（12-01）" in caplog.text
     assert "第二行" not in caplog.text and "TOKEN123" not in caplog.text
+
+
+def test_send_embed_without_and_with_image():
+    import json as _json
+
+    n, s = _notifier([FakeResp(200, {"id": "999"}), FakeResp(200, {"id": "m1"}),
+                      FakeResp(200, {"id": "m2"})])
+    embed = {"title": "標題", "fields": []}
+    assert n.send_embed(embed) is True
+    assert s.calls[1]["json"] == {"embeds": [embed], "allowed_mentions": {"parse": []}}
+    assert s.calls[1]["headers"]["Content-Type"] == "application/json"
+
+    assert n.send_embed(embed, image=b"PNGDATA", image_name="o.png", content="<b>嗨</b>") is True
+    call = s.calls[2]
+    assert call["json"] is None and "Content-Type" not in call["headers"]
+    payload = _json.loads(call["data"]["payload_json"])
+    assert payload["attachments"] == [{"id": 0, "filename": "o.png"}]
+    assert payload["content"] == "嗨" and payload["embeds"] == [embed]
+    assert call["files"] == {"files[0]": ("o.png", b"PNGDATA", "image/png")}
+
+
+def test_send_embed_failure_and_disabled():
+    n, _ = _notifier([FakeResp(200, {"id": "999"}), FakeResp(400, {"code": 50035})])
+    assert n.send_embed({"title": "x"}) is False
+    n, _ = _notifier([RuntimeError("boom TOKEN123")])
+    assert n.send_embed({"title": "x"}) is False
+    assert dn.DiscordNotifier("", "", session=FakeSession([])).send_embed({"title": "x"}) is False

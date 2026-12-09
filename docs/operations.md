@@ -171,6 +171,89 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 結束碼 0 全部一致、1 名單內有標的尚未入庫或全市場日報沒有該代號、2 有價格不符。
 結果在 `data/price_crosscheck/<日期>.json`。
 
+**低價股流動性名單**（#59）用同一份全市場日報快取，列出收盤低於 30 元的普通股，並標出
+是否通過流動性門檻（20 日均量 ≥ 1,000 張，且 20 天每天都有成交）。不寫資料庫，也還沒加進排程器，
+要手動執行：
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_universe --root C:\skymiku\stock
+```
+
+- 預設日期是資料庫日 K 的最新日期，可用 `--date YYYY-MM-DD` 指定；該日必須已在快取裡。
+- 會先把 `data/cache/market_daily/` 往回補到 `--sessions`（預設 60）個交易日：每次請求間隔 3 秒，
+  單次最多 `--max-requests`（預設 60）次，沒補完下次接續；往回最多走 150 個日曆天。
+  休市日記在 `data/lowprice_universe/non_trading_days.json`，之後不再問。`--no-fetch` 只用現有快取。
+- 門檻可調：`--max-price`、`--min-avg-lots`、`--window`。
+- 輸出 `data/lowprice_universe/<日期>.json` 與 `latest.json`：參數、使用的交易日、各關檔數，以及每檔的
+  收盤價、20 日均量、20 日最低量、20 日均成交值、有成交的天數、沒通過的原因
+  （`avg_volume`、`not_traded_every_day`、`insufficient_sessions`）。某天沒有該檔的行情算成交量 0。
+- 上櫃日報的成交量不含盤後定價，比資料庫的上櫃成交量少一些，門檻對上櫃略偏嚴格。
+
+**注意股與處置股**（#63）每日收集會自動收最近 14 天與當天的交易狀態快照。回補區間、輸出名單分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --start 2026-06-01 --end 2026-12-08
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe	rading_alerts_report.json
+```
+
+查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
+
+**集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
+匯入舊快取、輸出名單的股東人數與大戶占比分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.shareholding --root C:\skymiku\stock --import-cache --report data\lowprice_universe\latest.json --output data\lowprice_universe\shareholding_report.json
+**低價股歷年現金股利**（#61）用除權息結果表一次查一段區間（每個市場一次請求），只存名單內的標的，
+已有的事件不覆寫；`--summary` 輸出每檔每年有沒有配現金股利與每股現金（上市「權息」列為 null）：
+
+```powershell
+.venv\Scripts\python.exe -m bot.ex_rights --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2021-01-01 --end 2025-12-31 --keep-existing --summary data\lowprice_universe\cash_dividend_years.json
+```
+
+**歷史月營收與季報回補**（`bot.financial_history`）從 MOPS 的全市場檔回補指定期間；已登錄的原始檔
+直接重用，不會重複下載。代號可用 `--symbols 2002,2845` 或 `--symbols-file`（`data/lowprice_universe/latest.json`
+取所有列，或純文字一行一個代號）。`--allow-missing` 把「該公司該期沒有資料」（上市前、下市後）
+記在輸出的 `missing`，不算進 `errors`，結束碼只反映請求與解析有沒有失敗。`--keep-existing` 讓資料庫
+已有的公司期別保持原樣（記在 `kept`，`data/fundamentals` 既有期別也不動），只補缺的；不加時會用歷史檔的值
+重寫既有列：
+
+```powershell
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --keep-existing --output work\lowprice-financial-backfill\result-real.json
+```
+
+寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，
+寫回前要確認雲端備份是新的。
+
+**低價股篩選報告**（#64）把價格、流動性、股權集中度、財務四組門檻套在 `data/lowprice_universe/latest.json`
+上，只讀資料庫，輸出 `data/lowprice_screen/latest.md`、`latest.json` 與當日檔。門檻在
+`config/lowprice_screen.json`（`null` 代表只當參考）。每項結果是 pass／fail／insufficient：歷史太短或缺某月、
+某季是「資料不足」，不算通過也不算沒通過。名單換日後若有新進的代號，先替整份名單補除權息（同時重寫
+`cash_dividend_years.json`，篩選用它判斷哪些代號的股利歷史已經回補過）與月營收、季報，再跑篩選：
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_universe --root C:\skymiku\stock --no-fetch
+.venv\Scripts\python.exe -m bot.ex_rights --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2021-01-01 --end 2025-12-31 --keep-existing --summary data\lowprice_universe\cash_dividend_years.json
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --keep-existing
+.venv\Scripts\python.exe -m bot.lowprice_screen --root C:\skymiku\stock
+```
+
+**低價股名單**（#65）：篩選結果由使用者看過後，併進 `config/lowprice_universe.json` 再提交（不會自動覆蓋）。
+已在名單上的標的保留加入日期與加入時的數值，只更新 `latest`；不再通過的標成 `status: not_passing`，
+仍然收日 K 與除權息，要不要移除由使用者決定。名單內的標的會併入每日收集的擴充名單
+（`extended_price_symbols`）、除權息每日更新與 `history_fetch` 的佇列（佇列跑完一輪、隔天併入，起點 2020-01）。
+`factor_research` 的 etf 名單不含這份名單。
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_screen --root C:\skymiku\stock --export-universe config\lowprice_universe.json --include-insufficient
+```
+
+新加入、還沒有日 K 的標的用 `kline_backfill` 一次補到 2019 年（每檔每月一次請求，結束時檢查既有資料逐筆不變）。
+已有日 K 的標的只補缺的年份（用 `--end` 限定），避免重抓既有月份：
+
+```powershell
+.venv\Scripts\python.exe -m bot.kline_backfill --root C:\skymiku\stock --universe work\lowprice-kline\new.json --start 2019-01-01 --delay 3 --report work\lowprice-kline\report-new.json
+```
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
 `src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
@@ -332,7 +415,12 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ## 〇・七、美股隔夜重點
 
-每個平日 08:00 產生一次、08:50 再更新一次，內容是美股行情加上隔夜美國新聞的候選清單。目前不呼叫模型，`summary.status` 會是 `pending_model`；模型摘要要等額度恢復後另外接上。
+每個平日 08:00 產生一次、08:50 再更新一次，內容是美股行情、台指期夜盤、隔夜美國新聞的候選清單，以及模型整理的重點。
+
+- 模型摘要：用 `.env` 設定的模型（`LLM_PROVIDER`）把行情、夜盤與前 30 則候選新聞整理成一句總結、3～5 個重點（標利多／利空／中性、相關台股、來源連結）與開盤前觀察。當天已有成功的摘要就沿用，不會再呼叫一次。加 `--no-model` 可以不呼叫模型。
+- 模型不能用時，`summary.status` 是 `unavailable`，`summary.note` 會寫實際原因（例：「設定的模型 gpt-6-sol 不在這個 Codex 帳號目前可用的清單，要改 .env 的 CODEX_APP_SERVER_MODEL」、額度用完到什麼時候、登入失效），通知裡也會顯示這句話，並改列規則篩選的焦點新聞。
+- 通知內容：Discord 是一張卡片（指數、台股 ADR 與折溢價、科技股強弱、夜盤、匯率、重點或焦點新聞）加一張圖（隔夜漲跌幅橫條、近 22 個交易日走勢），圖另存 `data/overnight_brief/<日期>.png`；卡片送不出去時退回純文字。Telegram 是同內容的長版文字。本機通知維持四行短版。顏色依台股習慣：紅漲、綠跌。
+- 08:00 那則送出時還沒有摘要、08:50 才產生的話，會在 Discord 與 Telegram 補送一則只有摘要的訊息（一天最多一次，`summary_notified_at` 記錄）。
 
 ```powershell
 uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
@@ -343,7 +431,7 @@ uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 - 看的地方：系統匣視窗的「美股隔夜」卡片（行情與提醒），儀表板「美股隔夜重點」頁（完整行情、候選新聞與連結）。
 - 新聞範圍：前一個平日 21:00 到產生當下，只取美國來源、排除官媒。來源是每日 RSS 存檔，所以**前提是電腦整晚開著**；連續兩小時以上沒有收到任何新項目時，檔案的 `warnings` 會寫出是哪一段。
 - 行情每次都重新抓（不沿用當天的快取）。為什麼：當天的行情快取可能是美股盤中抓的，不是收盤。重抓也會更新 `data/macro/` 當天的快取。
-- 候選新聞是規則篩選（同一件事越多家報導排越前面），只是之後交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
+- 候選新聞是規則篩選（同一件事越多家報導排越前面），是交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
 - 排程設定：`SCHEDULER_OVERNIGHT_BRIEF_ENABLED`（預設 true）與 `SCHEDULER_OVERNIGHT_BRIEF_TIME`、`_END_TIME`、`_UPDATE_TIME`、`_UPDATE_END_TIME`。台股休市日不會另外判斷，平日都會產生。
 - 台指期夜盤：每次產生時一併抓 TAIFEX MIS 的盤後行情（`bot.night_futures`），寫進 `night_futures` 欄位、通知多一行、系統匣與儀表板也會顯示；同時存到 `data/night_futures/<夜盤開始日>.json` 與 `latest.json`，原始回應登錄為 `taifex_mis_night`。抓不到時只寫警告。
   - 為什麼不用期交所 OpenAPI 的日報：日報收盤後才更新，夜盤那一列記在夜盤結束後那個交易日，早上 08:00 還拿不到昨晚的夜盤。
@@ -575,6 +663,25 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 常見失敗：`gateway token rejected`＝token 錯或使用者被停用；`gateway not ready or Google login expired`
 ＝NAS 上的 Google 登入失效，要到閘道重新登入；`gateway unreachable`＝Tailscale 沒連上。
+
+### 4.4.3 Claude API（LLM 提供者，計費）
+
+`LLM_PROVIDER=claude` 時，研究、簡報、問答與美股隔夜重點的模型摘要都改走 Claude API（Anthropic 官方 SDK，`bot/claude_client.py`）。
+
+- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數會記在該次的 metadata。
+- 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
+- 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
+- 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫。
+- 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
+- 日誌與狀態檔不記金鑰。
+
+設定（只需做一次）：
+1. 到 Claude Console 建立 API 金鑰，自己貼進 `.env`：`ANTHROPIC_API_KEY=<金鑰>`。
+2. 檢查金鑰與模型（不產生內容、不計費）：`uv run python -m bot.claude_client`，要看到「健康檢查：可用」。
+3. 實際送一則（會計費，幾美分以內）：`uv run python -m bot.claude_client --test "用一句話自我介紹"`。
+4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
+
+常見失敗：`authentication`＝金鑰無效；`quota: HTTP 400 … credit balance is too low`＝餘額用完；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
 
 ### 4.5 程式當掉（未正常出場）
 

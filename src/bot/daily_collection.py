@@ -99,8 +99,27 @@ EXTENDED_RETIRED_DAYS = 90         # 最新日 K 比目標日舊這麼多天的�
 EXTENDED_MAX_MONTHS = 6            # 落後太久時一次最多補幾個月；更早的交給 history_fetch
 
 
-def extended_price_symbols(root):
-    """回傳擴充名單的台股代號；任何一個來源讀不到都不影響其他來源。"""
+LOWPRICE_UNIVERSE_REL = "config/lowprice_universe.json"
+
+
+def lowprice_universe_symbols(root):
+    """#65：使用者確認過的低價股名單（`config/lowprice_universe.json`）。
+
+    不再通過篩選的標的只在名單上標記，仍然收日 K（持有中的部位還需要），所以這裡回傳全部列。
+    檔案不存在或損毀時回傳空清單，不影響其他來源。
+    """
+    try:
+        doc = json.loads((Path(root) / LOWPRICE_UNIVERSE_REL).read_text(encoding="utf-8"))
+        return [str(row.get("symbol", "")).strip() for row in doc.get("symbols", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def extended_price_symbols(root, *, include_lowprice=True):
+    """回傳擴充名單的台股代號；任何一個來源讀不到都不影響其他來源。
+
+    include_lowprice=False：不含 #65 的低價股名單（`factor_research` 的 etf 名單要維持原本的定義）。
+    """
     from bot.active_etf import load_tracked_etfs, list_holdings_dates, load_holdings
     symbols = set()
     try:
@@ -128,6 +147,8 @@ def extended_price_symbols(root):
         symbols.update(load_held_symbols(Path(root)))
     except Exception:
         pass
+    if include_lowprice:
+        symbols.update(lowprice_universe_symbols(root))
     return sorted(s for s in symbols if _TW_SYMBOL.match(s))
 
 
@@ -226,13 +247,18 @@ def collect_extended_prices(root, symbols, target, previous, *, budget=None, del
 
 
 def collect_ex_rights(root):
-    """更新今年的除權息事件（只存回測名單內的標的，與 `bot.ex_rights` 的預設一致）。
+    """更新今年的除權息事件（只存回測名單與低價股名單內的標的）。
 
     為什麼每天做：回測靠這張表調整除權息跳空；只在回補時抓一次的話，新的除權息日會被當成下跌。
     """
     from bot import ex_rights
     from bot.backtest_universe import load_universe
     symbols = set(load_universe(Path(root) / "config/backtest_universe.json"))
+    lowprice = Path(root) / "data/lowprice_universe/latest.json"
+    if lowprice.exists():   # #61：低價股名單的新除息事件也要收，配息門檻才會跟著更新
+        from bot.financial_history import load_symbols_file
+        symbols |= set(load_symbols_file(lowprice))
+    symbols |= set(lowprice_universe_symbols(root))   # #65：名單內漲回 30 元以上的也要繼續收
     year = now_tw().year
     rows = [r for r in ex_rights.fetch_year(year) if r["symbol"] in symbols]
     db = StockDB.open(root=root)
@@ -246,6 +272,22 @@ def collect_ex_rights(root):
         raise ValueError("ex-rights readback has fewer rows than were saved")
     return {"status": "ok", "collected_at": now_tw().isoformat(), "year": year, "saved": saved,
             "stored_this_year": stored, "latest_ex_date": latest}
+
+
+def collect_shareholding(root):
+    """集保戶股權分散表（#62）：來源只有最新一週，那一週已經收過就不再寫入。"""
+    from bot.shareholding import collect
+    return collect(root)
+
+
+def collect_trading_alerts(root):
+    """注意股、處置股（最近 14 天，漏收的日子會補上）與今天的交易狀態快照（#63）。"""
+    from bot.trading_alerts import collect_daily
+    return collect_daily(root)
+
+
+# 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
+ONCE_A_DAY = ("shareholding", "trading_alerts")
 
 
 def collect_daily_inputs(root, settings, *, force=False):
@@ -330,6 +372,15 @@ def _collect_daily_inputs(root, settings, *, force=False):
             result["ex_rights"] = collect_ex_rights(root)
         except Exception as exc:
             result["ex_rights"] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
+    for key in ONCE_A_DAY:
+        old = previous.get(key, {}) if previous.get("date") == date else {}
+        if not force and old.get("status") == "ok":
+            result[key] = old
+            continue
+        try:
+            result[key] = globals()[f"collect_{key}"](root)
+        except Exception as exc:
+            result[key] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
     result["complete"] = not result["errors"] and now_tw().date().isoformat() == date
     result["finished_at"] = now_tw().isoformat()
     atomic_json(path, result)

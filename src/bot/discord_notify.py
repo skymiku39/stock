@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -78,11 +79,40 @@ class DiscordNotifier:
             self.logger.warning("Discord 發送例外")
             return False
 
+    def send_embed(self, embed: dict, *, image: Optional[bytes] = None,
+                   image_name: str = "chart.png", content: str = "") -> bool:
+        """同步送出一張嵌入卡片，可附一張圖（卡片用 attachment://<image_name> 引用）。
+
+        回傳是否成功；未設定回 False。不拋例外。
+        """
+        if not self._enabled:
+            return False
+        payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
+        if content:
+            payload["content"] = to_discord_text(content)
+        try:
+            with self._lock:
+                channel = self._dm_channel()
+                if not channel:
+                    return False
+                url = f"{API_BASE}/channels/{channel}/messages"
+                if image:
+                    payload["attachments"] = [{"id": 0, "filename": image_name}]
+                    return self._post(url, payload, files={
+                        "files[0]": (image_name, image, "image/png")}) is not None
+                return self._post(url, payload) is not None
+        except Exception:  # noqa: BLE001 - 例外內容可能含標頭，不記
+            self.logger.warning("Discord 發送例外")
+            return False
+
     # ------------------------------------------------------------------
 
-    def _headers(self) -> dict:
-        return {"Authorization": f"Bot {self.bot_token}", "Content-Type": "application/json",
-                "User-Agent": "DiscordBot (stock-bot, 1.0)"}
+    def _headers(self, *, json_body: bool = True) -> dict:
+        headers = {"Authorization": f"Bot {self.bot_token}",
+                   "User-Agent": "DiscordBot (stock-bot, 1.0)"}
+        if json_body:  # 附檔時由 requests 自己產生 multipart 的 Content-Type
+            headers["Content-Type"] = "application/json"
+        return headers
 
     def _dm_channel(self) -> str:
         if not self._channel_id:
@@ -90,9 +120,14 @@ class DiscordNotifier:
             self._channel_id = str((data or {}).get("id") or "")
         return self._channel_id
 
-    def _post(self, url: str, payload: dict) -> Optional[dict]:
+    def _post(self, url: str, payload: dict, files: Optional[dict] = None) -> Optional[dict]:
         for attempt in range(2):
-            resp = self._session.post(url, json=payload, headers=self._headers(), timeout=10)
+            if files:
+                resp = self._session.post(url, data={"payload_json": json.dumps(payload)},
+                                          files=files, headers=self._headers(json_body=False),
+                                          timeout=30)
+            else:
+                resp = self._session.post(url, json=payload, headers=self._headers(), timeout=10)
             if resp.status_code == 429 and attempt == 0:
                 wait = _retry_after(resp)
                 if wait is not None and wait <= MAX_RETRY_AFTER:

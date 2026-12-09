@@ -201,6 +201,11 @@ def _capture_kline_response(
         return ""
 
 
+def _twse_day_is_final(day: dt.date, now: dt.datetime) -> bool:
+    from bot.price_crosscheck import is_final
+    return is_final(day, now)
+
+
 def fetch_monthly_kline_with_meta(
     ticker: str,
     year: int,
@@ -214,7 +219,8 @@ def fetch_monthly_kline_with_meta(
     """抓單月日 K 並回傳 HTTP 狀態。"""
     log = logger or get_logger("technicals")
     source_date = f"{year:04d}-{month:02d}"
-    retrieved_at = now_tw().isoformat(timespec="seconds")
+    now = now_tw()
+    retrieved_at = now.isoformat(timespec="seconds")
     if market == "tpex":
         provenance: Dict[str, str] = {}
         rows = _fetch_tpex_monthly_kline(
@@ -330,6 +336,9 @@ def fetch_monthly_kline_with_meta(
             continue
         d = _roc_to_iso(str(r[i_date]).strip())
         if not d:
+            continue
+        if not _twse_day_is_final(d, now):
+            # 收盤當天 15:00 前：成交量還沒含盤後零股，不回傳，下次再抓（#73）
             continue
         out.append({
             "date": d.isoformat(),

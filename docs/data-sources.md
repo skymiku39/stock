@@ -17,12 +17,16 @@
 | 估值 (上櫃) | `tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis` | 估值面 (上櫃) | 否 | 本地 cache |
 | **股利分派 (上市)** | `openapi.twse.com.tw/v1/opendata/t187ap45_L` | 現金/股票股利 (依股利年度彙總) | 否 | 舊端點 `t187ap46_L_ex` 已失效；本地 history 累積舊年度 |
 | **股利分派 (上櫃)** | `mopsfin.twse.com.tw/opendata/t187ap45_O.csv` | 股利 (上櫃 CSV) | 否 | 本地 cache |
+| 除權息結果（歷年現金股利） | TWSE `TWT49U`／TPEx `exDailyQ`（`bot.ex_rights`） | 回測除權息調整；低價股「近 5 年配現金股利年數」（#61，除息日年份；「息」「權息」算有配） | 否 | 可指定區間，一次查五年；上市「權息」列拆不出現金金額（存 NULL）。`--start/--end` 回補時原始回應登錄為 `twse_ex_rights`／`tpex_ex_rights`；每日收集更新今年（回測名單＋低價股名單） |
 | 季報 EPS/三率 | `openapi.twse.com.tw/v1/opendata/t187ap06_L_*` (+ TPEx) | EPS、毛利率/營益率/淨利率（只有最新一季，累計值轉單季） | 否 | 本地 cache `data/fundamentals/<ticker>/quarterlies_raw.json` |
 | 歷史月營收／季報（回補） | `mopsov.twse.com.tw/nas/t21/{sii,otc}/t21sc03_{民國年}_{月}.csv`、`mopsov.twse.com.tw/mops/web/ajax_t163sb04`（POST） | 指定期間的月營收與累計損益表 | 否 | `python -m bot.financial_history`；預設每次請求間隔 3 秒、重試 3 次；原始檔留在 `data/raw/*_history_*` |
 | 日 K 線 | TWSE `STOCK_DAY` / TPEx `tradingStock` | 技術面 K 線 | 否 | 本地 SQLite `price_history`；上櫃成交量含盤後定價交易（見 `bot.price_crosscheck`） |
+| 全市場單日行情 | TWSE `MI_INDEX`（`type=ALLBUT0999`）／TPEx 上櫃日報（`afterTrading/otc`） | 日 K 交叉核對（`bot.price_crosscheck`）；低價股流動性名單（`bot.lowprice_universe`，收盤價、20 日均量／最低量／均成交值）；低價股篩選報告的 60 日報酬與 ATR 參考欄位（`bot.lowprice_screen`，未還原除權息） | 否 | 原始回應快取在 `data/cache/market_daily/`，任一市場少於 300 檔不存檔，收盤當天 15:00 前抓的也不存檔（上市成交量約 14:45 後才含盤後零股，#73）；逐檔日 K（`STOCK_DAY`）當天 15:00 前抓到的當天那一列同樣不寫入；全市場日報只用來核對與篩選，不寫 `price_history`。上櫃日報成交量不含盤後定價，比逐檔端點少約 0～25% |
 | 全市場收盤均價 | `openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL` | ADR 溢價算現貨 | 否 | yfinance `.TW` |
 | 三大法人籌碼 | TWSE OpenAPI (法人/借券/融資) | 籌碼面 | 否 | 本地 cache |
-| 集保股權分散 | TDCC OpenData | 大戶 vs 散戶 | 否 | 本地 cache |
+| 注意股／處置股 | 上市 `twse.com.tw/rwd/zh/announcement/notice`、`/punish`；上櫃 `tpex.org.tw/www/zh-tw/bulletin/attention`、`/disposal`（`bot.trading_alerts`，#63） | 低價股排除價量異常（存 `trading_attention`、`trading_disposal`） | 否 | 可指定區間，一次查完不分頁（回應總數與列數不符就拒收）；沒有文件的網頁 JSON，欄位不符整份拒收。每日收集收最近 14 天（漏收會補）；已有的列不覆寫。`編號` 每天重來，不當鍵。處置區間查詢回傳「處置期間重疊」的公告 |
+| 交易狀態快照 | 上市 `openapi.twse.com.tw/v1/exchangeReport/TWT85U`（分盤集合競價）、`TWTAWU`（暫停交易）；上櫃 `tpex.org.tw/openapi/v1/tpex_cmode`（變更交易、分盤、管理股、停止交易等旗標） | 目前是否列管（存 `trading_status_snapshots`） | 否 | 只有當下，沒有歷史，從 2026-12-08 起每天收一次。「全額交割」兩邊都沒有專屬端點，可能含在變更交易裡（未驗證） |
+| 集保股權分散 | TDCC OpenData `getOD.ashx?id=1-5` | 個股頁大戶 vs 散戶（`bot.chip_distribution`）；每週全市場存表 `shareholding_distribution`（`bot.shareholding`，#62：股東人數、400／1,000 張以上占比） | 否 | 只有最新一週（資料日期每週五），歷史從 2026-12-04 往後累積，另匯入舊快取 09-11、09-18、09-24 三週（quality_status=cached）。每日收集一天試一次，那一週已收過就不寫。表頭、日期、每檔 17 級與「1～15 級 − 第 16 級 = 第 17 級」都要對，單檔不符只拒收那一檔。沒有瀏覽器標頭會無限轉址。網站個股查詢（`smWeb/qryStock`）可查一年內各週，只用來核對 |
 | **法說會行事曆** | `mopsov.twse.com.tw/mops/web/ajax_t100sb02_1` | 法說會日曆 | 否 | 舊主機 `mops.twse.com.tw` 會被安全性阻擋；可用 `MOPS_HOST` 覆寫主機 |
 | **法說簡報原文** | MOPS 行事曆 `presentation_url` → `data/mops_downloads/` | `research_ticker` 的 `presentation_block` | 否 | 先讀本地 TXT/HTML/PDF；不足時自動下載近 2 場並抽字；失敗則該段為「(無)」 |
 | **量化證據** | 本地 fundamentals / chips / etf_holdings | `research_ticker` 的 `quant_block` | 否 | 基本面先讀 cache，空才補抓；籌碼用傳入或近 5 日；ETF 共識只讀本地持股 |
