@@ -72,6 +72,25 @@ def test_scheduler_smile_watch_job_needs_config_file(tmp_path) -> None:
     assert (found.window_start, found.window_end) == (dt.time(9, 0), dt.time(13, 30))
 
 
+def test_paused_watch_is_not_eligible_but_other_jobs_are(tmp_path) -> None:
+    from bot import watch_control
+    from bot.scheduler import Scheduler
+
+    config = tmp_path / "config" / "smile_watch.json"
+    config.parent.mkdir()
+    config.write_text('{"targets": [{"symbol": "1514", "reference": 105}]}', encoding="utf-8")
+    sch = Scheduler(_settings(scheduler_market_hours_only=False), project_root=tmp_path, dry_run=True)
+    watch = next(j for j in sch.jobs if j.name == "smile_watch")
+    other = next(j for j in sch.jobs if j.name == "macro")
+    now = dt.datetime(2026, 10, 16, 10, 0)
+    assert sch._job_eligible(watch, now, once=False)
+    watch_control.set_watch_paused(tmp_path, True)
+    assert not sch._job_eligible(watch, now, once=False)
+    assert sch._job_eligible(other, now, once=False)
+    watch_control.set_watch_paused(tmp_path, False)
+    assert sch._job_eligible(watch, now, once=False)
+
+
 def test_scheduler_research_extra_args_parsed() -> None:
     from bot.scheduler import Scheduler
 

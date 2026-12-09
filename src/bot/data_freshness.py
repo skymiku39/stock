@@ -198,7 +198,8 @@ def _etf_holdings(root: Path, now: dt.datetime) -> Dict[str, Any]:
                 stale.append(f"{etf.symbol}（{dates[0].isoformat()}）")
         else:
             daily.append((etf.symbol, dates[0]))
-    # 每日揭露的 ETF 和同期其他 ETF 比：有些投信（00986A、00997A、00402A）固定比同期晚兩個交易日揭露，
+    # 每日揭露的 ETF 和同期其他 ETF 比：有些投信（00986A、00997A、00402A）通常比同期晚兩個交易日揭露
+    # （不固定：2026-11-28～12-01 來源頁四天沒更新，落後到 4 個工作日，那次的警告是對的），
     # 拿固定的預期日去量會天天誤報；落後同期最新 3 個工作日以上才算過期。
     # 參考日（大家最新的那天）本身也落後預期日太多時，代表可能全部停更，改回用預期日判斷。
     reference = max((d for _, d in daily), default=None)

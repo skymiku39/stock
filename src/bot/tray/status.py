@@ -8,6 +8,9 @@
 - data/notifications/history.jsonl 本機通知紀錄
 - data/etf_focus/latest.json       ETF 關注名單
 - data/overnight_brief/latest.json 美股隔夜重點（只讀，不影響健康等級）
+- data/control/watch_control.json  盯盤與通知的暫停開關（系統匣自己寫的，bot.watch_control）
+- 各環境的 .kill_switch 旗標檔      只看檔案在不在（bot.tray.control.kill_switch_engaged）
+這幾項（盯盤暫停、通知暫停、Kill Switch）會變成黃色的檢查項目，計入整體等級。
 """
 from __future__ import annotations
 
@@ -148,6 +151,9 @@ class TraySnapshot:
     scheduler_state: str = ""
     heartbeat_age_seconds: Optional[float] = None
     running_jobs: List[str] = field(default_factory=list)
+    watch_paused: bool = False
+    notify_paused_until: str = ""  # 通知暫停到何時（ISO）；空字串＝沒有暫停
+    kill_switch: List[str] = field(default_factory=list)  # 已拉起的環境（正式、模擬）
     read_at: str = ""
 
     def problems(self) -> List[Check]:
@@ -391,6 +397,24 @@ def read_snapshot(root: Path, now: dt.datetime) -> TraySnapshot:
         levels.append(UNKNOWN)
         headline = headline or "還沒有資料新鮮度檢查的結果"
 
+    # 手動開關：不論讀不讀得到 freshness 都要顯示，放在最前面
+    from bot import watch_control
+    from bot.tray import control
+    paused = watch_control.watch_paused(root)
+    notify_until = watch_control.notify_paused_until(root, now)
+    kill_sides = control.kill_switch_engaged(root)
+    manual = []
+    if paused:
+        manual.append(Check("盯盤", WARN, "已暫停：排程器不會啟動盯盤，停損與獲利訊號都不會判斷"))
+    if notify_until is not None:
+        manual.append(Check("盯盤通知", WARN, f"暫停到 {notify_until.strftime('%m-%d %H:%M')}；"
+                                              "期間的提醒只寫進紀錄檔，恢復後不會補發"))
+    if kill_sides:
+        manual.append(Check("Kill Switch", WARN,
+                            f"已拉起（{'、'.join(kill_sides)}）：所有新進場單會被拒絕"))
+    checks[0:0] = manual
+    levels.extend(c.status for c in manual)
+
     level = _worst(levels)
     if not headline:
         problems = [c for c in checks if c.status in (WARN, FAIL)]
@@ -409,4 +433,7 @@ def read_snapshot(root: Path, now: dt.datetime) -> TraySnapshot:
                         notifications=read_notifications(root), focus=read_focus(root),
                         overnight=read_overnight(root, now),
                         scheduler_state=scheduler_state, heartbeat_age_seconds=heartbeat_age,
-                        running_jobs=running, read_at=now.isoformat(timespec="seconds"))
+                        running_jobs=running, watch_paused=paused,
+                        notify_paused_until=(notify_until.isoformat(timespec="seconds")
+                                             if notify_until else ""),
+                        kill_switch=kill_sides, read_at=now.isoformat(timespec="seconds"))

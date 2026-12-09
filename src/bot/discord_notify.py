@@ -68,9 +68,13 @@ class DiscordNotifier:
                 channel = self._dm_channel()
                 if not channel:
                     return False
-                return self._post(f"{API_BASE}/channels/{channel}/messages",
+                sent = self._post(f"{API_BASE}/channels/{channel}/messages",
                                   {"content": to_discord_text(text),
                                    "allowed_mentions": {"parse": []}}) is not None
+            if sent:
+                # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
+                self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
+            return sent
         except Exception:  # noqa: BLE001 - 例外內容可能含標頭，不記
             self.logger.warning("Discord 發送例外")
             return False

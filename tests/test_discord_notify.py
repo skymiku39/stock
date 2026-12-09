@@ -142,6 +142,14 @@ def test_cli(monkeypatch, capsys, configured, ok, code):
     assert "SECRETTOKEN" not in out
 
 
+def test_success_is_logged_without_token(caplog):
+    n, _ = _notifier([FakeResp(200, {"id": "999"}), FakeResp(200, {"id": "m1"})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("美股隔夜重點（12-01）\n第二行") is True
+    assert "Discord 已送出：美股隔夜重點（12-01）" in caplog.text
+    assert "第二行" not in caplog.text and "TOKEN123" not in caplog.text
+
+
 def test_send_embed_without_and_with_image():
     import json as _json
 

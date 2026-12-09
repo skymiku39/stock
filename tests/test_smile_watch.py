@@ -243,6 +243,29 @@ def test_telegram_failure_does_not_block_local_notify(tmp_path):
     assert len(local) == 1 and "持股開盤跳空 1514" in local[0]
 
 
+def test_notify_all_paused_sends_nothing_and_logs(caplog):
+    import logging
+    from bot.smile_watch import make_notify_all
+    sent = []
+    logger = logging.getLogger("test-notify-paused")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        make_notify_all([sent.append], logger, paused=lambda: True)("第一行\n第二行")
+    assert sent == []
+    assert "盯盤通知暫停中，未送出：第一行｜第二行" in caplog.text
+
+
+def test_notify_all_not_paused_or_paused_raises_still_sends():
+    from bot.smile_watch import make_notify_all
+    sent = []
+    make_notify_all([sent.append], paused=lambda: False)("a")
+
+    def broken():
+        raise OSError("control file")
+
+    make_notify_all([sent.append], paused=broken)("b")
+    assert sent == ["a", "b"]
+
+
 def test_state_drops_malformed_entries_and_merges_todays_alert_log(tmp_path):
     """狀態檔被改壞（鍵與欄位被截斷）時不重複提醒：格式不對的丟掉、今天的提醒從 alerts.jsonl 補回。"""
     import json as _json
@@ -268,3 +291,11 @@ def test_state_drops_malformed_entries_and_merges_todays_alert_log(tmp_path):
     assert watcher.handle_open_gap("00935", quote, today, 3.0) is False and sent == []
     assert watcher.open_gap_pending(["0050", "00935", "1513"], today) == ["1513"]
     assert watcher.handle_open_gap("1513", quote, today, 3.0) is True and len(sent) == 1
+
+
+def test_open_gap_below_threshold_is_logged(tmp_path, caplog):
+    import logging
+    watcher = SmileWatcher(tmp_path, None, logging.getLogger("t-gap"))
+    with caplog.at_level(logging.INFO, logger="t-gap"):
+        assert not watcher.handle_open_gap("1514", gap_quote(101.0), DAY, 3.0)
+    assert "1514 開盤跳空已判斷" in caplog.text and "+1.00%" in caplog.text

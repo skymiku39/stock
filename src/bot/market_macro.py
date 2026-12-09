@@ -820,6 +820,22 @@ def _save_cache(snap: MacroSnapshot, root: Optional[Path]) -> Path:
 # ----------------------------------------------------------------------
 
 
+# 美股最晚在台北時間 05:00 收盤（冬令）；留一小時讓資料來源更新收盤價。
+US_CLOSE_SETTLED_TW = dt.time(6, 0)
+
+
+def _cached_before_us_close(snap: MacroSnapshot, now: dt.datetime) -> bool:
+    """當日快取是不是在美股收盤前抓的、而現在已經收盤。抓取時間讀不懂時不重抓。"""
+    try:
+        fetched = dt.datetime.fromisoformat(snap.fetched_at)
+    except (TypeError, ValueError):
+        return False
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=now.tzinfo)
+    settled = dt.datetime.combine(now.date(), US_CLOSE_SETTLED_TW, tzinfo=now.tzinfo)
+    return fetched < settled <= now
+
+
 def fetch_macro_snapshot(
     *,
     root: Optional[Path] = None,
@@ -839,6 +855,10 @@ def fetch_macro_snapshot(
 
     if use_cache and not force_refresh:
         cached = _load_cache(today, root)
+        if cached is not None and not cache_only and _cached_before_us_close(cached, now_tw()):
+            # 例：週六 00:25 抓到的是週五美股盤中價，不重抓的話整個週末都被當成收盤價。
+            log.info("macro 快取是美股收盤前抓的（%s），重抓一次", cached.fetched_at)
+            cached = None
         if cached is not None:
             log.info("macro 命中快取 %s", today)
             return cached

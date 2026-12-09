@@ -384,10 +384,31 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   要立刻更新可執行 `python -m bot.smile_watch --config config/smile_watch.json --once`）。
 - **按視窗的 X**：預設收進系統匣，程式繼續執行，從圖示再點開。視窗右上的「關閉時最小化到系統匣」
   開關關掉後，按 X 會結束系統匣程式（背景排程不受影響）。設定存在 `data/tray/settings.json`。
-- **右鍵**：開啟儀表板、ETF 關注名單、前瞻追蹤、今日摘要、通知與盯盤提醒紀錄、log 資料夾。
+- **右鍵**：開啟儀表板、ETF 關注名單、前瞻追蹤、今日摘要、通知與盯盤提醒紀錄、log 資料夾，以及下面的「管理」。
 - **儀表板**：沒在執行時由系統匣啟動（127.0.0.1:8501，紀錄在 `log/tray_dashboard.log`），再用 Edge 的
   應用程式模式開獨立視窗；選單另有連結可用預設瀏覽器開。由系統匣啟動的儀表板會在系統匣結束時一起關。
-- 尚未實作：管理動作（立即收集、排程器啟停、盯盤與通知暫停、Kill Switch）與登入時自動啟動。
+- **管理**（右鍵選單的「管理」子選單；主視窗最下面的「管理」卡片有同樣的按鈕）。管理動作由系統匣的
+  Tk 執行緒觸發，耗時的放背景執行緒，同時只跑一個，結果用本機通知回報：
+  - **立即收集一次**：依序跑 `bot.daily_collection` 與 `bot.daily_research --collect-only`，輸出附加到
+    `log/tray_collect.log`。背景的 `daily_inputs`／`collection`／`research` 正在跑時拒絕；兩個指令回
+    結束碼 4（背景已有人在收集）時視為略過。
+  - **排程器 → 啟動／停止／重啟**：用 PowerShell 對 Windows 排程工作「SkyMiku Stock Daily Scheduler」
+    做 `Start-`／`Stop-ScheduledTask`，停止時等排程器程序（`scheduler_status.json` 的 pid）結束，
+    最多 30 秒。停止與重啟會先跳確認視窗；**有工作正在執行（盯盤除外）時拒絕**，避免打斷收集或研究。
+    盯盤不算在內（盤中整段都在跑），所以盤中重啟會讓盯盤中斷到下一分鐘被重新啟動。
+  - **盯盤（實際持股提醒）**：點一下切換啟用／暫停（打勾＝啟用）。暫停後排程器不再啟動盯盤、執行中的
+    盯盤下一輪就結束，**停損與獲利訊號都不會判斷**，直到恢復；暫停時圖示變黃。`--once` 手動查詢不受影響。
+  - **盯盤通知 → 暫停 1 小時／暫停到今天結束／恢復通知**：期間盯盤照常判斷、照常寫
+    `alerts.jsonl` 與狀態檔，但不送 Telegram、本機通知與 Discord（日誌留一筆「盯盤通知暫停中，未送出」）。
+    **暫停期間的提醒恢復後不會補發**。到期自動恢復。
+  - **Kill Switch**（打勾＝已拉起）：同儀表板的做法，正式與模擬兩邊的旗標檔一起建立／移除；拉起與解除
+    都會先確認。拉起時圖示變黃。
+  - **登入時自動啟動**（打勾＝已啟用）：在目前使用者的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+    寫一個值 `StockLabTray`（`pythonw.exe -m bot.tray --root <專案根目錄>`），不需要系統管理員。
+    關掉的方法：取消選單的勾，或到「工作管理員 → 啟動應用程式」停用，或刪除該登錄值。
+  - 盯盤與通知的暫停開關存在 `data/control/watch_control.json`
+    （`{"watch_paused": bool, "notify_paused_until": "ISO 時間"}`）；檔案壞掉或讀不到一律視為沒有暫停，
+    不會讓盯盤或通知停掉。
 - 相依：`pystray`、`customtkinter`（2026-11-20 新增）。狀態來源見 `bot/tray/status.py` 開頭。
 
 ---

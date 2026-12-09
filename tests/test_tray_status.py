@@ -67,6 +67,31 @@ def test_stale_freshness_file_adds_warning(tmp_path):
     assert snap.level == tray_status.WARN and snap.checks[0].name == "狀態檢查"
 
 
+def test_manual_switches_show_up_as_warnings_even_without_freshness(tmp_path):
+    from bot import watch_control
+    write(tmp_path, "data/scheduler_status.json", scheduler())
+    snap = tray_status.read_snapshot(tmp_path, NOW)
+    assert snap.level == tray_status.UNKNOWN and not snap.watch_paused
+    assert snap.notify_paused_until == "" and snap.kill_switch == []
+
+    watch_control.set_watch_paused(tmp_path, True)
+    watch_control.set_notify_pause(tmp_path, NOW + dt.timedelta(hours=1))
+    flag = tmp_path / "data" / ".kill_switch"
+    flag.write_text("x", encoding="utf-8")
+    snap = tray_status.read_snapshot(tmp_path, NOW)
+    assert snap.level == tray_status.WARN
+    assert [c.name for c in snap.checks[:3]] == ["盯盤", "盯盤通知", "Kill Switch"]
+    assert all(c.status == tray_status.WARN for c in snap.checks[:3])
+    assert "暫停到 11-20 11:00" in snap.checks[1].detail
+    assert "已拉起（正式）" in snap.checks[2].detail
+    assert snap.watch_paused and snap.kill_switch == ["正式"]
+    assert snap.notify_paused_until.startswith("2026-11-20T11:00")
+
+    # 通知暫停到期後就不再顯示
+    snap = tray_status.read_snapshot(tmp_path, NOW + dt.timedelta(hours=2))
+    assert [c.name for c in snap.checks] == ["盯盤", "Kill Switch"]
+
+
 def test_holdings_stop_gap_and_stale_quote(tmp_path):
     base = {"symbol": "1514", "price": 68.0, "lots": 5, "avg_price": 82.12, "pnl_twd": -72000.0,
             "pnl_pct": -17.5, "breakeven_price": 82.5, "stop_price": 61.2, "signals": []}
