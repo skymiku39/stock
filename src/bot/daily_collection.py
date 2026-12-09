@@ -286,8 +286,14 @@ def collect_trading_alerts(root):
     return collect_daily(root)
 
 
+def collect_odd_lot(root):
+    """盤中零股每日行情（#70）：最近 7 天裡還沒收到的交易日；當天 15:00 後才收。"""
+    from bot.odd_lot import collect_daily
+    return collect_daily(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding", "trading_alerts")
+ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot")
 
 
 def collect_daily_inputs(root, settings, *, force=False):

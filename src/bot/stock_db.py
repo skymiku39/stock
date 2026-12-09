@@ -1178,6 +1178,27 @@ _INTERNAL_SCHEMA: Dict[str, str] = {
             PRIMARY KEY (snapshot_date, market, symbol, status)
         )
     """,
+    # #70 盤中零股每日行情：單位是股與元；不含盤後零股。
+    "odd_lot_daily": """
+        CREATE TABLE IF NOT EXISTS odd_lot_daily (
+            symbol           TEXT NOT NULL,
+            trade_date       TEXT NOT NULL,
+            market           TEXT NOT NULL,
+            name             TEXT NOT NULL DEFAULT '',
+            shares           INTEGER NOT NULL,
+            trades           INTEGER NOT NULL,
+            amount           INTEGER NOT NULL,
+            open             REAL,
+            close            REAL,
+            high             REAL,
+            low              REAL,
+            source_url       TEXT NOT NULL DEFAULT '',
+            retrieved_at     TEXT NOT NULL DEFAULT '',
+            quality_status   TEXT NOT NULL DEFAULT 'unknown',
+            source_record_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (symbol, trade_date)
+        )
+    """,
     "ex_rights_events": """
         CREATE TABLE IF NOT EXISTS ex_rights_events (
             symbol          TEXT NOT NULL,
