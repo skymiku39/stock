@@ -148,6 +148,7 @@ def load_quarterly(db, symbols: Sequence[str]) -> dict:
 UNIVERSES = {
     "backtest": "`config/backtest_universe.json`（2020 年成交金額最大的 60 檔）",
     "etf": "追蹤的主動 ETF、各 ETF 最新一期的台股持股，加上 60 檔回測名單",
+    "lowprice": "低價股（每個評估日用當時的收盤與成交量判斷，#66；見 `bot.lowprice_factor`）",
 }
 
 
@@ -155,6 +156,8 @@ UNIVERSE_NOTES = {
     "backtest": "- 名單只有 60 檔且有存活者偏誤，每組約十檔，分組報酬的雜訊很大。",
     "etf": "- 名單是「現在」主動 ETF 持有的股票，等於事後挑出經理人看好的標的：整份名單的報酬偏高，"
            "而且回溯到過去時，名單裡的股票當時不一定在任何 ETF 裡。因子的排序仍可比較，但數字會偏樂觀。",
+    "lowprice": "- 名單每個評估日用當時的股價與成交量重算，不用今天的名單回推；但全市場日報只含評估當時仍在交易的股票，"
+                "之後才下市的公司在下市前都還在資料裡，評估日之後就下市的股票其未來報酬算不出來而被略過，報酬仍略偏樂觀。",
 }
 LONG_HISTORY_BARS = 700
 
@@ -403,12 +406,17 @@ def group_means(scores: dict, excess: dict, groups: int = GROUPS) -> Optional[li
     return [st.mean(b) for b in buckets]
 
 
-def score_dates(panel: Panel, factors: Sequence[Factor], *, min_value: float = MIN_VALUE_TWD) -> dict:
-    """{評估日: {因子名: {代號: 分數}}}，只含當天合格的標的。"""
+def score_dates(panel: Panel, factors: Sequence[Factor], *, min_value: float = MIN_VALUE_TWD,
+                eligible_fn: Optional[Callable] = None) -> dict:
+    """{評估日: {因子名: {代號: 分數}}}，只含當天合格的標的。
+
+    eligible_fn(s, i, date) 可換掉預設的成交金額門檻（#66 低價股名單用當時的股價與成交量判斷）。
+    """
+    ok = eligible_fn or (lambda s, i, date: eligible(s, i, min_value))
     out = {}
     for date in eval_dates(panel.calendar):
         pool = [(sym, s, s.index[date]) for sym, s in panel.series.items()
-                if date in s.index and eligible(s, s.index[date], min_value)]
+                if date in s.index and ok(s, s.index[date], date)]
         day = {}
         for f in factors:
             scores = {}
@@ -523,8 +531,8 @@ def factor_correlation(dates: Sequence[str], scored: dict, names: Sequence[str])
 
 
 def evaluate(panel: Panel, factors: Sequence[Factor] = FACTORS, *, horizons: Sequence[int] = HORIZONS,
-             min_value: float = MIN_VALUE_TWD) -> dict:
-    scored = score_dates(panel, factors, min_value=min_value)
+             min_value: float = MIN_VALUE_TWD, eligible_fn: Optional[Callable] = None) -> dict:
+    scored = score_dates(panel, factors, min_value=min_value, eligible_fn=eligible_fn)
     dates = sorted(scored)
     names = [f.name for f in factors]
     result: dict = {"factors": {}, "horizons": list(horizons), "eval_dates": len(dates),
@@ -589,13 +597,14 @@ def render(result: dict) -> str:
     cfg, h = result["config"], str(PRIMARY_HORIZON)
     lines = [
         "# 因子研究", "",
-        f"- 名單：{UNIVERSES.get(cfg.get('universe', 'backtest'), cfg.get('universe'))}，有日 K 的 {cfg['symbols']} 檔，"
+        f"- 名單：{UNIVERSES.get(cfg.get('universe', 'backtest'), cfg.get('universe'))}，有{cfg.get('price_source', '日 K')}的 {cfg['symbols']} 檔，"
         f"其中 {cfg.get('long_history', '—')} 檔有 {LONG_HISTORY_BARS} 根以上；"
         f"每個評估日平均 {cfg.get('pool_mean', 0):.0f} 檔合格（最少 {cfg.get('pool_min', 0)}、最多 {cfg.get('pool_max', 0)}）",
         f"- 評估日 {result['eval_dates']} 個（{result['first_date']}～{result['last_date']}，"
         f"每月 {cfg['eval_day']} 日後第一個交易日）",
         f"- 參數決定段 {cfg['train'][0]}～{cfg['train'][1]}，驗證段 {cfg['valid'][0]}～{cfg['valid'][1]}",
-        f"- 合格標的：近 20 日平均成交金額 ≥ {cfg['min_value_twd'] / 1e8:.1f} 億元；分 {cfg['groups']} 組",
+        (f"- 合格標的：{cfg['eligibility']}；分 {cfg['groups']} 組" if cfg.get("eligibility") else
+         f"- 合格標的：近 20 日平均成交金額 ≥ {cfg['min_value_twd'] / 1e8:.1f} 億元；分 {cfg['groups']} 組"),
         f"- 通過標準（只看參數決定段、{h} 日）：期數 ≥ {cfg['pass']['min_periods']}、|t| ≥ {cfg['pass']['min_t']}、"
         f"逐年同號 ≥ {cfg['pass']['min_same_sign_years']} 年、最高組減最低組與 IC 同向",
         "", f"## 各因子（{h} 日超額報酬）", "",
