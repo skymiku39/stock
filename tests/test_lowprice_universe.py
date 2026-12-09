@@ -239,3 +239,30 @@ def test_same_day_before_final_time_is_incomplete_not_cached(tmp_path, monkeypat
     assert result["incomplete"] == ["2026-12-04"]
     assert not (tmp_path / check.CACHE_REL / "twse-2026-12-04.json").exists()
     assert lu.cached_sessions(tmp_path) == [dt.date(2026, 12, 3)]
+
+
+def test_backfill_history_fills_range_and_resumes(tmp_path):
+    start, end = dt.date(2026, 11, 23), FRI            # 兩週：11-23～12-04，12-01 休市
+    holiday = dt.date(2026, 12, 1)
+    _seed(tmp_path, dt.date(2026, 12, 3))
+    calls = []
+    first = lu.backfill_history(tmp_path, start, end, max_requests=8,
+                                fetcher=_fetcher(calls, empty={holiday}), today=TODAY, sleep=lambda s: None)
+    # 請求上限先到：12-04、12-02 各 2 次，12-01 休市 1 次，11-30 2 次 = 7；11-27 需要 2 次會超過 8。
+    assert first["status"] == "max_requests"
+    assert first["fetched"] == ["2026-12-04", "2026-12-02", "2026-11-30"]
+    assert first["new_non_trading_days"] == ["2026-12-01"]
+    calls.clear()
+    second = lu.backfill_history(tmp_path, start, end, max_requests=100,
+                                 fetcher=_fetcher(calls, empty={holiday}), today=TODAY, sleep=lambda s: None)
+    # 接續：已快取與休市日不再連線，補完 11-27～11-23，走到起始日即完成。
+    assert second["status"] == "done"
+    assert second["fetched"] == ["2026-11-27", "2026-11-26", "2026-11-25", "2026-11-24", "2026-11-23"]
+    assert len(calls) == 10 and second["sessions_in_range"] == 9
+    # 不產生名單檔。
+    assert not (tmp_path / lu.OUTPUT_REL).exists() or not any((tmp_path / lu.OUTPUT_REL).glob("*20*.json"))
+
+
+def test_backfill_history_rejects_reversed_range(tmp_path):
+    with pytest.raises(ValueError):
+        lu.backfill_history(tmp_path, FRI, dt.date(2026, 11, 1), max_requests=1)

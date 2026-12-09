@@ -13,6 +13,18 @@
 收盤時 momentum_days 日漲幅在當天有資料的名單內排名百分位 >= rs_min，且最近一期已公告的月營收
 年增率 > yoy_min 就進場（月營收在次月 11 日才視為已知）。出場、部位與成交假設與規則一相同。
 
+進場規則三（entry="high52_accel"，低價股策略，見 docs/reports/factor-research-lowprice.md）：
+收盤 ÷ 近 high52_days 根最高收盤在當天的名單內排名百分位 >= rs_min，且營收加速（最新已知月營收
+年增率 − 前 3 個月平均）> yoy_min 就進場；候選多於空位時取 high52 較高者。
+
+名單（members，可選）：給定時只有 members(代號, 日期) 為真的代號能產生買單，排名也只在這些代號內算；
+用於名單每天變動的低價股（隨機進場基準同樣只在名單內抽）。
+
+套牢轉長期持有（long_term，可選，#68）：停損、移動停利或到期的出場訊號出現時，若收盤低於進場價
+（虧損）且 long_term(代號, 日期) 為真，改成長期持有：不賣、不佔波段檔數，之後也不因任何條件賣出
+（資料中斷時以最後收盤價強制平倉）。長期部位另外記在 long_term_positions／long_term_rounds，
+不算進波段的 rounds；帳戶權益仍包含它們的市值（現金被卡住的代價會反映在權益與後續部位）。
+
 回撤控制（預設關閉，兩種進場規則與隨機進場基準都適用）：
 - market_ma > 0：名單等權指數（收盤對收盤日報酬取平均，除權息日以還原後前收計算）低於自己的
   market_ma 日均線時，不產生新的買單；指數根數不足時不限制。已持有的部位照原規則出場。
@@ -42,6 +54,7 @@ from bot.trade_cost import buy_cash_required, max_affordable_qty, sell_cash_rece
 
 UNIT = "share"
 SELL_TAX = 0.003
+ENTRIES = ("breakout", "rs_revenue", "high52_accel")
 
 
 @dataclass(frozen=True)
@@ -57,12 +70,13 @@ class SwingParams:
     max_position_pct: float = 20.0
     max_positions: int = 6
     momentum_days: int = 60
-    entry: str = "breakout"          # "breakout"（規則一）或 "rs_revenue"（規則二）
+    entry: str = "breakout"          # "breakout"（規則一）、"rs_revenue"（規則二）或 "high52_accel"（規則三）
     rs_min: float = 0.6              # 規則二：相對強度百分位下限（0～1）
     yoy_min: float = 0.0             # 規則二：月營收年增率下限（%）
     market_ma: int = 0               # 回撤控制：大盤濾網均線天數（0＝關閉）
     max_new_per_day: int = 0         # 回撤控制：每天新買單上限（0＝不限）
     vol_scale_days: int = 0          # 回撤控制：波動度縮放的中位數回看天數（0＝關閉）
+    high52_days: int = 250           # 規則三：最高收盤的回看根數
 
     def __post_init__(self):
         for name in ("market_ma", "max_new_per_day", "vol_scale_days"):
@@ -76,8 +90,8 @@ class SwingParams:
                 raise ValueError(f"{name} must be positive")
         if self.fast_ma >= self.slow_ma:
             raise ValueError("fast_ma must be shorter than slow_ma")
-        if self.entry not in ("breakout", "rs_revenue"):
-            raise ValueError("entry must be 'breakout' or 'rs_revenue'")
+        if self.entry not in ENTRIES:
+            raise ValueError(f"entry must be one of {ENTRIES}")
         if not (math.isfinite(self.rs_min) and 0 <= self.rs_min < 1):
             raise ValueError("rs_min must be in [0, 1)")
         if not math.isfinite(self.yoy_min):
@@ -86,7 +100,10 @@ class SwingParams:
     @property
     def warmup(self) -> int:
         """算得出全部指標所需的日 K 根數（不含當日以外的額外一根前收）。"""
-        return max(self.breakout_days, self.slow_ma, self.atr_days, self.momentum_days) + 1
+        days = max(self.breakout_days, self.slow_ma, self.atr_days, self.momentum_days)
+        if self.entry == "high52_accel":
+            days = max(days, self.high52_days)
+        return days + 1
 
 
 @dataclass
@@ -126,12 +143,16 @@ class SwingSummary:
     orders: list = field(default_factory=list)
     open_positions: list = field(default_factory=list)
     data_ended: list = field(default_factory=list)
+    long_term_rounds: list = field(default_factory=list)      # #68：長期部位因資料中斷而平倉
+    long_term_positions: list = field(default_factory=list)   # #68：期末仍持有的長期部位
+    long_term_conversions: list = field(default_factory=list)  # #68：每次轉長期的紀錄
     distribution_total_twd: float = 0.0
     buy_cost_total_twd: float = 0.0
     execution: dict = field(default_factory=dict)
 
     @property
     def realized_pnl_twd(self) -> float:
+        """波段已實現損益（不含長期部位；部位大小以它為基準）。"""
         return sum(r.pnl_twd for r in self.rounds)
 
     @property
@@ -145,6 +166,7 @@ class SwingSummary:
     def to_dict(self) -> dict:
         payload = asdict(self)
         payload["rounds"] = [r.to_dict() for r in self.rounds]
+        payload["long_term_rounds"] = [r.to_dict() for r in self.long_term_rounds]
         payload.update(realized_pnl_twd=self.realized_pnl_twd, net_pnl_twd=self.net_pnl_twd,
                        return_pct=self.return_pct,
                        round_metrics=summarize_rounds(self.rounds),
@@ -197,6 +219,13 @@ class _Series:
         closes = list(self.closes)
         return closes[-1] / closes[-days - 1] - 1.0 if closes[-days - 1] > 0 else None
 
+    def high52(self, days: int) -> Optional[float]:
+        """收盤 ÷ 近 days 根（含當日）最高收盤；與 factor_research.f_high52 相同。"""
+        if len(self.closes) < days:
+            return None
+        top = max(list(self.closes)[-days:])
+        return self.closes[-1] / top if top > 0 else None
+
 
 def _days(start: str, end: str) -> int:
     return (dt.date.fromisoformat(end[:10]) - dt.date.fromisoformat(start[:10])).days
@@ -216,24 +245,38 @@ class SwingBacktester:
 
     def run_histories(self, histories: dict, *, trade_start: str = "",
                       ex_rights: Optional[dict] = None, random_entry=None,
-                      revenue: Optional[dict] = None) -> SwingSummary:
+                      revenue: Optional[dict] = None, members=None,
+                      long_term=None) -> SwingSummary:
         """Signals at close, fills at the next session's open. One cash account.
 
         trade_start: 這個日期之前的日 K 只用來暖機指標，不產生訊號。
         Buy orders live for one session and use only the cash available before that morning's
         sales. A sell that cannot fill (price band, volume) is retried on later sessions.
         random_entry: 隨機進場基準；給定時不看突破與均線，改用 "entry" 的機率決定。
-        revenue: 規則二用的月營收 {代號: [(可用日期, 年增率%), ...]}（見 load_revenue）。
+        revenue: 規則二、三用的月營收 {代號: [(可用日期, 年增率%), ...]}（見 load_revenue）。
+        members: 名單函式 (代號, 日期) → bool；見模組說明。
+        long_term: #68 轉長期持有的資格函式 (代號, 日期) → bool；見模組說明。
         """
         p = self.params
-        if p.entry == "rs_revenue" and revenue is None and random_entry is None:
-            raise ValueError("entry='rs_revenue' needs revenue data")
+        if p.entry in ("rs_revenue", "high52_accel") and revenue is None and random_entry is None:
+            raise ValueError(f"entry='{p.entry}' needs revenue data")
         revenue = revenue or {}
         revenue_dates = {s: [d for d, _ in rows] for s, rows in revenue.items()}
 
         def latest_yoy(sym: str, date: str) -> Optional[float]:
             i = bisect.bisect_right(revenue_dates.get(sym, []), date) - 1
             return revenue[sym][i][1] if i >= 0 else None
+
+        def revenue_accel(sym: str, date: str) -> Optional[float]:
+            """最新已知年增率 − 前 3 個月平均（與 factor_research.f_rev_accel 相同）。"""
+            i = bisect.bisect_right(revenue_dates.get(sym, []), date) - 1
+            if i < 3:
+                return None
+            rows = revenue[sym]
+            return rows[i][1] - sum(rows[k][1] for k in range(i - 3, i)) / 3
+
+        def listed(sym: str, date: str) -> bool:
+            return members is None or bool(members(sym, date))
 
         calendar: dict = {}
         for sym, bars in histories.items():
@@ -261,6 +304,7 @@ class SwingBacktester:
                   for s in histories} if ex_rights else {}
         series = {s: _Series(p.warmup + 1) for s in histories}
         positions: dict[str, SwingPosition] = {}
+        held: dict[str, SwingPosition] = {}   # #68：轉長期持有的部位（不賣、不佔檔數）
         pending_buys: list[dict] = []
         pending_sells: dict[str, str] = {}  # 代號 → 出場原因
         marks: dict[str, float] = {}
@@ -274,16 +318,19 @@ class SwingBacktester:
         def equity_base() -> float:
             return self.initial_cash + out.realized_pnl_twd
 
-        def close_position(pos: SwingPosition, px: float, date: str, reason: str) -> float:
+        def close_position(pos: SwingPosition, px: float, date: str, reason: str,
+                           book: Optional[dict] = None, rounds: Optional[list] = None) -> float:
+            book = positions if book is None else book
+            rounds = out.rounds if rounds is None else rounds
             received = sell_cash_received(px, pos.shares, UNIT, settings=self.settings,
                                           sell_tax_rate=SELL_TAX)
             out.cash += received
             pnl = received + pos.received_twd + pos.distribution_twd - pos.paid_twd
-            out.rounds.append(Round(symbol=pos.symbol, entry_date=pos.entry_date, exit_date=date,
+            rounds.append(Round(symbol=pos.symbol, entry_date=pos.entry_date, exit_date=date,
                                     lot_count=1, cost_twd=pos.paid_twd, pnl_twd=pnl,
                                     return_pct=100.0 * pnl / pos.paid_twd if pos.paid_twd else 0.0,
                                     hold_days=_days(pos.entry_date, date), exit_reason=reason))
-            del positions[pos.symbol]
+            del book[pos.symbol]
             pending_sells.pop(pos.symbol, None)
             return pnl
 
@@ -301,7 +348,7 @@ class SwingBacktester:
                     series[sym].scale(factor)
                     if sym in marks:
                         marks[sym] *= factor
-                    pos = positions.get(sym)
+                    pos = positions.get(sym) or held.get(sym)
                     if pos:
                         cut = min(per_share, max(0.0, pos.entry_price - 0.01))
                         amount = cut * pos.shares
@@ -318,6 +365,10 @@ class SwingBacktester:
                     px = self.execution.slipped(marks[sym], "sell", sym)
                     pnl = close_position(positions[sym], px, date, "data_end")
                     record.update(forced_exit_date=date, exit_price=px, pnl_twd=pnl)
+                if date > record["last_date"] and sym in held:
+                    px = self.execution.slipped(marks[sym], "sell", sym)
+                    pnl = close_position(held[sym], px, date, "data_end", held, out.long_term_rounds)
+                    record.update(forced_exit_date=date, exit_price=px, pnl_twd=pnl, long_term=True)
             # 3. 開盤成交：先賣後買；買單只用賣出前的現金。
             for sym in sorted(pending_sells):
                 bar, pos = today.get(sym), positions.get(sym)
@@ -403,25 +454,37 @@ class SwingBacktester:
                 s = series[sym]
                 s.add(float(bar.high), float(bar.low), close)
                 atr = s.atr(p.atr_days)
-                if p.entry == "rs_revenue" and len(s.closes) >= p.warmup:
-                    m = s.momentum(p.momentum_days)
+                if p.entry != "breakout" and len(s.closes) >= p.warmup and listed(sym, date):
+                    m = (s.momentum(p.momentum_days) if p.entry == "rs_revenue"
+                         else s.high52(p.high52_days))
                     if m is not None:
                         momenta.append(m)
+                if sym in held:
+                    continue
                 pos = positions.get(sym)
                 if pos:
                     pos.highest_close = max(pos.highest_close, close)
                     if atr:
                         pos.stop = max(pos.stop, pos.highest_close - p.trail_atr * atr)
                     if sym not in pending_sells:
+                        reason = None
                         if close < pos.stop:
-                            pending_sells[sym] = ("stop_loss" if pos.stop <= pos.initial_stop
-                                                  else "trailing_stop")
+                            reason = "stop_loss" if pos.stop <= pos.initial_stop else "trailing_stop"
                         elif _days(pos.entry_date, date) >= p.max_hold_days:
-                            pending_sells[sym] = "expiry"
+                            reason = "expiry"
+                        if reason and long_term is not None and close < pos.entry_price                                 and long_term(sym, date):
+                            held[sym] = positions.pop(sym)   # #68：虧損且符合配息條件 → 轉長期持有
+                            out.long_term_conversions.append(dict(
+                                symbol=sym, entry_date=pos.entry_date, date=date, reason=reason,
+                                entry_price=pos.entry_price, close=close, shares=pos.shares))
+                        elif reason:
+                            pending_sells[sym] = reason
                     continue
                 if sym in ended and date >= ended[sym]["last_date"]:
                     continue
                 if (trade_start and date < trade_start) or not atr or len(s.closes) < p.warmup:
+                    continue
+                if not listed(sym, date):
                     continue
                 momentum = s.momentum(p.momentum_days)
                 if momentum is None:
@@ -432,6 +495,12 @@ class SwingBacktester:
                     yoy = latest_yoy(sym, date)
                     if yoy is not None and yoy > p.yoy_min:
                         rs_pending.append((sym, momentum, atr))
+                    continue
+                elif p.entry == "high52_accel":
+                    high = s.high52(p.high52_days)
+                    accel = revenue_accel(sym, date)
+                    if high is not None and accel is not None and accel > p.yoy_min:
+                        rs_pending.append((sym, high, atr))
                     continue
                 else:
                     fast, slow = s.sma(p.fast_ma), s.sma(p.slow_ma)
@@ -481,8 +550,8 @@ class SwingBacktester:
             liquidation = sum(
                 sell_cash_received(self.execution.slipped(marks[s], "sell", s), pos.shares, UNIT,
                                    settings=self.settings, sell_tax_rate=SELL_TAX)
-                for s, pos in positions.items())
-            exposure = sum(pos.open_cost_twd for pos in positions.values())
+                for s, pos in (*positions.items(), *held.items()))
+            exposure = sum(pos.open_cost_twd for pos in (*positions.values(), *held.values()))
             if trade_start and date < trade_start:
                 # 暖機期只用來累積指標，不算帳戶期間；算進去會稀釋年化報酬、資金使用率與週轉率
                 # （#19 驗證段的年化 20.9% 是用 2023-07 起算，交易期 2024-01 起算約 25%）。
@@ -490,9 +559,11 @@ class SwingBacktester:
             out.equity_curve.append(dict(
                 date=date, cash=out.cash, equity=out.cash + liquidation,
                 realized_pnl_twd=out.realized_pnl_twd, cost_exposure=exposure,
-                positions=len(positions)))
+                positions=len(positions), long_term=len(held)))
         out.open_positions = [dict(asdict(pos), mark=marks.get(pos.symbol))
                               for pos in positions.values()]
+        out.long_term_positions = [dict(asdict(pos), mark=marks.get(pos.symbol))
+                                   for pos in held.values()]
         return out
 
 

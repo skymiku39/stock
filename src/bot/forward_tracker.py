@@ -12,6 +12,8 @@
 - 各策略都從 FORWARD_START 以 50 萬的新帳戶開始，不接續驗證段結束時的部位。
 - 初期樣本很少，報告會標示「樣本不足」；判定是否有證據仍用 docs/swing-strategy-design.md 四之 5。
 - 還沒有隨機進場基準（樣本夠了再跑才有意義）。
+- 低價股策略（lowprice、lowprice_lt，#66）的名單與價格來自全市場日報快取，不是 60 檔名單；
+  同期等權指數的回撤只對 60 檔名單有意義，低價股區段不列。
 """
 from __future__ import annotations
 
@@ -39,9 +41,15 @@ FROZEN = {
     # crash_aggr：積極版（docs/reports/crash-ladder-aggressive.md），2026-11-18 只用參數決定段選定後凍結；
     # 固定值在 bot.crash_ladder_strategy.AGGR_FIXED。驗證段比基本版差，留著追蹤以便比較。
     "crash_aggr": {"first_drop_pct": 10.0, "weighting": "all_in"},
+    # lowprice：低價股策略（docs/reports/lowprice-strategy.md，#66），2026-12-09 只用參數決定段選定後凍結；
+    # 進場條件固定在 bot.lowprice_strategy.FIXED。名單每天用全市場日報快取重算，不用回測的 60 檔。
+    "lowprice": {"max_hold_days": 90, "trail_atr": 4.0},
+    # lowprice_lt：同一組規則加上 #68 套牢轉長期持有；長期部位另外記帳，期末仍持有的以收盤估值算一輪。
+    "lowprice_lt": {"max_hold_days": 90, "trail_atr": 4.0},
 }
 LABELS = {"smile": "微笑方案", "swing": "波段原型", "c2": "選股策略 C2", "crash": "大跌分批加碼",
-          "crash_aggr": "大跌分批加碼（積極版）"}
+          "crash_aggr": "大跌分批加碼（積極版）", "lowprice": "低價股策略",
+          "lowprice_lt": "低價股策略（#68 套牢轉長期）"}
 MIN_COVERAGE = 0.9                    # 名單中至少這個比例的標的有當日日 K，才算這一天可以記帳
 OUTPUT_REL = "data/forward_tracking"
 
@@ -60,11 +68,11 @@ def _open_positions(summary) -> list:
     return out
 
 
-def _strategy_result(summary, params: dict) -> dict:
+def _strategy_result(summary, params: dict, **extra) -> dict:
     from bot.strategy_comparison import describe
     described = describe(summary, year_from=FORWARD_START)
     curve = [p for p in summary.equity_curve if p["date"] >= FORWARD_START]
-    return dict(params=params, metrics=described["metrics"], exit_reasons=described["exit_reasons"],
+    return dict(params=params, **extra, metrics=described["metrics"], exit_reasons=described["exit_reasons"],
                 rounds=[r.to_dict() for r in summary.rounds], open_positions=_open_positions(summary),
                 equity=curve[-1]["equity"] if curve else summary.initial_cash,
                 equity_curve=[dict(date=p["date"], equity=p["equity"]) for p in curve],
@@ -123,7 +131,22 @@ def run_forward(root: Path, *, end: str = "") -> dict:
                                     _aggr_backtester(FROZEN["crash_aggr"]).run_histories(
                                         warm, trade_start=FORWARD_START, ex_rights=warm_events),
                                     FROZEN["crash_aggr"]))
+    result["strategies"].update(_lowprice_results(root, end))
     return result
+
+
+def _lowprice_results(root: Path, end: str) -> dict:
+    """低價股策略（#66）：名單與價格都來自全市場日報快取，資料日可能和 60 檔的日 K 不同。"""
+    from bot.lowprice_strategy import forward, long_term_book
+    out = forward(root, FROZEN["lowprice"], start=FORWARD_START, end=end)
+    if not out:
+        return {}
+    note = (f"名單：每天用全市場日報快取重算的低價股（資料到 {out['cache_as_of']}，"
+            f"當天 {out['members_at_as_of']} 檔在名單內）")
+    plain, held = out["summaries"]["lowprice"], out["summaries"]["lowprice_lt"]
+    return dict(lowprice=_strategy_result(plain, FROZEN["lowprice"], note=note),
+                lowprice_lt=_strategy_result(held, FROZEN["lowprice_lt"], note=note,
+                                             long_term=long_term_book(held._s)))
 
 
 def render(result: dict) -> str:
@@ -137,7 +160,15 @@ def render(result: dict) -> str:
     for key, data in result["strategies"].items():
         m = data["metrics"]
         enough = m["round_count"] >= result["reference_rounds"]
-        lines += [f"## {LABELS.get(key, key)}", "", f"參數：`{data['params']}`", "",
+        lines += [f"## {LABELS.get(key, key)}", "", f"參數：`{data['params']}`", ""]
+        if data.get("note"):
+            lines += [data["note"], ""]
+        if data.get("long_term"):
+            b = data["long_term"]
+            lines += [f"長期部位（#68，分開記帳；下表的輪數與期望值已含期末仍持有的長期部位）：轉長期 "
+                      f"{b['conversions']} 次，持有 {b['open']} 檔，成本 {b['open_cost_twd']:,.0f} 元、"
+                      f"市值 {b['open_value_twd']:,.0f} 元", ""]
+        lines += [
                   "| 項目 | 數值 |", "|---|---|",
                   f"| 權益 | {data['equity']:,.0f} 元（報酬 {m['return_pct']:.2f}%） |",
                   f"| 已平倉輪數 | {m['round_count']}（參考值 {result['reference_rounds']}"
@@ -146,7 +177,8 @@ def render(result: dict) -> str:
                   f"| 勝率 | {m.get('win_rate', 0):.1f}% |",
                   f"| 最大回撤 | {m['max_drawdown_pct']:.2f}%" + (
                       f"（同期等權指數 {result['index_max_drawdown_pct']:.2f}%）"
-                      if result.get("index_max_drawdown_pct") is not None else "") + " |",
+                      if result.get("index_max_drawdown_pct") is not None and not key.startswith("lowprice")
+                      else "") + " |",
                   f"| 成交買進次數 | {m['filled_buys']} |",
                   f"| 未平倉部位 | {len(data['open_positions'])} 檔 |", ""]
         if data["open_positions"]:

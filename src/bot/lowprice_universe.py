@@ -96,8 +96,10 @@ def _quote_count(url: str, payload: dict) -> int:
 def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
              max_requests: int = DEFAULT_MAX_REQUESTS, fetcher: Callable[..., dict] = fetch_json,
              today: Optional[dt.date] = None, delay: float = REQUEST_DELAY,
-             sleep: Callable[[float], None] = time.sleep) -> dict:
-    """從 end 往回走平日，直到快取裡有 sessions 個交易日（<= end）；單次最多 max_requests 次請求。"""
+             sleep: Callable[[float], None] = time.sleep,
+             calendar_days: int = MAX_CALENDAR_DAYS) -> dict:
+    """從 end 往回走平日，直到快取裡有 sessions 個交易日（<= end）；單次最多 max_requests 次請求。
+    最多往回走 calendar_days 個日曆天。"""
     root = Path(root)
     today = today or now_tw().date()
     cache = _cache_dir(root)
@@ -117,7 +119,7 @@ def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
     fetched, new_holidays, incomplete, errors = [], [], [], []
     status = "calendar_limit"
     day = end
-    while (end - day).days <= MAX_CALENDAR_DAYS:
+    while (end - day).days <= calendar_days:
         if len(have) >= sessions:
             status = "done"
             break
@@ -155,6 +157,24 @@ def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
     return dict(status=status, sessions_cached=len(have), sessions_wanted=sessions,
                 requests=used["n"], fetched=fetched, new_non_trading_days=new_holidays,
                 incomplete=incomplete, errors=errors)
+
+
+def backfill_history(root: Path, start: dt.date, end: dt.date, *, max_requests: int,
+                     fetcher: Callable[..., dict] = fetch_json, today: Optional[dt.date] = None,
+                     delay: float = REQUEST_DELAY, sleep: Callable[[float], None] = time.sleep) -> dict:
+    """把 start～end 的全市場日報都補進快取（#66 回測用：當時是否在名單內要用當時的行情判斷）。
+
+    只補快取，不產生名單、不寫 latest.json。已快取的日子不連線；連線失敗會停下，重跑即可接續。
+    """
+    if start > end:
+        raise ValueError("start 晚於 end")
+    result = backfill(root, end, sessions=10 ** 9, max_requests=max_requests, fetcher=fetcher,
+                      today=today, delay=delay, sleep=sleep, calendar_days=(end - start).days)
+    if result["status"] == "calendar_limit":
+        result["status"] = "done"   # 走到 start 就是完成
+    result["start"], result["end"] = start.isoformat(), end.isoformat()
+    result["sessions_in_range"] = sum(start <= d <= end for d in cached_sessions(root))
+    return result
 
 
 # ---------------------------------------------------------------- 計算
@@ -293,8 +313,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--window", type=int, default=DEFAULT_WINDOW)
     parser.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS)
     parser.add_argument("--no-fetch", action="store_true", help="只用現有快取計算")
+    parser.add_argument("--history-start", help="只補快取：把 YYYY-MM-DD 到 --date（預設昨天）的全市場日報補齊，不產生名單")
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.history_start:
+        end = dt.date.fromisoformat(args.date) if args.date else now_tw().date() - dt.timedelta(days=1)
+        result = backfill_history(root, dt.date.fromisoformat(args.history_start), end,
+                                  max_requests=args.max_requests)
+        print(json.dumps({k: v for k, v in result.items() if k != "fetched"} | {"fetched": len(result["fetched"])},
+                         ensure_ascii=False))
+        return 0 if result["status"] == "done" else 1
     as_of = dt.date.fromisoformat(args.date) if args.date else default_date(root)
     try:
         result = run(root, as_of, sessions=args.sessions, window=args.window, max_price=args.max_price,

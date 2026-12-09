@@ -259,3 +259,97 @@ def test_vol_scale_shrinks_new_positions_when_market_turns_volatile():
     assert early(plain) == early(scaled)           # 波動未升高前不調整
     assert late(scaled) and sum(late(scaled)) < sum(late(plain))
     assert all(o.get("scale", 1.0) <= 1.0 for o in scaled)
+
+
+# ---------- 規則三（低價股，#66）、名單、#68 轉長期持有 ----------
+H52 = dict(entry="high52_accel", rs_min=0.5, yoy_min=0.0, high52_days=5)
+ACCEL_UP = [("2025-09-11", 0.0), ("2025-10-11", 0.0), ("2025-11-11", 0.0), ("2025-12-11", 9.0)]
+ACCEL_DOWN = [("2025-09-11", 9.0), ("2025-10-11", 9.0), ("2025-11-11", 9.0), ("2025-12-11", 0.0)]
+
+
+def run_ext(histories, *, revenue=None, members=None, long_term=None, **params):
+    backtester = SwingBacktester(Settings(**SETTINGS), SwingParams(**{**SMALL, **params}),
+                                 execution=SmileExecution.ideal(), initial_cash=1000000)
+    return backtester.run_histories(histories, revenue=revenue, members=members, long_term=long_term)
+
+
+def buys(result):
+    return {o["symbol"] for o in result.orders if o["side"] == "buy"}
+
+
+def test_high52_accel_needs_new_high_rank_and_accelerating_revenue():
+    revenue = {"A": ACCEL_UP, "B": ACCEL_UP, "C": ACCEL_DOWN}
+    histories = {"A": bars("A", RISING), "B": bars("B", FALLING), "C": bars("C", RISING)}
+    r = run_ext(histories, revenue=revenue, **H52)
+    # A：創新高、營收加速 → 買；B：營收加速但離高點遠（排名低）；C：創新高但營收減速。
+    assert buys(r) == {"A"}
+    first = next(o for o in r.orders if o["side"] == "buy")
+    assert first["momentum"] == pytest.approx(1.0)       # 收盤就是 5 日最高
+    with pytest.raises(ValueError):
+        run_ext(histories, **H52)                         # 規則三需要營收
+
+
+def test_high52_accel_needs_four_months_of_revenue():
+    short = {"A": ACCEL_UP[-3:]}
+    assert run_ext({"A": bars("A", RISING)}, revenue=short, **H52).orders == []
+
+
+def test_members_limit_entries_and_ranking():
+    revenue = {"A": ACCEL_UP, "B": ACCEL_UP}
+    histories = {"A": bars("A", RISING), "B": bars("B", [100 - 0.5 * i for i in range(12)])}
+    assert buys(run_ext(histories, revenue=revenue, **H52)) == {"A"}   # B 離高點較遠，排名 0
+    # A 不在名單內：不能買，也不參加排名，B 就成了名單內唯一的一檔（排名 0.5）。
+    only_b = run_ext(histories, revenue=revenue, members=lambda sym, date: sym == "B", **H52)
+    assert buys(only_b) == {"B"}
+    # 名單只在 01-10 以後才收 A：之前的訊號不算。
+    late = run_ext({"A": bars("A", RISING)}, revenue={"A": ACCEL_UP},
+                   members=lambda sym, date: date >= "2026-01-10", **H52)
+    assert min(o["signal_date"] for o in late.orders if o["side"] == "buy") >= "2026-01-10"
+
+
+def test_members_also_limit_random_entry():
+    histories = {"A": bars("A", RISING), "B": bars("B", RISING)}
+    r = SwingBacktester(Settings(**SETTINGS), SwingParams(**SMALL), execution=SmileExecution.ideal(),
+                        initial_cash=1000000).run_histories(
+        histories, random_entry=RandomEntry({"entry": 1.0}, "seed"), members=lambda sym, date: sym == "A")
+    assert buys(r) == {"A"}
+
+
+STOPPED = FLAT + [104, 104, 95, 95, 96, 97]
+
+
+def test_long_term_converts_losing_exit_instead_of_selling():
+    r = run_ext({"A": bars("A", STOPPED)}, long_term=lambda sym, date: True)
+    assert r.rounds == [] and fills(r, "sell") == []
+    conv, = r.long_term_conversions
+    assert conv["reason"] == "stop_loss" and conv["date"] == "2026-01-08"
+    held, = r.long_term_positions
+    assert held["symbol"] == "A" and held["mark"] == 97
+    assert r.equity_curve[-1]["long_term"] == 1 and r.equity_curve[-1]["positions"] == 0
+    # 權益仍含長期部位的市值：與不轉長期、以 95 停損賣出的版本不同。
+    sold = run_ext({"A": bars("A", STOPPED)})
+    assert sold.rounds[0].exit_reason == "stop_loss"
+    assert r.equity_curve[-1]["equity"] != pytest.approx(sold.equity_curve[-1]["equity"])
+
+
+def test_long_term_needs_eligibility_and_a_loss():
+    not_eligible = run_ext({"A": bars("A", STOPPED)}, long_term=lambda sym, date: False)
+    assert not_eligible.rounds[0].exit_reason == "stop_loss" and not not_eligible.long_term_positions
+    # 獲利中的移動停利照常賣出。
+    profit = FLAT + [104, 108, 112, 116, 106, 106]
+    r = run_ext({"A": bars("A", profit)}, long_term=lambda sym, date: True, trail_atr=1.0)
+    assert r.rounds[0].exit_reason == "trailing_stop" and r.rounds[0].pnl_twd > 0
+    assert not r.long_term_conversions
+
+
+def test_long_term_position_frees_slot_gets_dividends_and_exits_on_data_end():
+    a = bars("A", STOPPED)
+    b = bars("B", FLAT * 3)                                # B 撐到最後，讓 A 的資料中斷被偵測
+    r = SwingBacktester(Settings(**SETTINGS), SwingParams(**{**SMALL, "max_positions": 1}),
+                        execution=SmileExecution.ideal(), initial_cash=1000000,
+                        data_end_sessions=1).run_histories(
+        {"A": a, "B": b}, long_term=lambda sym, date: True,
+        ex_rights={"A": [dict(ex_date="2026-01-10", prev_close=95.0, reference_price=94.0)]})
+    assert r.distribution_total_twd > 0
+    rnd, = r.long_term_rounds
+    assert rnd.exit_reason == "data_end" and r.rounds == [] and r.long_term_positions == []
