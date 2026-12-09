@@ -1,0 +1,123 @@
+"""美股隔夜重點的模型摘要：用假的模型用戶端，不連網。"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from bot import overnight_brief_summary as obs
+
+TZ = dt.timezone(dt.timedelta(hours=8))
+NOW = dt.datetime(2026, 12, 9, 8, 0, tzinfo=TZ)
+
+
+def _brief(n=3):
+    return {
+        "date": "2026-12-09",
+        "market": {"status": "ok", "usdtwd": 32.9,
+                   "indices": [{"symbol": "^GSPC", "name": "S&P 500", "price": 7257.08, "pct_change": 0.48}],
+                   "stocks": [{"symbol": "TSM", "name": "台積電 ADR", "price": 337.6, "pct_change": -0.93}],
+                   "adr_premiums": [{"adr_symbol": "TSM", "tw_ticker": "2330", "premium_pct": 4.51}]},
+        "night_futures": {"status": "ok", "front": {"last": 38942.0, "pct_change": -0.26, "high": 39159.0,
+                                                    "low": 38531.0, "vs_spot_close_pct": -0.09}},
+        "news": {"candidates": [
+            {"title": f"News {i}", "url": f"http://x/{i}", "desc": "d " * 300, "source_count": 2,
+             "topics": ["AI"], "related_tickers": ["2330"], "us_tickers": ["NVDA"]}
+            for i in range(1, n + 1)]},
+    }
+
+
+class FakeClient:
+    def __init__(self, text=None, meta=None, enabled=True):
+        self.enabled, self.model, self.text, self.meta = enabled, "fake-model", text, meta or {}
+        self.prompts = []
+
+    def generate_raw(self, prompt, **kw):
+        self.prompts.append((prompt, kw))
+        return self.text, self.meta
+
+
+def _settings(**kw):
+    base = dict(llm_enabled=True, llm_provider="codex_app_server",
+                codex_app_server_model="gpt-6-sol", codex_app_server_effort="max")
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+GOOD = json.dumps({"headline": "科技股反彈", "outlook": "留意半導體",
+                   "points": [{"text": "重點一", "impact": "利多", "tw": ["2330", "AI 伺服器"], "refs": [2, 99, "x", 0]},
+                              {"text": "重點二", "impact": "亂寫", "refs": []},
+                              {"text": "  "}]}, ensure_ascii=False)
+
+
+def test_prompt_contains_market_and_numbered_candidates():
+    prompt, candidates = obs.build_prompt(_brief(40))
+    assert len(candidates) == obs.PROMPT_CANDIDATES
+    assert "S&P 500（^GSPC）7,257.08，+0.48%" in prompt
+    assert "TSM ADR 對台股 2330 溢價 +4.51%" in prompt
+    assert "收 38,942，-0.26%" in prompt
+    assert "1. News 1（2 家報導；主題：AI；台股：2330；美股：NVDA）" in prompt
+    assert "30. News 30" in prompt and "31. News 31" not in prompt
+
+
+def test_ok_summary_maps_refs_to_urls(tmp_path):
+    client = FakeClient("```json\n" + GOOD + "\n```", {"model": "real-model"})
+    out = obs.model_summarizer(tmp_path, settings=_settings(), client=client, now=lambda: NOW)(_brief())
+    assert out["status"] == "ok" and out["headline"] == "科技股反彈" and out["outlook"] == "留意半導體"
+    assert out["points"] == [
+        {"text": "重點一", "impact": "利多", "tw": ["2330", "AI 伺服器"], "urls": ["http://x/2"]},
+        {"text": "重點二", "impact": "中性", "tw": [], "urls": []}]
+    assert out["model"] == "real-model" and out["generated_at"] == "2026-12-09T08:00:00+08:00"
+    assert client.prompts[0][1] == {"task": "overnight_brief", "ref": "2026-12-09"}
+
+
+@pytest.mark.parametrize("text", ["不是 JSON", '{"points": []}', '{"points": "x"}', "[1, 2]"])
+def test_bad_format_is_failed(tmp_path, text):
+    out = obs.model_summarizer(tmp_path, settings=_settings(), client=FakeClient(text))(_brief())
+    assert out["status"] == "failed" and "格式不對" in out["note"] and out["points"] == []
+
+
+def test_no_candidates_skips_model(tmp_path):
+    client = FakeClient(GOOD)
+    out = obs.model_summarizer(tmp_path, settings=_settings(), client=client)(_brief(0))
+    assert out["status"] == "unavailable" and client.prompts == []
+
+
+def _health(tmp_path, **health):
+    path = tmp_path / "data" / "llm_availability.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"health": health}), encoding="utf-8")
+
+
+def test_unavailable_reasons(tmp_path):
+    run = lambda meta=None, **kw: obs.model_summarizer(  # noqa: E731
+        tmp_path, settings=_settings(**kw), client=FakeClient(None, meta or {"deferred": True}))(_brief())
+
+    _health(tmp_path, reachable=True, authenticated=True, quota_blocked=False, model_supported=False)
+    out = run()
+    assert out["status"] == "unavailable"
+    assert "gpt-6-sol 不在這個 Codex 帳號目前可用的清單" in out["note"] and "CODEX_APP_SERVER_MODEL" in out["note"]
+
+    _health(tmp_path, reachable=True, authenticated=True, quota_blocked=True,
+            next_retry_epoch=dt.datetime(2026, 12, 20, 9, 30).timestamp())
+    assert "額度用完，預計 12-20 09:30" in run()["note"]
+
+    _health(tmp_path, reachable=True, authenticated=True, model_supported=True, effort_supported=False)
+    assert "不支援努力度 max" in run()["note"]
+    _health(tmp_path, reachable=False)
+    assert "連不到 Codex App Server" in run()["note"]
+    _health(tmp_path, reachable=True, authenticated=False)
+    assert "登入已失效" in run()["note"]
+
+    _health(tmp_path, reachable=True, authenticated=True, model_supported=True, effort_supported=True)
+    assert "另一個模型工作正在執行" in run({"error": "busy", "error_kind": "busy"})["note"]
+    assert run({"error": "boom"})["note"] == "模型呼叫失敗：boom"
+    assert "沒有設定可用的模型" in run(llm_enabled=False)["note"]
+
+
+def test_disabled_client(tmp_path):
+    out = obs.model_summarizer(tmp_path, settings=_settings(llm_enabled=False),
+                               client=FakeClient(GOOD, enabled=False))(_brief())
+    assert out["status"] == "unavailable" and "沒有設定可用的模型" in out["note"]

@@ -377,7 +377,12 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ## 〇・七、美股隔夜重點
 
-每個平日 08:00 產生一次、08:50 再更新一次，內容是美股行情加上隔夜美國新聞的候選清單。目前不呼叫模型，`summary.status` 會是 `pending_model`；模型摘要要等額度恢復後另外接上。
+每個平日 08:00 產生一次、08:50 再更新一次，內容是美股行情、台指期夜盤、隔夜美國新聞的候選清單，以及模型整理的重點。
+
+- 模型摘要：用 `.env` 設定的模型（`LLM_PROVIDER`）把行情、夜盤與前 30 則候選新聞整理成一句總結、3～5 個重點（標利多／利空／中性、相關台股、來源連結）與開盤前觀察。當天已有成功的摘要就沿用，不會再呼叫一次。加 `--no-model` 可以不呼叫模型。
+- 模型不能用時，`summary.status` 是 `unavailable`，`summary.note` 會寫實際原因（例：「設定的模型 gpt-6-sol 不在這個 Codex 帳號目前可用的清單，要改 .env 的 CODEX_APP_SERVER_MODEL」、額度用完到什麼時候、登入失效），通知裡也會顯示這句話，並改列規則篩選的焦點新聞。
+- 通知內容：Discord 是一張卡片（指數、台股 ADR 與折溢價、科技股強弱、夜盤、匯率、重點或焦點新聞）加一張圖（隔夜漲跌幅橫條、近 22 個交易日走勢），圖另存 `data/overnight_brief/<日期>.png`；卡片送不出去時退回純文字。Telegram 是同內容的長版文字。本機通知維持四行短版。顏色依台股習慣：紅漲、綠跌。
+- 08:00 那則送出時還沒有摘要、08:50 才產生的話，會在 Discord 與 Telegram 補送一則只有摘要的訊息（一天最多一次，`summary_notified_at` 記錄）。
 
 ```powershell
 uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
@@ -388,7 +393,7 @@ uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 - 看的地方：系統匣視窗的「美股隔夜」卡片（行情與提醒），儀表板「美股隔夜重點」頁（完整行情、候選新聞與連結）。
 - 新聞範圍：前一個平日 21:00 到產生當下，只取美國來源、排除官媒。來源是每日 RSS 存檔，所以**前提是電腦整晚開著**；連續兩小時以上沒有收到任何新項目時，檔案的 `warnings` 會寫出是哪一段。
 - 行情每次都重新抓（不沿用當天的快取）。為什麼：當天的行情快取可能是美股盤中抓的，不是收盤。重抓也會更新 `data/macro/` 當天的快取。
-- 候選新聞是規則篩選（同一件事越多家報導排越前面），只是之後交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
+- 候選新聞是規則篩選（同一件事越多家報導排越前面），是交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
 - 排程設定：`SCHEDULER_OVERNIGHT_BRIEF_ENABLED`（預設 true）與 `SCHEDULER_OVERNIGHT_BRIEF_TIME`、`_END_TIME`、`_UPDATE_TIME`、`_UPDATE_END_TIME`。台股休市日不會另外判斷，平日都會產生。
 - 台指期夜盤：每次產生時一併抓 TAIFEX MIS 的盤後行情（`bot.night_futures`），寫進 `night_futures` 欄位、通知多一行、系統匣與儀表板也會顯示；同時存到 `data/night_futures/<夜盤開始日>.json` 與 `latest.json`，原始回應登錄為 `taifex_mis_night`。抓不到時只寫警告。
   - 為什麼不用期交所 OpenAPI 的日報：日報收盤後才更新，夜盤那一列記在夜盤結束後那個交易日，早上 08:00 還拿不到昨晚的夜盤。
