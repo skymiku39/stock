@@ -117,7 +117,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
-- **2026-12-09 美股隔夜重點：接上模型摘要、Discord 圖文版（分支 `feat/overnight-brief-rich`，從 master 開的 worktree `C:\skymiku\stock-overnight-rich`；尚無 issue、未開 PR）**：
+- **2026-12-09 美股隔夜重點：接上模型摘要、Discord 圖文版（分支 `feat/overnight-brief-rich`，從 master 開的 worktree `C:\skymiku\stock-overnight-rich`；issue #79）**：
   - 起因：使用者說 Discord 的隔夜重點資訊太少，而且每天都是「模型摘要尚未可用」。
   - 「模型摘要尚未可用」的原因有兩層：(1) `build_brief(summarize=…)` 的掛勾從來沒接上，就算模型能用也不會有摘要；(2) 模型本身 12-06 之後仍然不能用：額度已恢復（`usedPercent` 0），但 Codex 帳號現在是 free 方案，`model/list` 只剩 `gpt-6-luna`（預設）、`gpt-5.6-luna`，設定的 `gpt-6-sol` 不在清單，健康檢查 `model_supported=false`，所以 research、nextday_draft 等所有模型工作每 30 分鐘被擋一次。12-09 實測 `gpt-6-luna` 可以正常回覆。
   - **使用者 12-09 決定（用選項選的）：接 Claude API、用官方 `anthropic` SDK（新增相依套件並更新 `uv.lock`）、全部模型工作都改用 Claude、模型 Claude Opus 5.5。** 這改掉了 11-24「Claude API 先保留不用」的決定；當時估全部改 Claude 每天約 US$29–59，Ultra 的 US$200 額度到 12-19。
