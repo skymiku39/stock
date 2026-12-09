@@ -373,3 +373,39 @@ def test_shareholding_runs_once_per_day_and_retries_failures(tmp_path, monkeypat
     assert collection.collect_daily_inputs(tmp_path, settings)["shareholding"]["data_date"] == "2026-12-04"
     collection.collect_daily_inputs(tmp_path, settings)
     assert len(calls) == 2
+
+
+def test_extended_symbols_include_lowprice_universe_and_survive_bad_file(tmp_path, monkeypatch):
+    """#65：低價股名單併入擴充名單；名單檔不存在或損毀時不影響其他來源。"""
+    from bot import active_etf
+    monkeypatch.setattr(active_etf, "load_active_etfs", lambda root: [])
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/backtest_universe.json").write_text('{"symbols": [{"symbol": "2303"}]}', encoding="utf-8")
+    assert collection.extended_price_symbols(tmp_path) == ["2303"]               # 檔案不存在
+    path = tmp_path / collection.LOWPRICE_UNIVERSE_REL
+    path.write_text('{"symbols": [{"symbol": "1101", "status": "active"}, '
+                    '{"symbol": "1314", "status": "not_passing"}]}', encoding="utf-8")
+    assert collection.extended_price_symbols(tmp_path) == ["1101", "1314", "2303"]  # not_passing 仍收
+    assert collection.extended_price_symbols(tmp_path, include_lowprice=False) == ["2303"]
+    for broken in ("{not json", '{"symbols": 5}', '["1101"]'):
+        path.write_text(broken, encoding="utf-8")
+        assert collection.extended_price_symbols(tmp_path) == ["2303"]
+
+
+def test_collect_ex_rights_includes_lowprice_universe(tmp_path, monkeypatch):
+    from bot import ex_rights
+    from bot.stock_db import StockDB
+    monkeypatch.setattr(collection, "now_tw", lambda: dt.datetime(2026, 11, 17, 15, tzinfo=dt.timezone(dt.timedelta(hours=8))))
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/backtest_universe.json").write_text('{"symbols": [{"symbol": "2303"}]}', encoding="utf-8")
+    (tmp_path / collection.LOWPRICE_UNIVERSE_REL).write_text('{"symbols": [{"symbol": "1101"}]}', encoding="utf-8")
+    monkeypatch.setattr(ex_rights, "fetch_year", lambda year: [
+        {"symbol": s, "ex_date": f"{year}-07-01", "kind": "息", "prev_close": 10.0, "reference_price": 9.0,
+         "value_total": 1.0, "cash_dividend": 1.0, "stock_per_1000": 0.0, "market": "twse", "source_url": "x",
+         "retrieved_at": "x"} for s in ("2303", "1101", "9999")])
+    REAL_COLLECT_EX_RIGHTS(tmp_path)
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert sorted(r[0] for r in db.conn.execute("SELECT symbol FROM ex_rights_events")) == ["1101", "2303"]
+    finally:
+        db.close()
