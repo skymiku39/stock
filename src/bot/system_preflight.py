@@ -209,6 +209,15 @@ def _service_checks(settings: Any, root: Path) -> List[SystemCheck]:
             "執行一次 stock-ask 或 stock-auto-research 確認實際連線",
             extra={"configured": bool(getattr(settings, "llm_enabled", False))},
         ))
+    if llm_provider == "claude":
+        model = str(getattr(settings, "claude_api_model", "") or "").strip()
+        checks.append(SystemCheck(
+            "Claude API LLM 設定",
+            "ok" if getattr(settings, "llm_enabled", False) else "warn",
+            f"提供者={llm_provider}；模型={model or '(空白)'}；未執行模型呼叫",
+            "執行 python -m bot.claude_client 檢查金鑰與模型（不計費）",
+            extra={"configured": bool(getattr(settings, "llm_enabled", False))},
+        ))
     if llm_provider == "gemini_gateway":
         checks.append(SystemCheck(
             "Gemini 閘道 LLM 設定",

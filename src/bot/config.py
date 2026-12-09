@@ -349,7 +349,7 @@ class Settings(BaseSettings):
     etf_max_pct_chg_on_entry: float = 4.0
 
     # --- LLM provider ---
-    llm_provider: Literal["gemini", "codex_app_server", "gemini_gateway"] = "gemini"
+    llm_provider: Literal["gemini", "codex_app_server", "gemini_gateway", "claude"] = "gemini"
     codex_app_server_url: str = "ws://127.0.0.1:4500"
     codex_app_server_model: str = "gpt-6-sol"
     codex_app_server_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "max"
@@ -362,8 +362,19 @@ class Settings(BaseSettings):
     gemini_gateway_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     gemini_gateway_attach_threshold_chars: int = Field(default=90000, ge=1000, le=100000)
 
+    # --- Claude API（Anthropic 官方 SDK，計費；見 bot/claude_client.py）---
+    anthropic_api_key: str = ""
+    claude_api_model: str = "claude-opus-5-5"
+    claude_api_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    claude_api_max_tokens: int = Field(default=64000, ge=256, le=128000)
+    claude_api_timeout_seconds: int = Field(default=900, ge=1, le=3600)
+    # 主模型因安全分類拒答時，由 API 在同一次呼叫內改用後援模型
+    claude_api_refusal_fallback: bool = True
+
     @property
     def llm_enabled(self) -> bool:
+        if self.llm_provider == "claude":
+            return bool(self.anthropic_api_key.strip() and self.claude_api_model.strip())
         if self.llm_provider == "gemini_gateway":
             parsed = urlparse(self.gemini_gateway_url.strip())
             return (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
