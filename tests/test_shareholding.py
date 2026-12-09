@@ -147,3 +147,112 @@ def test_validate_sources_check(tmp_path: Path):
     sh.collect(tmp_path, fetch=lambda url: _csv())
     result = check_shareholding(tmp_path)
     assert result.ok and result.rows == 2 and result.sample_date == "2026-12-04"
+
+
+# ---- #62 後續：集保網站歷史回補 ----
+
+def _web_page(date="2026-11-27", *, big=600_000, band15="1,000,001以上", total_shift=0, adjust=0, rows=None):
+    roc = f"{int(date[:4]) - 1911}年{date[5:7]}月{date[8:10]}日"
+    shares = {n: 1000 for n in range(1, 16)}
+    shares[12], shares[15] = big, 2 * big
+    total = sum(shares.values()) + adjust + total_shift
+    if rows is None:
+        rows = [(n, sh.WEB_BANDS[n - 1] if n < 15 else band15, n, shares[n], f"{100 * shares[n] / total:.2f}")
+                for n in range(1, 16)]
+        if adjust:
+            rows.append((16, "差異數調整（說明4）", "", adjust, "-0.00"))
+        rows.append((len(rows) + 1, "合　計", 120, total, "100.00"))
+    fmt = (lambda v: f"{v:,}" if isinstance(v, int) else v)
+    body = "".join(f"<tr><td>{a}</td><td>{b}</td><td>{fmt(c)}</td><td>{fmt(d)}</td><td>{e}</td></tr>"
+                   for a, b, c, d, e in rows)
+    return (f"<html><body><label>資料日期</label><span>資料日期：{roc}</span>"
+            f"<table class='table'><tr><th>序</th></tr>{body}</table></body></html>")
+
+
+NO_DATA = "<html><body><table class='table'><tr></tr><tr><td>查無此資料</td></tr></table></body></html>"
+
+
+def test_parse_web_page_levels_and_total():
+    rows = sh.parse_web_page(_web_page(), "2002", "2026-11-27")
+    assert [r["level"] for r in rows] == list(range(1, 18))
+    assert rows[15] == dict(rows[15], holders=0, shares=0)
+    assert rows[-1]["holders"] == 120 and rows[-1]["shares"] == 13_000 + 1_800_000
+    assert rows[14]["shares"] == 1_200_000 and {r["data_date"] for r in rows} == {"2026-11-27"}
+    assert sh.parse_web_page(NO_DATA, "2002", "2026-11-27") is None
+    # 差異數調整：網站寫 -998（加上去），存成開放資料的 +998（減掉）
+    adjusted = sh.parse_web_page(_web_page(adjust=-998), "2002", "2026-11-27")
+    assert adjusted[15]["level"] == 16 and adjusted[15]["shares"] == 998 and adjusted[15]["holders"] == 0
+    assert adjusted[-1]["shares"] == 13_000 + 1_800_000 - 998
+
+
+@pytest.mark.parametrize("page, message", [
+    (_web_page("2026-11-20"), "頁面是 2026-11-20"),
+    (_web_page(band15="1,000,001-9"), "級距"),
+    (_web_page(total_shift=5), "≠ 合計"),
+    ("<html><table class='table'><tr><td>1</td></tr></table></html>", "資料日期"),
+])
+def test_parse_web_page_rejects(page, message):
+    with pytest.raises(ValueError, match=message):
+        sh.parse_web_page(page, "2002", "2026-11-27")
+
+
+class _FakeWeb:
+    def __init__(self, pages, dates):
+        self.pages, self._dates, self.calls = pages, dates, []
+
+    def dates(self):
+        return self._dates
+
+    def query(self, symbol, day):
+        self.calls.append((symbol, day))
+        page = self.pages.get((symbol, day), NO_DATA)
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+
+def test_backfill_web_saves_older_weeks_only_and_resumes(tmp_path: Path):
+    sh.collect(tmp_path, fetch=lambda url: _csv(("2002", "2845")))        # 2026-12-04 全市場
+    dates = ["2026-12-11", "2026-12-04", "2026-11-27", "2026-11-20"]       # 網站新到舊
+    pages = {("2002", "2026-11-27"): _web_page("2026-11-27"),
+             ("2002", "2026-11-20"): _web_page("2026-11-20", big=300_000),
+             ("2845", "2026-11-27"): RuntimeError("timeout")}
+    web = _FakeWeb(pages, dates)
+    status = tmp_path / "status.json"
+    out = sh.backfill_web(tmp_path, ["2002", "2845"], client=web, status_path=status)
+    # 只查比最新全市場週（12-04）早的週，12-11 不查
+    assert sorted(web.calls) == [("2002", "2026-11-20"), ("2002", "2026-11-27"),
+                                 ("2845", "2026-11-20"), ("2845", "2026-11-27")]
+    assert out["weeks_saved"] == 2 and out["rows_saved"] == 34 and out["no_data"] == 1
+    assert out["error_count"] == 1 and out["errors"][0]["symbol"] == "2845"
+    assert json.loads(status.read_text(encoding="utf-8"))["done"] == 2
+    db = StockDB.open(root=tmp_path)
+    try:
+        levels = [r[0] for r in db.conn.execute(
+            "SELECT level FROM shareholding_distribution WHERE symbol='2002' AND data_date='2026-11-27' "
+            "AND quality_status='web' ORDER BY level")]
+        assert levels == list(range(1, 18))
+        docs = db.conn.execute("SELECT source FROM source_documents WHERE source=?", (sh.WEB_SOURCE,)).fetchall()
+        assert len(docs) == 1
+        item = sh.summary(db, "2002", "2026-11-30")
+        assert item["data_date"] == "2026-11-27" and item["prev_date"] == "2026-11-20"
+        assert item["pct_1000"] == round(100 * 1_200_000 / 1_813_000, 4)
+    finally:
+        db.close()
+    # 重跑：已存的週不再查，失敗的週再查一次
+    web2 = _FakeWeb({("2845", "2026-11-27"): _web_page("2026-11-27")}, dates)
+    out2 = sh.backfill_web(tmp_path, ["2002", "2845"], client=web2)
+    assert sorted(web2.calls) == [("2845", "2026-11-20"), ("2845", "2026-11-27")]
+    assert out2["weeks_saved"] == 1 and out2["error_count"] == 0
+
+
+def test_partial_web_week_does_not_block_full_market_collect(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sh, "MIN_SYMBOLS", 2)
+    sh.collect(tmp_path, fetch=lambda url: _csv(("2002", "2845")))
+    web = _FakeWeb({("2002", "2026-11-27"): _web_page("2026-11-27")}, ["2026-12-04", "2026-11-27"])
+    sh.backfill_web(tmp_path, ["2002"], client=web)
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert sh.stored_dates(db) == ["2026-12-04"]      # 只有 1 檔的 11-27 不算全市場週
+    finally:
+        db.close()
