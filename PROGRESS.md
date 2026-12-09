@@ -117,6 +117,24 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-09 美股隔夜重點：接上模型摘要、Discord 圖文版（分支 `feat/overnight-brief-rich`，從 master 開的 worktree `C:\skymiku\stock-overnight-rich`；issue #79）**：
+  - 起因：使用者說 Discord 的隔夜重點資訊太少，而且每天都是「模型摘要尚未可用」。
+  - 「模型摘要尚未可用」的原因有兩層：(1) `build_brief(summarize=…)` 的掛勾從來沒接上，就算模型能用也不會有摘要；(2) 模型本身 12-06 之後仍然不能用：額度已恢復（`usedPercent` 0），但 Codex 帳號現在是 free 方案，`model/list` 只剩 `gpt-6-luna`（預設）、`gpt-5.6-luna`，設定的 `gpt-6-sol` 不在清單，健康檢查 `model_supported=false`，所以 research、nextday_draft 等所有模型工作每 30 分鐘被擋一次。12-09 實測 `gpt-6-luna` 可以正常回覆。
+  - **使用者 12-09 決定（用選項選的）：接 Claude API、用官方 `anthropic` SDK（新增相依套件並更新 `uv.lock`）、全部模型工作都改用 Claude、模型 Claude Opus 5.5。** 這改掉了 11-24「Claude API 先保留不用」的決定；當時估全部改 Claude 每天約 US$29–59，Ultra 的 US$200 額度到 12-19。
+  - 已做：`src/bot/claude_client.py`（`LLM_PROVIDER=claude`；介面與 Codex、閘道用戶端相同，沿用 `ModelAvailability` 的熔斷與排隊；串流取回覆、adaptive thinking、努力度預設 `high`、`max_tokens` 64000、拒答後援 `fallbacks="default"`；健康檢查只查模型資訊，不計費）。設定 `ANTHROPIC_API_KEY`、`CLAUDE_API_MODEL`／`_EFFORT`／`_MAX_TOKENS`／`_TIMEOUT_SECONDS`／`_REFUSAL_FALLBACK`；`llm_analyzer`、`model_recovery`、`env_io`、`system_preflight`、儀表板模型標籤都加了 claude 分支。步驟在 `docs/operations.md` 4.4.3。
+  - 決策：變數用 `CLAUDE_API_*` 而不是 `CLAUDE_*`。為什麼：Claude Code 的行程環境有 `CLAUDE_EFFORT`，第一版用同名變數時測試讀到的是它的 `medium`。
+  - 決策：努力度預設 `high`（Claude Opus 5.5 的 API 預設是 `medium`）。為什麼：研究與簡報要判斷財務與新聞，寧可想久一點；要省錢先調這個（Claude 選的，未用實際資料比較過）。
+  - **未驗證：沒有金鑰，所以沒有對真的 Claude API 送過任何請求**（只有假 SDK 物件的測試；另確認過 SDK 2.18.0 的 `beta.messages.stream` 接受 `betas`、`fallbacks`、`thinking`、`output_config`）。`daily_brief`（約 24 萬字）在 Claude 上的實際花費與耗時未量。
+  - **待使用者：** 把金鑰貼進 `.env` → `python -m bot.claude_client`（不計費）→ `--test`（計費）→ `LLM_PROVIDER=claude` → 合併這個分支、主工作目錄 `uv sync` → 重啟排程器。注意切換後 research、nextday_draft 等被擋了一個月的工作會一起恢復並開始計費。
+  - 新增 `src/bot/overnight_brief_summary.py`：prompt（行情、夜盤、前 30 則候選）→ JSON（headline、points〔text／impact／tw／urls〕、outlook）；模型不可用時回 `unavailable` 並把 `llm_availability.json` 的健康狀態翻成一句看得懂的原因。`main` 預設接上，`--no-model` 可關。
+  - 新增 `src/bot/overnight_brief_rich.py`：Discord 嵌入卡片、Telegram 長版文字、走勢圖（matplotlib，專案既有相依；左邊隔夜漲跌幅橫條、右邊近 22 個交易日走勢，起點 = 100）。`DiscordNotifier.send_embed` 支援附圖（multipart）。
+  - 決策：當天已有成功的摘要就沿用，08:50 不再呼叫一次。為什麼：免費方案額度是 30 天一個視窗，上次用完被擋了一個月。
+  - 決策：早上那則沒有摘要、之後才產生時，補送一則只有摘要的訊息（Discord、Telegram；本機通知不補）。為什麼：模型工作互斥，08:00 可能剛好被 research 佔住。
+  - 決策：沒有模型摘要時，通知改列規則篩選的前 5 則焦點新聞（先取有台股代號或關注主題的），並標明「還沒經過模型整理」。這改掉了 11-24「候選清單只放儀表板」的決定。為什麼：使用者 12-09 明說資訊太少。
+  - 決策：顏色用台股習慣（紅漲綠跌），數字一律帶正負號。
+  - 實測（12-09，用當天的 `latest.json`，不寫正式資料、沒有送出任何通知）：`gpt-6-luna`／medium 產生 4 個重點與開盤觀察，來源連結對得上候選；圖與卡片都產生成功（卡片共 1,754 字，遠低於 Discord 上限）。相關測試 66 passed。
+  - 12-09 已實際送一則測試卡片（含圖）到使用者的 Discord 私訊，`send_embed` 回傳成功；實際顯示是否滿意待使用者回覆。
+  - 未驗證：排程器跑的是主工作目錄，這個分支合併並更新主工作目錄後才會生效；系統匣與儀表板沒改（儀表板本來就會顯示 points 與來源連結，沒有顯示 headline、outlook、圖）。
 - **2026-12-09 #64 低價股篩選報告（分支 `feat/64-lowprice-screen`）**：
   - 新模組 `bot.lowprice_screen`，門檻在 `config/lowprice_screen.json`（null 表示只當參考）。每項結果分 pass／fail／insufficient；歷史太短或缺月、缺季是「資料不足」，不算通過。輸出 `data/lowprice_screen/latest.md`、`latest.json` 與當日檔。
   - 規則：月營收次月 11 日起才算知道；季報依 `factor_research.QUARTER_AVAILABLE`。資料庫的 EPS 是年初累計（Q1 是單季），近四季合計 = 最新累計 + 去年 Q4 − 去年同季。現金股利看名單日之前 5 個完整年度（除息日年份），上市晚於起始年且不滿 3 年算資料不足。處置股：名單日在處置期間、或已公告即將處置就不通過（#67）；注意／處置資料超過 5 天沒更新算資料不足。

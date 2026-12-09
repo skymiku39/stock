@@ -2,7 +2,9 @@
 
 用法：python -m bot.overnight_brief --root <路徑> --slot morning|preopen [--no-notify]
 
-只做規則篩選，不呼叫模型；模型摘要留了 `summarize` 掛勾，沒接上時 summary.status 為 pending_model。
+規則篩選在這裡；模型摘要由 `bot.overnight_brief_summary` 產生（main 會接上），沒接上時
+summary.status 為 pending_model，模型不可用時為 unavailable 並在 note 寫明原因。當天已有成功的摘要就沿用。
+Discord 送圖文卡片與走勢圖（`bot.overnight_brief_rich`），Telegram 送長版文字，本機通知維持短版。
 輸出：data/overnight_brief/<date>.json 與 latest.json（結構給顯示端讀，欄位名不可改）。
 
 API 新聞：main 先跑 API_NEWS_COLLECTORS 的收集器（失敗只記警告），build_brief 再把
@@ -331,10 +333,14 @@ def notification_text(brief: dict) -> str:
         lines.append(f"台指期夜盤 {front['last']:,.0f}（{front['pct_change']:+.2f}%，"
                      f"低 {front['low']:,.0f}）" if front.get("low") is not None else
                      f"台指期夜盤 {front['last']:,.0f}（{front['pct_change']:+.2f}%）")
-    points = brief["summary"].get("points") or []
+    summary = brief["summary"]
+    points = summary.get("points") or []
     if points:
         first = points[0]
-        lines.append(str(first.get("text", first)) if isinstance(first, dict) else str(first))
+        lines.append(str(summary.get("headline") or "")
+                     or (str(first.get("text", first)) if isinstance(first, dict) else str(first)))
+    elif summary.get("status") in ("unavailable", "failed") and summary.get("note"):
+        lines.append(f"模型摘要沒有產生：{summary['note']}")
     else:
         n = len(brief["news"]["candidates"])
         lines.append(f"模型摘要尚未可用；候選新聞 {n} 則，詳見系統匣或儀表板")
@@ -380,7 +386,8 @@ def us_sentiment_section(root: Path, day: dt.date) -> dict:
 
 def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, notifier=None,
                 notify: bool = True, summarize=None, collect_results: Optional[dict] = None,
-                telegram_notifier=None, night_loader=None, discord_notifier=None) -> dict:
+                telegram_notifier=None, night_loader=None, discord_notifier=None,
+                trend_loader=None) -> dict:
     root = Path(root)
     # 只有正式路徑（沒注入本機通知器）才從設定建立 Telegram 與 Discord；測試注入本機假通知器時不會連網
     default_telegram = notifier is None
@@ -424,6 +431,11 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
             return fetch_macro_snapshot(root=root, force_refresh=True)
     market, market_warnings = _market_section(macro_loader, now, expected_date)
     warnings += market_warnings
+    if trend_loader is not None and market["status"] == "ok":
+        try:  # 走勢圖用的近一個月收盤；抓不到只是少一張圖
+            market["trend"] = trend_loader() or {}
+        except Exception:  # noqa: BLE001
+            market["trend"] = {}
 
     from bot import night_futures
 
@@ -467,26 +479,39 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                     "note": SUMMARY_PENDING_NOTE},
         "warnings": warnings,
         "notified_at": str(existing.get("notified_at") or ""),
+        "summary_notified_at": str(existing.get("summary_notified_at") or ""),
     }
-    if summarize is not None:
+    previous = existing.get("summary")
+    if isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points"):
+        brief["summary"] = previous  # 當天已有成功的摘要就沿用，不再花一次模型額度
+    elif summarize is not None:
         try:
             brief["summary"] = summarize(brief)
         except Exception as exc:  # noqa: BLE001
             brief["summary"] = {"status": "failed", "points": [], "model": "", "generated_at": "",
                                 "note": f"{type(exc).__name__}: {exc}"}
 
-    if notify and slot == "morning" and not brief["notified_at"]:
+    from bot import overnight_brief_rich as rich
+
+    has_summary = rich.summary_ok(brief)
+    first_notice = notify and slot == "morning" and not brief["notified_at"]
+    # 早上那則送出時還沒有摘要、之後才產生：補送一則只有摘要的
+    followup = (notify and not first_notice and bool(brief["notified_at"]) and has_summary
+                and not brief["summary_notified_at"])
+    if first_notice or followup:
         text = notification_text(brief)
+        long_text = rich.detail_text(brief, followup=followup)
         sent = False
-        try:  # 本機通知
-            if notifier is None:
-                from bot.config import Settings
-                from bot.local_notify import LocalNotifier
-                notifier = LocalNotifier(Settings().local_notify_enabled)
-            notifier.send(text)
-            sent = True
-        except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗
-            pass
+        if first_notice:
+            try:  # 本機通知
+                if notifier is None:
+                    from bot.config import Settings
+                    from bot.local_notify import LocalNotifier
+                    notifier = LocalNotifier(Settings().local_notify_enabled)
+                notifier.send(text)
+                sent = True
+            except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗
+                pass
         try:  # Telegram：與本機通知互不影響；沒設定就略過
             if telegram_notifier is None and default_telegram:
                 from bot.config import Settings
@@ -494,7 +519,7 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                 s = Settings()
                 telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
             if telegram_notifier is not None and telegram_notifier.enabled:
-                if telegram_notifier.send_plain(text):
+                if telegram_notifier.send_plain(long_text):
                     sent = True
         except Exception:  # noqa: BLE001
             pass
@@ -505,16 +530,46 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                 s = Settings()
                 discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
             if discord_notifier is not None and discord_notifier.enabled:
-                if discord_notifier.send_plain(text):
+                if _send_discord(discord_notifier, brief, long_text, out_dir, followup=followup):
                     sent = True
         except Exception:  # noqa: BLE001
             pass
         if sent:
-            brief["notified_at"] = at
+            if first_notice:
+                brief["notified_at"] = at
+            if has_summary:
+                brief["summary_notified_at"] = at
 
     atomic_json(out_dir / f"{day}.json", brief)
     atomic_json(out_dir / "latest.json", brief)
     return brief
+
+
+def _send_discord(notifier, brief: dict, long_text: str, out_dir: Path, *, followup: bool) -> bool:
+    """先送圖文卡片；通知器不支援或送不出去就退回純文字。圖另存一份 <日期>.png。"""
+    from bot import overnight_brief_rich as rich
+
+    if hasattr(notifier, "send_embed"):
+        try:
+            if followup:
+                if notifier.send_embed(rich.summary_followup_embed(brief)):
+                    return True
+            else:
+                image = None
+                try:
+                    image = rich.render_chart(brief)
+                    if image:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        (out_dir / f"{brief['date']}.png").write_bytes(image)
+                except Exception:  # noqa: BLE001 - 圖畫不出來就只送卡片
+                    image = None
+                name = "overnight.png" if image else ""
+                if notifier.send_embed(rich.build_embed(brief, image_name=name), image=image,
+                                       image_name=name or "overnight.png"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+    return bool(notifier.send_plain(long_text))
 
 
 def main(argv=None) -> int:
@@ -524,6 +579,7 @@ def main(argv=None) -> int:
     p.add_argument("--slot", choices=("morning", "preopen"), required=True)
     p.add_argument("--no-notify", action="store_true")
     p.add_argument("--no-collect", action="store_true", help="不先跑 API 新聞收集")
+    p.add_argument("--no-model", action="store_true", help="不呼叫模型寫摘要")
     args = p.parse_args(argv)
     root = Path(args.root)
     now = now_tw()
@@ -533,9 +589,14 @@ def main(argv=None) -> int:
             collect_results = run_api_collectors(root, now)
         except Exception:  # noqa: BLE001
             get_logger("overnight_brief", log_dir=root / "log").exception("API 新聞收集失敗")
+    from bot import overnight_brief_rich as rich
+    from bot.overnight_brief_summary import model_summarizer
+
     try:
         brief = build_brief(root, now=now, slot=args.slot, notify=not args.no_notify,
-                            collect_results=collect_results)
+                            collect_results=collect_results,
+                            summarize=None if args.no_model else model_summarizer(root),
+                            trend_loader=rich.fetch_trend)
     except Exception:  # noqa: BLE001
         get_logger("overnight_brief", log_dir=root / "log").exception("美股隔夜重點產生失敗")
         return 2
@@ -548,7 +609,8 @@ def main(argv=None) -> int:
                             "collect": (v["collect"] or {}).get("status", "")}
                         for k, v in brief["news"]["api_sources"].items()},
         "candidates": len(brief["news"]["candidates"]), "gaps": len(brief["news"]["gaps"]),
-        "summary": brief["summary"]["status"], "warnings": brief["warnings"],
+        "summary": brief["summary"]["status"], "summary_note": brief["summary"].get("note", ""),
+        "warnings": brief["warnings"],
         "notified_at": brief["notified_at"],
     }, ensure_ascii=False))
     return 0

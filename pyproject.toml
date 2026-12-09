@@ -25,6 +25,7 @@ dependencies = [
     "matplotlib>=3.10.9",
     "pystray>=0.19",
     "customtkinter>=5.2",
+    "anthropic>=2.18.0",
 ]
 
 [project.optional-dependencies]

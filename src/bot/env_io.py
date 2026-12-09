@@ -48,6 +48,8 @@ def llm_provider_ready(values: Dict[str, Any]) -> bool:
         except ValueError:
             loopback = endpoint.hostname.lower() == "localhost"
         return bool(loopback and model)
+    if provider == "claude":
+        return bool(str(values.get("ANTHROPIC_API_KEY", "") or "").strip())
     if provider == "gemini_gateway":
         endpoint = urlparse(str(values.get("GEMINI_GATEWAY_URL", "") or "").strip())
         token = str(values.get("GEMINI_GATEWAY_TOKEN", "") or "").strip()
@@ -401,8 +403,23 @@ ENV_FIELDS: List[EnvField] = [
     # LLM provider
     EnvField(
         "LLM_PROVIDER", "LLM 提供者", "LLM 分析", "select",
-        default="gemini", options=["gemini", "codex_app_server", "gemini_gateway"],
-        help="選擇 Gemini API、本機 Codex App Server WebSocket，或 NAS 上的 Gemini 網頁閘道",
+        default="gemini", options=["gemini", "codex_app_server", "gemini_gateway", "claude"],
+        help="選擇 Gemini API、本機 Codex App Server WebSocket、NAS 上的 Gemini 網頁閘道，或 Claude API（計費）",
+    ),
+    EnvField(
+        "ANTHROPIC_API_KEY", "Claude API 金鑰", "LLM 分析", "password",
+        secret=True,
+        help="LLM_PROVIDER=claude 時使用；計費 API",
+    ),
+    EnvField(
+        "CLAUDE_API_MODEL", "Claude 模型", "LLM 分析", "str",
+        default="claude-opus-5-5",
+        help="例如 claude-opus-5-5、claude-sonnet-5-5、claude-haiku-5-5",
+    ),
+    EnvField(
+        "CLAUDE_API_EFFORT", "Claude 努力度", "LLM 分析", "select",
+        default="high", options=["low", "medium", "high", "xhigh", "max"],
+        help="越高想得越久、花費越多",
     ),
     EnvField(
         "GEMINI_GATEWAY_URL", "Gemini 閘道位址", "LLM 分析", "str",

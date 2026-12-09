@@ -16,7 +16,7 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
     an account/plan change. This only reopens the gate: a real model call still
     has to succeed and its answer still has to pass evidence verification.
     """
-    if settings.llm_provider not in {"codex_app_server", "gemini_gateway"}:
+    if settings.llm_provider not in {"codex_app_server", "gemini_gateway", "claude"}:
         return 0.0
     path = Path(root) / "data" / "llm_availability.json"
     state = read_json(path)
@@ -27,6 +27,9 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
         if settings.llm_provider == "gemini_gateway":
             from bot.gemini_gateway import client_from_settings
             return client_from_settings(settings)
+        if settings.llm_provider == "claude":
+            from bot.claude_client import client_from_settings as claude_from_settings
+            return claude_from_settings(settings)
         return CodexAppServerClient(
             url=settings.codex_app_server_url, model=settings.codex_app_server_model,
             effort=settings.codex_app_server_effort,
@@ -34,7 +37,7 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
 
     # 指紋要和 ModelAvailability 的 key 相同（url|model|effort）；換提供者後指紋不同，
     # 舊提供者留下的「被擋」狀態會在這裡重新探測，不會讓研究工作等到舊的重試時間。
-    if settings.llm_provider == "gemini_gateway":
+    if settings.llm_provider in {"gemini_gateway", "claude"}:
         if not settings.llm_enabled:
             return 0.0
         probe = build_client()
