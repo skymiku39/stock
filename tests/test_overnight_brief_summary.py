@@ -121,3 +121,20 @@ def test_disabled_client(tmp_path):
     out = obs.model_summarizer(tmp_path, settings=_settings(llm_enabled=False),
                                client=FakeClient(GOOD, enabled=False))(_brief())
     assert out["status"] == "unavailable" and "沒有設定可用的模型" in out["note"]
+
+
+def test_claude_unavailable_reasons(tmp_path):
+    def run(meta=None, state=None, **kw):
+        path = tmp_path / "data" / "llm_availability.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state or {}), encoding="utf-8")
+        settings = _settings(llm_provider="claude", claude_api_model="claude-opus-5-5", **kw)
+        return obs.model_summarizer(tmp_path, settings=settings,
+                                    client=FakeClient(None, meta or {"deferred": True}))(_brief())["note"]
+
+    assert run(llm_enabled=False) == "LLM_PROVIDER=claude 但 .env 沒有 ANTHROPIC_API_KEY"
+    assert "金鑰無效" in run(state={"health": {"error": "authentication: API 金鑰無效"}})
+    assert "餘額用完" in run({"error": "quota: HTTP 400: Your credit balance is too low"})
+    assert "被限流" in run(state={"reason": "rate limit: slow down"})
+    assert "CLAUDE_API_MODEL" in run(state={"health": {"model_supported": False, "error": "找不到模型"}})
+    assert run({"error": "boom"}) == "模型呼叫失敗：boom"

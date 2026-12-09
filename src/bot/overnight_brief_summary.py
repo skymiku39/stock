@@ -121,12 +121,14 @@ def parse_response(text: str, candidates: list) -> dict:
 
 def unavailable_reason(meta: dict, settings: Any, root: Path) -> str:
     """把模型呼叫失敗的 metadata 翻成看得懂、知道要怎麼處理的一句話。"""
+    provider = str(getattr(settings, "llm_provider", ""))
     if not getattr(settings, "llm_enabled", False):
+        if provider == "claude":
+            return "LLM_PROVIDER=claude 但 .env 沒有 ANTHROPIC_API_KEY"
         return "沒有設定可用的模型（LLM_PROVIDER 與對應的網址或金鑰）"
     state = read_json(Path(root) / "data" / "llm_availability.json", {})
     health = state.get("health") if isinstance(state, dict) else None
     health = health if isinstance(health, dict) else {}
-    provider = str(getattr(settings, "llm_provider", ""))
     if provider == "codex_app_server" and health:
         model = getattr(settings, "codex_app_server_model", "")
         effort = getattr(settings, "codex_app_server_effort", "")
@@ -145,6 +147,18 @@ def unavailable_reason(meta: dict, settings: Any, root: Path) -> str:
         if health.get("effort_supported") is False:
             return f"模型 {model} 不支援努力度 {effort}，要改 .env 的 CODEX_APP_SERVER_EFFORT"
     error = str(meta.get("error") or "").strip()
+    if provider == "claude":
+        reason = str(health.get("error") or state.get("reason") or error) if isinstance(state, dict) else error
+        low = reason.lower()
+        if "authentication" in low:
+            return "Claude API 金鑰無效，要更新 .env 的 ANTHROPIC_API_KEY"
+        if "credit balance" in low or "quota" in low:
+            return "Claude API 餘額用完，要到 Console 儲值或換金鑰"
+        if "rate limit" in low:
+            return "Claude API 被限流，稍後會自動重試"
+        if health.get("model_supported") is False:
+            return (f"這把金鑰不能用模型 {getattr(settings, 'claude_api_model', '')}，"
+                    "要改 .env 的 CLAUDE_API_MODEL")
     if meta.get("error_kind") == "busy":
         return "另一個模型工作正在執行，這次先跳過（08:50 會再試一次）"
     return f"模型呼叫失敗：{error}" if error else "模型沒有回覆內容"

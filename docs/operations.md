@@ -626,6 +626,25 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 常見失敗：`gateway token rejected`＝token 錯或使用者被停用；`gateway not ready or Google login expired`
 ＝NAS 上的 Google 登入失效，要到閘道重新登入；`gateway unreachable`＝Tailscale 沒連上。
 
+### 4.4.3 Claude API（LLM 提供者，計費）
+
+`LLM_PROVIDER=claude` 時，研究、簡報、問答與美股隔夜重點的模型摘要都改走 Claude API（Anthropic 官方 SDK，`bot/claude_client.py`）。
+
+- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數會記在該次的 metadata。
+- 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
+- 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
+- 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫。
+- 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
+- 日誌與狀態檔不記金鑰。
+
+設定（只需做一次）：
+1. 到 Claude Console 建立 API 金鑰，自己貼進 `.env`：`ANTHROPIC_API_KEY=<金鑰>`。
+2. 檢查金鑰與模型（不產生內容、不計費）：`uv run python -m bot.claude_client`，要看到「健康檢查：可用」。
+3. 實際送一則（會計費，幾美分以內）：`uv run python -m bot.claude_client --test "用一句話自我介紹"`。
+4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
+
+常見失敗：`authentication`＝金鑰無效；`quota: HTTP 400 … credit balance is too low`＝餘額用完；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
+
 ### 4.5 程式當掉（未正常出場）
 
 如果程式意外終止，可能有未平倉的部位：

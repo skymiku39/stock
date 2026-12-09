@@ -1863,6 +1863,8 @@ def page_llm_analysis() -> None:
     model = (
         env_values.get("CODEX_APP_SERVER_MODEL", "gpt-6-sol")
         if env_values.get("LLM_PROVIDER", "gemini") == "codex_app_server"
+        else env_values.get("CLAUDE_API_MODEL", "claude-opus-5-5")
+        if env_values.get("LLM_PROVIDER", "gemini") == "claude"
         else env_values.get("GEMINI_MODEL", "gemini-2.5-flash")
     )
     llm_ready = llm_provider_ready(env_values)

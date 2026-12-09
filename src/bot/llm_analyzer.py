@@ -153,6 +153,19 @@ class GeminiClient:
                 self.logger.info("Gemini 閘道尚未設定網址或 token，LLM 停用")
             return
 
+        if settings.llm_provider == "claude":
+            from bot.claude_client import client_from_settings as claude_from_settings
+            self._mode = "claude"
+            self.model = settings.claude_api_model
+            self._enabled = settings.llm_enabled
+            if self._enabled:
+                self._client = claude_from_settings(settings)
+                self.logger.info("Claude API 已啟用 (model=%s, effort=%s)", self.model,
+                                 settings.claude_api_effort)
+            else:
+                self.logger.info("Claude API 尚未設定 ANTHROPIC_API_KEY，LLM 停用")
+            return
+
         self._enabled = bool(self.api_key) and _HAS_GENAI
         if self._enabled:
             try:
@@ -207,6 +220,14 @@ class GeminiClient:
             text, gateway_meta = ModelAvailability(self.root, self._client).generate(prompt)
             meta.update(gateway_meta)
             return (text if text and "error" not in gateway_meta else None), meta
+
+        if self._mode == "claude":
+            from bot.model_recovery import refresh_blocked_model
+            refresh_blocked_model(self.root, self.settings)
+            from bot.model_availability import ModelAvailability
+            text, claude_meta = ModelAvailability(self.root, self._client).generate(prompt)
+            meta.update(claude_meta)
+            return (text if text and "error" not in claude_meta else None), meta
 
         t0 = time.time()
         # gemini-2.5 系列預設會 reasoning，會把 max_output_tokens 吃掉但不輸出
