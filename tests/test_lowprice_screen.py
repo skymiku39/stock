@@ -275,3 +275,38 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
     assert "| 名單 | 3 |" in md and "| 財務 | 1 |" in md and "1101" in md
     paths = ls.write_outputs(tmp_path, result)
     assert Path(paths["latest"]).exists() and Path(paths[as_of]).exists()
+
+
+# ---------------------------------------------------------------- #65 名單匯出
+
+def _result(as_of, results):
+    def row(symbol, result):
+        return {"symbol": symbol, "name": symbol, "market": "twse", "result": result,
+                "price": {"close": 10.0}, "liquidity": {"avg_volume_lots": 2000.0},
+                "concentration": {"pct_1000": 50.0, "holders": 30000},
+                "financial": {"revenue": {"change_pct": 1.0}, "eps": {"eps_ttm": 0.5},
+                              "dividend": {"paid_years": 4}}}
+    return {"as_of": as_of, "rows": [row(s, r) for s, r in results.items()]}
+
+
+def test_export_universe_merges_without_overwriting(tmp_path: Path):
+    path = tmp_path / "config/lowprice_universe.json"
+    first = ls.export_universe(_result("2026-12-08", {"1101": "pass", "1102": "insufficient", "1103": "fail"}),
+                               path, include=("pass", "insufficient"), today="2026-12-09")
+    assert first["added"] == ["1101", "1102"] and first["total"] == 2
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert [e["symbol"] for e in doc["symbols"]] == ["1101", "1102"]
+    assert doc["symbols"][0]["added"] == "2026-12-09" and doc["symbols"][0]["added_values"]["eps_ttm"] == 0.5
+    # 下一次：1101 不再通過 → 保留並標 not_passing；1103 新通過 → 加入；加入日期不變
+    second = ls.export_universe(_result("2026-12-15", {"1101": "fail", "1103": "pass"}), path,
+                                today="2026-12-16")
+    doc = {e["symbol"]: e for e in json.loads(path.read_text(encoding="utf-8"))["symbols"]}
+    assert second["added"] == ["1103"] and set(second["newly_not_passing"]) == {"1101", "1102"}
+    assert doc["1101"]["status"] == "not_passing" and doc["1101"]["added"] == "2026-12-09"
+    assert doc["1101"]["latest"]["result"] == "fail" and doc["1102"]["latest"]["result"] == "not_in_universe"
+    assert doc["1103"]["status"] == "active" and doc["1103"]["added_as_of"] == "2026-12-15"
+
+
+def test_export_universe_extra_symbol_must_exist(tmp_path: Path):
+    with pytest.raises(ValueError, match="9999"):
+        ls.export_universe(_result("2026-12-08", {"1101": "pass"}), tmp_path / "x.json", extra_symbols=["9999"])

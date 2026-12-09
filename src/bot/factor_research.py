@@ -162,7 +162,7 @@ LONG_HISTORY_BARS = 700
 def universe_symbols(root: Path, universe: str) -> list:
     if universe == "etf":
         from bot.daily_collection import extended_price_symbols
-        return extended_price_symbols(root)
+        return extended_price_symbols(root, include_lowprice=False)
     if universe == "backtest":
         from bot.backtest_universe import load_universe
         return load_universe(root / "config" / "backtest_universe.json")

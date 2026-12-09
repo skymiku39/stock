@@ -99,8 +99,27 @@ EXTENDED_RETIRED_DAYS = 90         # 最新日 K 比目標日舊這麼多天的�
 EXTENDED_MAX_MONTHS = 6            # 落後太久時一次最多補幾個月；更早的交給 history_fetch
 
 
-def extended_price_symbols(root):
-    """回傳擴充名單的台股代號；任何一個來源讀不到都不影響其他來源。"""
+LOWPRICE_UNIVERSE_REL = "config/lowprice_universe.json"
+
+
+def lowprice_universe_symbols(root):
+    """#65：使用者確認過的低價股名單（`config/lowprice_universe.json`）。
+
+    不再通過篩選的標的只在名單上標記，仍然收日 K（持有中的部位還需要），所以這裡回傳全部列。
+    檔案不存在或損毀時回傳空清單，不影響其他來源。
+    """
+    try:
+        doc = json.loads((Path(root) / LOWPRICE_UNIVERSE_REL).read_text(encoding="utf-8"))
+        return [str(row.get("symbol", "")).strip() for row in doc.get("symbols", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def extended_price_symbols(root, *, include_lowprice=True):
+    """回傳擴充名單的台股代號；任何一個來源讀不到都不影響其他來源。
+
+    include_lowprice=False：不含 #65 的低價股名單（`factor_research` 的 etf 名單要維持原本的定義）。
+    """
     from bot.active_etf import load_tracked_etfs, list_holdings_dates, load_holdings
     symbols = set()
     try:
@@ -128,6 +147,8 @@ def extended_price_symbols(root):
         symbols.update(load_held_symbols(Path(root)))
     except Exception:
         pass
+    if include_lowprice:
+        symbols.update(lowprice_universe_symbols(root))
     return sorted(s for s in symbols if _TW_SYMBOL.match(s))
 
 
@@ -237,6 +258,7 @@ def collect_ex_rights(root):
     if lowprice.exists():   # #61：低價股名單的新除息事件也要收，配息門檻才會跟著更新
         from bot.financial_history import load_symbols_file
         symbols |= set(load_symbols_file(lowprice))
+    symbols |= set(lowprice_universe_symbols(root))   # #65：名單內漲回 30 元以上的也要繼續收
     year = now_tw().year
     rows = [r for r in ex_rights.fetch_year(year) if r["symbol"] in symbols]
     db = StockDB.open(root=root)

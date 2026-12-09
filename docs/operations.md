@@ -237,6 +237,23 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 .venv\Scripts\python.exe -m bot.lowprice_screen --root C:\skymiku\stock
 ```
 
+**低價股名單**（#65）：篩選結果由使用者看過後，併進 `config/lowprice_universe.json` 再提交（不會自動覆蓋）。
+已在名單上的標的保留加入日期與加入時的數值，只更新 `latest`；不再通過的標成 `status: not_passing`，
+仍然收日 K 與除權息，要不要移除由使用者決定。名單內的標的會併入每日收集的擴充名單
+（`extended_price_symbols`）、除權息每日更新與 `history_fetch` 的佇列（佇列跑完一輪、隔天併入，起點 2020-01）。
+`factor_research` 的 etf 名單不含這份名單。
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_screen --root C:\skymiku\stock --export-universe config\lowprice_universe.json --include-insufficient
+```
+
+新加入、還沒有日 K 的標的用 `kline_backfill` 一次補到 2019 年（每檔每月一次請求，結束時檢查既有資料逐筆不變）。
+已有日 K 的標的只補缺的年份（用 `--end` 限定），避免重抓既有月份：
+
+```powershell
+.venv\Scripts\python.exe -m bot.kline_backfill --root C:\skymiku\stock --universe work\lowprice-kline\new.json --start 2019-01-01 --delay 3 --report work\lowprice-kline\report-new.json
+```
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
 `src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：

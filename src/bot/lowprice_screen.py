@@ -457,6 +457,55 @@ def write_outputs(root: Path, result: dict) -> dict:
     return paths
 
 
+def _entry_values(row: dict) -> dict:
+    c, f = row["concentration"], row["financial"]
+    return {"close": row["price"]["close"], "avg_volume_lots": row["liquidity"]["avg_volume_lots"],
+            "pct_1000": c.get("pct_1000"), "holders": c.get("holders"),
+            "revenue_change_pct": f["revenue"].get("change_pct"), "eps_ttm": f["eps"].get("eps_ttm"),
+            "paid_years": f["dividend"]["paid_years"]}
+
+
+def export_universe(result: dict, path: Path, *, include: Sequence[str] = (PASS,),
+                    extra_symbols: Sequence[str] = (), today: Optional[str] = None) -> dict:
+    """#65：把篩選結果併進 `config/lowprice_universe.json`（使用者看過才提交）。
+
+    - 新通過（result 在 include 內，或代號在 extra_symbols）的標的加入，記下加入日期與加入時的數值。
+    - 已在名單上的不動加入日期與加入時的數值，只更新 `latest`（最近一次篩選的結果與數值）。
+    - 不再通過的不刪除，`status` 標成 `not_passing`（仍然收日 K）；要不要移除由使用者決定。
+    """
+    today = today or now_tw().date().isoformat()
+    path = Path(path)
+    doc = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"symbols": []}
+    entries = {e["symbol"]: e for e in doc.get("symbols", [])}
+    rows = {r["symbol"]: r for r in result["rows"]}
+    chosen = {s for s, r in rows.items() if r["result"] in include} | set(extra_symbols)
+    added, flagged = [], []
+    for symbol in sorted(chosen):
+        row = rows.get(symbol)
+        if row is None:
+            raise ValueError(f"{symbol} 不在這次篩選的名單裡")
+        if symbol not in entries:
+            entries[symbol] = {"symbol": symbol, "name": row.get("name", ""), "market": row.get("market", ""),
+                               "added": today, "added_as_of": result["as_of"], "added_result": row["result"],
+                               "added_values": _entry_values(row)}
+            added.append(symbol)
+    for symbol, entry in entries.items():
+        row = rows.get(symbol)
+        entry["latest"] = ({"as_of": result["as_of"], "result": row["result"], "values": _entry_values(row)}
+                           if row else {"as_of": result["as_of"], "result": "not_in_universe"})
+        passing = symbol in chosen
+        if not passing and entry.get("status") != "not_passing":
+            flagged.append(symbol)
+        entry["status"] = "active" if passing else "not_passing"
+    doc = {"_說明": "#65 低價股名單：由 `python -m bot.lowprice_screen --export-universe` 產生，使用者確認後提交。"
+                    "status=not_passing 的標的仍收日 K，要不要移除由使用者決定。",
+           "updated": today, "screen_as_of": result["as_of"], "include": list(include),
+           "symbols": [entries[s] for s in sorted(entries)]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, doc)
+    return {"path": str(path), "total": len(entries), "added": added, "newly_not_passing": flagged}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     from bot.cli_encoding import configure_console
     from bot.stock_db import StockDB
@@ -467,6 +516,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--universe", type=Path, help=f"名單檔（預設 {UNIVERSE_REL}）")
     parser.add_argument("--config", type=Path, help=f"門檻檔（預設 {CONFIG_REL}）")
     parser.add_argument("--no-write", action="store_true", help="只印摘要，不寫檔")
+    parser.add_argument("--export-universe", type=Path,
+                        help="把結果併進名單檔（例如 config/lowprice_universe.json）；使用者確認後才提交")
+    parser.add_argument("--include-insufficient", action="store_true",
+                        help="--export-universe 時連「資料不足」但沒有任何一項沒過的也加入")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     universe = json.loads((args.universe or root / UNIVERSE_REL).read_text(encoding="utf-8"))
@@ -478,6 +531,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary = {"as_of": result["as_of"], "funnel": result["funnel"], "counts": result["counts"]}
     if not args.no_write:
         summary["outputs"] = write_outputs(root, result)
+    if args.export_universe:
+        include = (PASS, SHORT) if args.include_insufficient else (PASS,)
+        target = args.export_universe if args.export_universe.is_absolute() else root / args.export_universe
+        summary["export"] = export_universe(result, target, include=include)
     print(json.dumps(summary, ensure_ascii=False, indent=1))
     return 0
 
