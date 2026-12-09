@@ -224,6 +224,19 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，
 寫回前要確認雲端備份是新的。
 
+**低價股篩選報告**（#64）把價格、流動性、股權集中度、財務四組門檻套在 `data/lowprice_universe/latest.json`
+上，只讀資料庫，輸出 `data/lowprice_screen/latest.md`、`latest.json` 與當日檔。門檻在
+`config/lowprice_screen.json`（`null` 代表只當參考）。每項結果是 pass／fail／insufficient：歷史太短或缺某月、
+某季是「資料不足」，不算通過也不算沒通過。名單換日後若有新進的代號，先替整份名單補除權息（同時重寫
+`cash_dividend_years.json`，篩選用它判斷哪些代號的股利歷史已經回補過）與月營收、季報，再跑篩選：
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_universe --root C:\skymiku\stock --no-fetch
+.venv\Scripts\python.exe -m bot.ex_rights --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2021-01-01 --end 2025-12-31 --keep-existing --summary data\lowprice_universe\cash_dividend_years.json
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols-file data\lowprice_universe\latest.json --start 2019-01 --end 2026-10 --allow-missing --keep-existing
+.venv\Scripts\python.exe -m bot.lowprice_screen --root C:\skymiku\stock
+```
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
 `src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
