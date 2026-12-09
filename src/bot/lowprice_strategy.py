@@ -314,6 +314,24 @@ def run(root: Path, *, validate: bool = True, runs: int = 200, log=lambda m: Non
     return result
 
 
+def forward(root: Path, params: dict, *, start: str, end: str) -> dict:
+    """前瞻追蹤用：從 FORWARD_WARM_START 讀快取暖機，start 起才進場。快取沒有 start 之後的資料時回傳 {}。
+
+    回傳 {"summaries": {"lowprice": 摘要, "lowprice_lt": 含長期部位的摘要}, "cache_as_of": 日期,
+    "members_at_as_of": 檔數}。
+    """
+    from bot.lowprice_universe import cached_sessions
+    days = [d.isoformat() for d in cached_sessions(Path(root))]
+    if not any(start <= d <= end for d in days):
+        return {}
+    data = load(Path(root), start=FORWARD_WARM_START, end=end)
+    plain = run_strategy(data, params, trade_start=start)
+    held = _WithLongTerm(run_strategy(data, params, trade_start=start, long_term=True))
+    as_of = data["calendar"][-1]
+    return dict(summaries=dict(lowprice=plain, lowprice_lt=held), cache_as_of=as_of,
+                members_at_as_of=len(data["members"].get(as_of, ())))
+
+
 def render(result: dict) -> str:
     from bot.strategy_comparison_report import _num, notes_block
     f = result["fixed"]

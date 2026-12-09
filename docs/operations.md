@@ -264,8 +264,24 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 .venv\Scripts\python.exe -m bot.kline_backfill --root C:\skymiku\stock --universe work\lowprice-kline\new.json --start 2019-01-01 --delay 3 --report work\lowprice-kline\report-new.json
 ```
 
+**低價股因子報告與策略**（#66）用全市場日報快取（`data/cache/market_daily`，2019 起）每天重算「當時」的
+低價股名單，不用今天的名單回推。快取要先補齊（`lowprice_universe --history-start`，只補快取、不寫名單），
+曾經入選的股票要有除權息事件（#68 的配息條件要往前 5 年，事件從 2014 起）與月營收、季報。報告與回測
+都只讀資料：
+
+```powershell
+.venv\Scripts\python.exe -m bot.lowprice_universe --root C:\skymiku\stock --history-start 2019-01-01 --date 2026-12-08 --max-requests 6000
+.venv\Scripts\python.exe -m bot.lowprice_factor --root C:\skymiku\stock
+.venv\Scripts\python.exe -m bot.lowprice_strategy --root C:\skymiku\stock --output docs\reports\lowprice-strategy.md --json work\lowprice-strategy\result.json
+```
+
+`lowprice_factor` 輸出 `docs/reports/factor-research-lowprice.md` 與 `work/lowprice-factor/results.json`；
+`lowprice_strategy` 跑參數決定段、驗證段一次與隨機進場 200 次（約一小時），`--train-only` 只跑決定段。
+規則與參數已凍結（2026-12-09），重跑只是重現，不能改參數。
+
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
-`src/bot/forward_tracker.py` 開頭的說明）。資料日前進時自動重算，結果在
+`src/bot/forward_tracker.py` 開頭的說明）。之後陸續加入選股策略 C2、大跌分批加碼，以及低價股策略
+（`lowprice`、`lowprice_lt`，名單與價格來自全市場日報快取，每次重算約多 10 秒）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
 
 ```powershell

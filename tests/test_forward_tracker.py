@@ -83,3 +83,42 @@ def test_update_rewrites_when_same_day_prices_are_corrected(tmp_path, monkeypatc
     second = forward.update(root)
     assert second["as_of"] == first["as_of"]
     assert second["generated_at"] != first["generated_at"]
+
+
+def test_lowprice_sections_use_cache_note_and_long_term_book(tmp_path, monkeypatch):
+    from bot import lowprice_strategy
+    from bot.round_metrics import Round
+    from bot.swing_backtest import SwingSummary
+
+    def summary(lt=False):
+        s = SwingSummary(params={}, initial_cash=500000.0, cash=400000.0)
+        s.equity_curve = [dict(date="2026-11-03", equity=500000.0), dict(date="2026-11-04", equity=490000.0)]
+        s.rounds = [Round(symbol="2010", entry_date="2026-11-02", exit_date="2026-11-04", lot_count=1,
+                          cost_twd=10000.0, pnl_twd=-500.0, return_pct=-5.0, hold_days=2,
+                          exit_reason="stop_loss")]
+        if lt:
+            s.rounds = []
+            s.long_term_conversions = [dict(symbol="2010")]
+            s.long_term_positions = [dict(symbol="2010", entry_date="2026-11-02", mark=9.0, shares=1000,
+                                          paid_twd=10000.0, received_twd=0.0, distribution_twd=0.0,
+                                          entry_shares=1000)]
+        return s
+
+    monkeypatch.setattr(lowprice_strategy, "forward", lambda root, params, *, start, end: dict(
+        summaries=dict(lowprice=summary(), lowprice_lt=lowprice_strategy._WithLongTerm(summary(True))),
+        cache_as_of="2026-11-04", members_at_as_of=150))
+    out = forward._lowprice_results(tmp_path, "2026-11-04")
+    assert out["lowprice"]["params"] == forward.FROZEN["lowprice"] == {"max_hold_days": 90, "trail_atr": 4.0}
+    assert out["lowprice_lt"]["long_term"]["open"] == 1
+    assert out["lowprice_lt"]["rounds"][0]["exit_reason"] == "long_term_open"   # 套牢部位算進輪數
+    text = forward.render(dict(forward_start=forward.FORWARD_START, as_of="2026-11-04", trading_days=2,
+                               symbols=60, symbols_at_as_of=60, coverage_ok=True, initial_cash=500000,
+                               execution={}, ex_rights_last_event="", ex_rights_retrieved_at="",
+                               generated_at="", reference_rounds=60, index_max_drawdown_pct=10.0,
+                               strategies=out))
+    assert "當天 150 檔在名單內" in text and "轉長期 1 次" in text
+    assert "同期等權指數" not in text
+
+
+def test_lowprice_sections_are_skipped_without_cache(tmp_path):
+    assert forward._lowprice_results(tmp_path, "2026-11-17") == {}
