@@ -366,6 +366,82 @@ def release_all_kill_switches(live_guard: Any, sim_guard: Any) -> None:
     sim_guard.release_kill_switch()
 
 
+_RISK_CENTER_CHECK_KEY = "risk_center_position_check"
+
+
+def _run_position_safety_check(settings: Any) -> Dict[str, Any]:
+    """登入券商查一次庫存（唯讀），重疊稽核與對帳共用同一份快照。"""
+    from bot.position_safety import (  # noqa: E402
+        audit_manual_overlap,
+        reconcile_broker_vs_bot_records,
+    )
+
+    result: Dict[str, Any] = {
+        "checked_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "symbol_count": len(settings.symbols),
+        "error": "",
+        "overlap": [],
+        "reconcile": [],
+    }
+    try:
+        broker_snapshot = fetch_broker_positions(settings)
+        fetch_error = str(getattr(broker_snapshot, "error", "") or "")
+        if fetch_error:
+            # 兩個檢查遇到讀取失敗的快照都會回傳空清單，不能當成「沒有問題」。
+            result["error"] = fetch_error
+            return result
+        result["overlap"] = [
+            i.message for i in audit_manual_overlap(
+                settings, project_root=PROJECT_ROOT, broker_snapshot=broker_snapshot,
+            )
+        ]
+        result["reconcile"] = [
+            i.message for i in reconcile_broker_vs_bot_records(
+                settings, project_root=PROJECT_ROOT, broker_snapshot=broker_snapshot,
+            )
+        ]
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def _render_position_safety_check(settings: Any) -> None:
+    """持倉安全快檢：按按鈕才登入券商，結果留在 session_state。"""
+    with st.container(border=True):
+        st.markdown("#### 🔍 持倉安全快檢（監控標的 vs 券商庫存）")
+        result = st.session_state.get(_RISK_CENTER_CHECK_KEY)
+        label = "重新查詢" if result else "向券商查詢庫存並對帳"
+        if st.button(label, key="risk_center_position_check_run"):
+            with st.spinner("登入券商讀取庫存（唯讀，不送出任何委託）…"):
+                result = _run_position_safety_check(settings)
+            st.session_state[_RISK_CENTER_CHECK_KEY] = result
+
+        if not result:
+            st.info(
+                "尚未查詢。這項檢查要登入券商讀取庫存（唯讀，不下單），"
+                "所以不會在開啟或重新整理頁面時自動執行；需要時再按上方按鈕。"
+            )
+            return
+
+        st.caption(f"上次查詢時間：{result['checked_at']}（重新整理頁面不會重新登入券商）")
+        if result["error"]:
+            st.error(f"持倉安全快檢失敗，沒有取得券商庫存：{result['error']}")
+        elif not result["overlap"] and not result["reconcile"]:
+            st.success(
+                f"監控 {result['symbol_count']} 檔：無手動持股重疊、對帳一致。"
+                "（與 preflight / bot 啟動檢查相同邏輯）"
+            )
+        else:
+            for message in result["overlap"]:
+                st.error(message)
+            for message in result["reconcile"]:
+                st.warning(message)
+            st.caption(
+                "有混倉風險時請調整 SYMBOLS 或設 MANUAL_HOLD_SYMBOLS；"
+                "bot 啟動時會自動拉 Kill Switch。"
+            )
+
+
 def page_risk_center() -> None:
     st.title("風控中心 (Risk Center)")
     st.caption("看一眼今天的資金/部位/虧損狀態，必要時拉下「緊急 Kill Switch」立刻關掉所有新進場。")
@@ -405,33 +481,7 @@ def page_risk_center() -> None:
 
     # ============ 持倉安全（混倉警示）============
     if settings.api_key and settings.symbols:
-        from bot.position_safety import (  # noqa: E402
-            audit_manual_overlap,
-            reconcile_broker_vs_bot_records,
-        )
-
-        with st.expander("🔍 持倉安全快檢（監控標的 vs 券商庫存）", expanded=False):
-            try:
-                overlap = audit_manual_overlap(settings, project_root=PROJECT_ROOT)
-                reconcile = reconcile_broker_vs_bot_records(
-                    settings, project_root=PROJECT_ROOT,
-                )
-                if not overlap and not reconcile:
-                    st.success(
-                        f"監控 {len(settings.symbols)} 檔：無手動持股重疊、對帳一致。"
-                        "（與 preflight / bot 啟動檢查相同邏輯）"
-                    )
-                else:
-                    for issue in overlap:
-                        st.error(issue.message)
-                    for issue in reconcile:
-                        st.warning(issue.message)
-                    st.caption(
-                        "有混倉風險時請調整 SYMBOLS 或設 MANUAL_HOLD_SYMBOLS；"
-                        "bot 啟動時會自動拉 Kill Switch。"
-                    )
-            except Exception as exc:
-                st.warning(f"持倉安全快檢失敗: {exc}")
+        _render_position_safety_check(settings)
 
     # ============ 即時概況 =============
     st.markdown("### 📊 今日即時概況")
