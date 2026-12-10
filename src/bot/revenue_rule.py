@@ -90,9 +90,8 @@ def run_strategy(data: dict, params: dict, *, trade_start: str = "", random_entr
 
 
 def load(root: Path, symbols: Sequence[str], *, start: str, end: str) -> dict:
-    from bot.stock_db import StockDB, default_db_path
-    from bot.swing_backtest import load_histories, load_revenue
-    db = StockDB.open(path=default_db_path(root))
+    from bot.swing_backtest import load_histories, load_revenue, open_readonly_db
+    db = open_readonly_db(root)
     try:
         histories, events = load_histories(db, symbols, start=start, end=end)
         revenue = load_revenue(db, symbols)
@@ -214,7 +213,7 @@ def render(result: dict) -> str:
              "- 比較：持有期限 × 移動停利 ATR 倍數（各 3 個值），選法同 #19（期望值最高且相鄰組合都為正）。", "",
              "> **驗證段只算弱證據**：#89 挑 `rev_yoy` 的理由是它在因子報告的決定段**與驗證段**都顯著，也就是挑因子時已經看過"
              "驗證段。參數（持有期限、ATR 倍數）只用決定段選，驗證段只跑一次、跑完不再調整；真正的檢驗是前瞻追蹤。", ""]
-    lines += notes_block(result)
+    lines += notes_block(result, own_index=f"本規則自己名單（`{UNIVERSE_REL}`）的等權指數")
     lines += ["## 參數決定段", "", "| 持有期限 | ATR 倍數 | 輪數 | 每輪期望值 | 勝率 | 平均持有 | 年化 | 最大回撤 | 選定 |",
               "|---|---|---|---|---|---|---|---|---|"]
     for c in r["combos"]:

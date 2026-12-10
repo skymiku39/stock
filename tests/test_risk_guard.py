@@ -250,6 +250,41 @@ class TestExitAndState:
         assert g2.fund_used == buy_cash_required(100, 1, "lot", settings=s)
         assert g2.open_positions_count == 1
 
+    @pytest.mark.parametrize("content", ["", "{\"date\": \"", "[]", "null", "{\"date\": 1"])
+    def test_corrupt_today_state_fails_closed(self, tmp_path: Path, content: str) -> None:
+        """今日狀態檔損毀或只寫了一半：不知道今天已下幾單、虧多少，不能當成全新的一天放行買進。"""
+        s = _make_settings(daily_max_loss_twd=5000, max_fund=200_000)
+        g1 = RiskGuard(settings=s, project_root=tmp_path)
+        g1.on_entry_filled("2330", 100, 1)
+        path = g1._state_path()
+        path.write_text(content, encoding="utf-8")
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert g2.is_kill_switch_engaged() and g2.kill_switch_path.exists()
+        d = g2.check_entry("0050", price=50, requested_lots=1)
+        assert not d.allowed and d.blocking_rule == "kill_switch_engaged"
+        assert g2.check_exit("2330", "stop_loss") is True
+        # 損毀的原檔留著給人看，沒有被新的狀態蓋掉。
+        assert path.with_name(path.name + ".corrupt").read_text(encoding="utf-8") == content
+
+    def test_persist_failure_keeps_previous_state_file(self, tmp_path: Path, monkeypatch) -> None:
+        """寫入中途失敗不能留下半個檔案：下次啟動要讀得到上一次完整的狀態。"""
+        s = _make_settings()
+        g = RiskGuard(settings=s, project_root=tmp_path)
+        g.on_entry_filled("2330", 100, 1)
+        before = g._state_path().read_text(encoding="utf-8")
+        original = Path.write_text
+
+        def half_write(self, data, *args, **kwargs):
+            original(self, data[: len(data) // 2], *args, **kwargs)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Path, "write_text", half_write)
+        g.on_entry_filled("0050", 50, 1)
+        monkeypatch.undo()
+        assert g._state_path().read_text(encoding="utf-8") == before
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert not g2.is_kill_switch_engaged() and g2.state.today_orders == 1
+
     def test_set_fund_used_persists(self, tmp_path: Path) -> None:
         s = _make_settings()
         g = RiskGuard(settings=s, project_root=tmp_path)

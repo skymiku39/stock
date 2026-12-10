@@ -25,7 +25,7 @@ from typing import Optional, Sequence
 from bot.backtest_universe import load_universe
 from bot.benchmark_index import index_max_drawdown_pct
 from bot.random_entry import DEFAULT_SEED, swing_random_baseline
-from bot.stock_db import StockDB, default_db_path
+from bot.swing_backtest import open_readonly_db
 from bot.strategy_comparison import (BOOTSTRAP_RUNS, COMMON, EXECUTION, INITIAL_CASH, RANDOM_RUNS,
                                      SWING_WARMUP_START, TRAIN, VALIDATION, _public, _swing_backtester,
                                      evaluate, rejudge, validation_index_mdd)
@@ -64,7 +64,7 @@ def compare_c2(data: dict, revenue: dict, *, validate: bool = True, runs: int = 
 def run(root: Path, *, validate: bool = True, runs: int = RANDOM_RUNS,
         log=lambda message: None) -> dict:
     symbols = list(load_universe(root / "config" / "backtest_universe.json"))
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         data = dict(train=load_histories(db, symbols, start=TRAIN[0], end=TRAIN[1]),
                     warm=load_histories(db, symbols, start=SWING_WARMUP_START, end=VALIDATION[1]))

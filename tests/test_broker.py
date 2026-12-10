@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import bot.broker as broker_module
 from bot.broker import SjBroker
 from bot.config import Settings
@@ -36,6 +38,87 @@ def test_watch_mode_never_activates_ca() -> None:
 def test_simulation_trade_does_not_activate_ca() -> None:
     broker = SjBroker(_settings(run_mode="trade", simulation=True))
     assert broker._should_activate_ca() is False
+
+
+class _OrderSpyApi:
+    """假的 Shioaji：記錄有沒有任何委託或取消真的被送出去。"""
+
+    stock_account = object()
+
+    def __init__(self, simulation):
+        self.simulation = simulation
+        self.sent = []
+
+    def place_order(self, contract, order):
+        self.sent.append(("place", contract, order))
+        raise AssertionError("order must not reach the broker API")
+
+    def cancel_order(self, trade):
+        self.sent.append(("cancel", trade))
+        raise AssertionError("cancel must not reach the broker API")
+
+    def update_status(self, *args, **kwargs):
+        self.sent.append(("update_status", args, kwargs))
+
+
+def _broker_with_spy(settings, *, api_simulation, simulation_only=False):
+    broker = SjBroker(settings, simulation_only=simulation_only)
+    broker.api = _OrderSpyApi(api_simulation)  # type: ignore[assignment]
+    broker._contracts["2330"] = object()  # type: ignore[assignment]
+    return broker
+
+
+@pytest.mark.parametrize("run_mode", ["watch", "report"])
+@pytest.mark.parametrize("simulation", [True, False])
+def test_non_trade_mode_never_sends_orders(run_mode, simulation) -> None:
+    """RUN_MODE 不是 trade：不論 SIMULATION 是什麼，買、賣、零股、市價賣都不會到券商。"""
+    extra = dict(market_source="twse_public") if run_mode == "report" else {}
+    broker = _broker_with_spy(_settings(run_mode=run_mode, simulation=simulation, **extra),
+                              api_simulation=simulation)
+    assert broker.place_order("2330", Action.Buy, 1, 100.0) is None
+    assert broker.place_odd_lot_order("2330", Action.Buy, 10, 100.0) is None
+    assert broker.place_odd_lot_order("2330", Action.Sell, 10, 100.0, max_sell_qty=10) is None
+    assert broker.place_market_sell("2330", 1, max_sell_qty=1) is None
+    assert broker.api.sent == [] and broker.last_submitted_trade is None
+
+
+def test_default_settings_never_send_orders(monkeypatch) -> None:
+    """.env 缺漏時的預設值（watch、模擬）本身就是擋下的狀態。"""
+    for name in ("RUN_MODE", "SIMULATION", "DAY_TRADING_UNFREEZE", "DAY_TRADING_ARCHIVED"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    broker = _broker_with_spy(settings, api_simulation=True)
+    assert broker.place_order("2330", Action.Buy, 1, 100.0) is None
+    assert broker._should_activate_ca() is False
+    assert broker.api.sent == []
+
+
+@pytest.mark.parametrize("settings_simulation, api_simulation", [(False, True), (True, False), (True, None)])
+def test_simulation_only_broker_refuses_anything_not_provably_simulated(settings_simulation, api_simulation) -> None:
+    """simulation_only：設定或已連線的 API 任一邊不是模擬（或看不出來）就拒絕下單與取消。"""
+    broker = _broker_with_spy(_settings(run_mode="trade", simulation=settings_simulation),
+                              api_simulation=api_simulation, simulation_only=True)
+    with pytest.raises(RuntimeError, match="production orders"):
+        broker.place_order("2330", Action.Buy, 1, 100.0)
+    with pytest.raises(RuntimeError, match="production orders"):
+        broker.place_market_sell("2330", 1, max_sell_qty=1)
+    with pytest.raises(RuntimeError, match="production cancellation"):
+        broker.cancel_order(object())  # type: ignore[arg-type]
+    assert broker.api.sent == []
+
+
+def test_simulation_only_broker_refuses_production_login_and_reconnect(monkeypatch) -> None:
+    created = []
+    monkeypatch.setattr(broker_module.sj, "Shioaji", lambda **kwargs: created.append(kwargs))
+    started = []
+    monkeypatch.setattr(broker_module.threading, "Thread",
+                        lambda *a, **k: started.append((a, k)) or (_ for _ in ()).throw(AssertionError("no thread")))
+    broker = SjBroker(_settings(run_mode="trade", simulation=False), simulation_only=True)
+    with pytest.raises(RuntimeError, match="production login"):
+        broker.login()
+    broker._handle_reconnect()
+    assert created == [] and started == []
+    assert not broker._reconnect_lock.locked()
 
 
 def test_custom_field_is_sanitized_to_shioaji_limit() -> None:

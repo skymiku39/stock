@@ -93,3 +93,19 @@ def test_forward_section_trades_only_after_forward_start(tmp_path, monkeypatch):
                                generated_at="x", reference_rounds=60, index_max_drawdown_pct=10.0,
                                strategies=out))
     assert "營收年增率規則（#89）" in text and "同期等權指數" not in text
+
+
+def test_report_says_the_drawdown_benchmark_is_its_own_universe():
+    """#89 的回撤基準是自己名單的等權指數，報告不能只寫沿用的「60 檔等權指數」。"""
+    from pathlib import Path
+
+    from bot.strategy_comparison_report import notes_block
+
+    result = {"benchmark": {"index_max_drawdown_pct": 28.3}}
+    assert "不是 60 檔等權指數" not in notes_block(result)[0]
+    own = notes_block(result, own_index="某名單的等權指數")[0]
+    assert "本報告的回撤基準不是 60 檔等權指數" in own and "某名單的等權指數" in own
+    assert notes_block({}, own_index="某名單的等權指數") == []
+    for name in ("revenue-rule.md", "lowprice-strategy.md"):
+        report = (Path(__file__).parents[1] / "docs/reports" / name).read_text(encoding="utf-8")
+        assert "本報告的回撤基準不是 60 檔等權指數" in report

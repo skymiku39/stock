@@ -155,3 +155,25 @@ def test_run_many_loads_events_from_db_and_can_disable(tmp_path: Path):
         assert trip.distribution_twd == 5000
     finally:
         db.close()
+
+
+def test_load_ex_rights_only_treats_a_missing_table_as_no_events():
+    """資料表不存在＝沒有事件；其他資料庫錯誤（鎖住、損毀）不能被當成沒有事件而照跑回測。"""
+    import sqlite3
+
+    from bot.smile_curve_backtest import load_ex_rights
+
+    class FakeConn:
+        def __init__(self, message):
+            self.message = message
+
+        def execute(self, *args, **kwargs):
+            raise sqlite3.OperationalError(self.message)
+
+    class FakeDB:
+        def __init__(self, message):
+            self.conn = FakeConn(message)
+
+    assert load_ex_rights(FakeDB("no such table: ex_rights_events"), ["2317"]) == {}
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        load_ex_rights(FakeDB("database is locked"), ["2317"])

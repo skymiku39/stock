@@ -105,7 +105,8 @@ def main() -> None:
         settings.run_mode, settings.simulation, args.symbol, args.shares,
     )
 
-    broker = SjBroker(settings)
+    # simulation_only：設定或已連線的 API 任一邊不是模擬就拒絕登入與下單（與微笑策略、驗收腳本相同）。
+    broker = SjBroker(settings, simulation_only=True)
     if not broker.login():
         logger.error("登入模擬環境失敗")
         sys.exit(1)

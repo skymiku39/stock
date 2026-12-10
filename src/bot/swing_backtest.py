@@ -577,6 +577,37 @@ class SwingBacktester:
         return out
 
 
+def open_readonly_db(root):
+    """回測用的唯讀資料庫（`get_price_history` 與 `.conn` 查詢照常可用）。
+
+    `StockDB.open` 會建立資料夾與空資料庫、設定 WAL，schema 與程式不同時還會改資料表；
+    回測與前瞻追蹤只讀資料，不該對正式資料庫做這些事（`--root` 打錯時也不該默默建一個空的）。
+    資料庫不存在時丟 FileNotFoundError。
+    """
+    import sqlite3
+    import threading
+    from pathlib import Path
+    from bot.stock_db import StockDB, default_db_path
+
+    class _ReadOnlyStockDB(StockDB):
+        def __init__(self, path: Path) -> None:
+            self.path = Path(path)
+            self._local = threading.local()
+
+        def _connect(self) -> sqlite3.Connection:
+            # detect_types 與 StockDB 相同，讀出來的欄位型別才會一樣。
+            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True,
+                                   detect_types=sqlite3.PARSE_DECLTYPES, isolation_level=None, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 30000")
+            return conn
+
+    path = default_db_path(Path(root))
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到資料庫：{path}")
+    return _ReadOnlyStockDB(path)
+
+
 def load_revenue(db, symbols: Sequence[str]) -> dict:
     """{代號: [(可用日期, 年增率%), ...]}。月營收法規在次月 10 日前公告，保守視為次月 11 日起才知道。"""
     wanted = sorted(set(symbols))
