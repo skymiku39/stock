@@ -359,6 +359,31 @@ def _trading_alerts(root: Path, now: dt.datetime) -> Dict[str, Any]:
     return check
 
 
+def _odd_lot(root: Path, now: dt.datetime) -> Dict[str, Any]:
+    """盤中零股每日行情（#70）：每日收集在隔天凌晨收前一個交易日，所以容許落後 2 個交易日。"""
+    import sqlite3
+
+    name = "盤中零股行情"
+    path = root / "data/stock.db"
+    if not path.exists():
+        return _check(name, INFO, "找不到 data/stock.db")
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        latest, symbols, markets = con.execute(
+            "SELECT trade_date, COUNT(*), COUNT(DISTINCT market) FROM odd_lot_daily "
+            "WHERE trade_date = (SELECT MAX(trade_date) FROM odd_lot_daily)").fetchone()
+    except sqlite3.OperationalError:
+        latest, symbols, markets = None, 0, 0
+    finally:
+        con.close()
+    if not latest:
+        return _check(name, WARN, "還沒有資料")
+    check = _dated(latest, expected_market_date(now), name, 3, 5, f"（{symbols} 檔）")
+    if markets < 2 and check["status"] == OK:
+        return _check(name, WARN, f"最新 {latest} 只收到一個市場（{symbols} 檔）", latest=latest)
+    return check
+
+
 def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
     state = read_json(root / "data/llm_availability.json")
     if not state:
@@ -394,6 +419,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _dated(_newest_date_in_names(root / "data/macro"), expected, "跨市場總經", 2, 4),
         lambda: _shareholding(root, now),
         lambda: _trading_alerts(root, now),
+        lambda: _odd_lot(root, now),
         lambda: _model(root, now),
     ]
     checks: List[Dict[str, Any]] = []

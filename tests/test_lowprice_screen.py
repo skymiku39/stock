@@ -243,6 +243,11 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
                           (s, f"{y}-07-01"))
         c.execute("INSERT INTO trading_attention (market, symbol, name, notice_date, info) "
                   "VALUES ('twse', '9999', '', ?, 'x')", (as_of,))
+        for day, shares in ((days[-2], 500), (days[-1], 1500)):      # #70：只有兩天的盤中零股行情
+            c.execute("INSERT INTO odd_lot_daily (symbol, trade_date, market, shares, trades, amount) "
+                      "VALUES ('1101', ?, 'twse', ?, 3, 9000)", (day, shares))
+            c.execute("INSERT INTO odd_lot_daily (symbol, trade_date, market, shares, trades, amount) "
+                      "VALUES ('6488', ?, 'tpex', 1, 1, 500)", (day,))
         c.commit()
         universe = {"as_of": as_of, "generated_at": "x", "params": {"window": 20}, "rows": [
             {"symbol": "1101", "name": "A", "market": "twse", "close": 16.0, "avg_volume_lots": 1000.0,
@@ -271,8 +276,13 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
     assert ref["return_60"] == round(100 * (16.0 / 10.0 - 1), 2)
     assert ref["rs_60"] == round(ref["return_60"] - (ref["return_60"] + 0.0) / 2, 2)
     assert ref["revenue_yoy_latest"] == 5.0 and ref["min_volume_lots"] == 800.0
+    assert ref["odd_lot_avg_shares"] == 1000.0 and ref["odd_lot_traded_days"] == 2
+    assert rows["1102"]["reference"]["odd_lot_avg_shares"] is None      # 行情單沒列的不補 0
+    assert result["notes"]["odd_lot"] == {"sessions": 20, "dates": 2, "complete": False,
+                                          "first_date": days[-2], "last_date": days[-1]}
     md = ls.render_markdown(result)
     assert "| 名單 | 3 |" in md and "| 財務 | 1 |" in md and "1101" in md
+    assert "零股日均(股)" in md and "不滿 20 個交易日" in md and "| 1,000 |" in md
     paths = ls.write_outputs(tmp_path, result)
     assert Path(paths["latest"]).exists() and Path(paths[as_of]).exists()
 
