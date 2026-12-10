@@ -569,6 +569,37 @@ def check_trading_alerts(root: Path) -> CheckResult:
     return r
 
 
+def check_odd_lot(root: Path) -> CheckResult:
+    """#70：資料庫裡最新一天的盤中零股行情（不連網）。兩個市場都要有、檔數夠、沒有負數。"""
+    from bot.odd_lot import MARKETS, MIN_ROWS
+    from bot.stock_db import StockDB
+    r = CheckResult(name="盤中零股行情 (odd_lot_daily)", layer="persist")
+    try:
+        db = StockDB.open(root=root)
+        try:
+            latest = db.conn.execute("SELECT MAX(trade_date) FROM odd_lot_daily").fetchone()[0]
+            counts = dict(db.conn.execute(
+                "SELECT market, COUNT(*) FROM odd_lot_daily WHERE trade_date=? GROUP BY market", (latest,)).fetchall())
+            bad = db.conn.execute(
+                "SELECT COUNT(*) FROM odd_lot_daily WHERE trade_date=? AND "
+                "(shares<0 OR trades<0 OR amount<0 OR (shares=0) <> (trades=0))", (latest,)).fetchone()[0]
+        finally:
+            db.close()
+        r.rows, r.sample_date = sum(counts.values()), latest or ""
+        r.details.update(markets=counts, bad_rows=bad)
+        short = [m for m in MARKETS if counts.get(m, 0) < MIN_ROWS[m]]
+        r.ok = bool(latest) and not short and not bad
+        if not latest:
+            r.error = "還沒有資料"
+        elif short:
+            r.error = f"{latest} 檔數不足：{ {m: counts.get(m, 0) for m in short} }"
+        elif bad:
+            r.error = f"{latest} 有 {bad} 列數值不合理"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
 def check_news(root: Path) -> CheckResult:
     from bot.news_fetcher import fetch_today_news
     r = CheckResult(name="新聞 (鉅亨網)", layer="parse")
@@ -1120,6 +1151,7 @@ def _run_all_checks(
         lambda: check_distribution(root),
         lambda: check_shareholding(root),
         lambda: check_trading_alerts(root),
+        lambda: check_odd_lot(root),
         lambda: check_news(root),
         lambda: check_web_search(root),
         lambda: check_rss_feeds(root),

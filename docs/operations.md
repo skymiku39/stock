@@ -193,10 +193,20 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ```powershell
 .venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --start 2026-06-01 --end 2026-12-08
-.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe	rading_alerts_report.json
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe\trading_alerts_report.json
 ```
 
 查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
+
+**盤中零股每日行情**（#70）每日收集會自動收最近 7 天裡還沒收到的交易日（一天一次；當天 15:00 後才收）。
+單位是股與元，只含盤中零股（09:00–13:30），不含盤後零股；存 `odd_lot_daily`，已有的列不覆寫。回補區間、輸出名單的零股均量分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.odd_lot --root C:\skymiku\stock --start 2026-09-01 --end 2026-12-09
+.venv\Scripts\python.exe -m bot.odd_lot --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --as-of 2026-12-09 --output data\lowprice_universe\odd_lot_report.json
+```
+
+查詢函式：`averages(db, 代號清單, 迄日, 交易日數)` 每檔的零股日均成交股數、金額、有成交的天數。篩選報告（`bot.lowprice_screen`）的「零股日均(股)」欄用它，只當參考、不是門檻。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
