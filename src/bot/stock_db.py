@@ -1199,6 +1199,35 @@ _INTERNAL_SCHEMA: Dict[str, str] = {
             PRIMARY KEY (symbol, trade_date)
         )
     """,
+    # #69 季報的資產負債表與現金流量：金額單位仟元；現金流量是年初至當季累計。
+    "quarterly_balance": """
+        CREATE TABLE IF NOT EXISTS quarterly_balance (
+            symbol              TEXT NOT NULL,
+            period              TEXT NOT NULL,
+            market              TEXT NOT NULL,
+            name                TEXT NOT NULL DEFAULT '',
+            statement_type      TEXT NOT NULL DEFAULT '',
+            total_assets        REAL,
+            current_assets      REAL,
+            total_liabilities   REAL,
+            current_liabilities REAL,
+            total_equity        REAL,
+            parent_equity       REAL,
+            share_capital       REAL,
+            bvps                REAL,
+            debt_ratio          REAL,
+            operating_cash_flow REAL,
+            investing_cash_flow REAL,
+            financing_cash_flow REAL,
+            cash_end            REAL,
+            source_url          TEXT NOT NULL DEFAULT '',
+            retrieved_at        TEXT NOT NULL DEFAULT '',
+            quality_status      TEXT NOT NULL DEFAULT 'unknown',
+            source_record_id    TEXT NOT NULL DEFAULT '',
+            cashflow_source_record_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (symbol, period)
+        )
+    """,
     "ex_rights_events": """
         CREATE TABLE IF NOT EXISTS ex_rights_events (
             symbol          TEXT NOT NULL,

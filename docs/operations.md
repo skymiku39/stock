@@ -208,6 +208,20 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 查詢函式：`averages(db, 代號清單, 迄日, 交易日數)` 每檔的零股日均成交股數、金額、有成交的天數。篩選報告（`bot.lowprice_screen`）的「零股日均(股)」欄用它，只當參考、不是門檻。
 
+**資產負債表與現金流量**（#69）每日收集會自動收「最新已知的一季」（法定期限隔天起；資料庫已有就不連線）。
+來源是公開資訊觀測站的全市場彙總（資產負債表 `ajax_t163sb05`、現金流量表 `ajax_t163sb20`），存 `quarterly_balance`，
+不動 `quarterly_report`。金額單位仟元；現金流量是年初至當季累計；已有的列不覆寫。回補區間、看名單的涵蓋情形：
+
+```powershell
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --start 2023Q4 --end 2026Q3
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --no-fetch --start 2024Q4 --end 2026Q3 --coverage data\lowprice_universe\latest.json
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --start 2026Q3 --end 2026Q3 --refresh
+```
+
+第三個指令重新下載那一季，補上期限後才申報的公司（既有列仍不覆寫）。查詢函式：`snapshot(db, 代號清單, 季別)`
+回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
+三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
+
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
 

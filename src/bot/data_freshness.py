@@ -384,6 +384,32 @@ def _odd_lot(root: Path, now: dt.datetime) -> Dict[str, Any]:
     return check
 
 
+def _balance_sheet(root: Path, now: dt.datetime) -> Dict[str, Any]:
+    """資產負債表與現金流量（#69）：最新已知的一季（法定期限隔天起）應該已經入庫。"""
+    import sqlite3
+
+    from bot.lowprice_screen import latest_known_quarter
+
+    name = "資產負債表／現金流量"
+    path = root / "data/stock.db"
+    if not path.exists():
+        return _check(name, INFO, "找不到 data/stock.db")
+    expected = latest_known_quarter(now.date())
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        latest = con.execute("SELECT MAX(period) FROM quarterly_balance").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) FROM quarterly_balance WHERE period=?", (latest,)).fetchone()[0]
+    except sqlite3.OperationalError:
+        latest, count = None, 0
+    finally:
+        con.close()
+    if not latest:
+        return _check(name, WARN, "還沒有資料")
+    status = OK if latest >= expected else WARN
+    tail = "" if status == OK else f"；應該已有 {expected}"
+    return _check(name, status, f"最新一季 {latest}（{count} 家）{tail}", latest=latest, expected=expected)
+
+
 def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
     state = read_json(root / "data/llm_availability.json")
     if not state:
@@ -420,6 +446,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _shareholding(root, now),
         lambda: _trading_alerts(root, now),
         lambda: _odd_lot(root, now),
+        lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
     ]
     checks: List[Dict[str, Any]] = []

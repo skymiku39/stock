@@ -292,8 +292,14 @@ def collect_odd_lot(root):
     return collect_daily(root)
 
 
+def collect_balance_sheet(root):
+    """季報的資產負債表與現金流量（#69）：最新已知的一季；資料庫已有就不連線。"""
+    from bot.balance_sheet import collect_latest
+    return collect_latest(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot")
+ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet")
 
 
 def collect_daily_inputs(root, settings, *, force=False):

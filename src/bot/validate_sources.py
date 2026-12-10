@@ -600,6 +600,33 @@ def check_odd_lot(root: Path) -> CheckResult:
     return r
 
 
+def check_balance_sheet(root: Path) -> CheckResult:
+    """#69：資料庫裡最新一季的資產負債表（不連網）。資產 = 負債 + 權益、負債比在合理範圍。"""
+    from bot.balance_sheet import EQUATION_TOLERANCE
+    from bot.stock_db import StockDB
+    r = CheckResult(name="資產負債表/現金流量 (quarterly_balance)", layer="persist")
+    try:
+        db = StockDB.open(root=root)
+        try:
+            latest = db.conn.execute("SELECT MAX(period) FROM quarterly_balance").fetchone()[0]
+            rows, broken, no_cash = db.conn.execute(
+                "SELECT COUNT(*), SUM(ABS(total_assets - total_liabilities - total_equity) > ? OR total_assets <= 0), "
+                "SUM(operating_cash_flow IS NULL) FROM quarterly_balance WHERE period=?",
+                (EQUATION_TOLERANCE, latest)).fetchone()
+        finally:
+            db.close()
+        r.rows, r.sample_date = rows, latest or ""
+        r.details.update(broken_equation=broken or 0, without_cashflow=no_cash or 0)
+        r.ok = bool(rows) and not broken
+        if not rows:
+            r.error = "還沒有資料"
+        elif broken:
+            r.error = f"{latest} 有 {broken} 家「資產 ≠ 負債 + 權益」"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
 def check_news(root: Path) -> CheckResult:
     from bot.news_fetcher import fetch_today_news
     r = CheckResult(name="新聞 (鉅亨網)", layer="parse")
@@ -1151,6 +1178,7 @@ def _run_all_checks(
         lambda: check_distribution(root),
         lambda: check_shareholding(root),
         lambda: check_trading_alerts(root),
+        lambda: check_balance_sheet(root),
         lambda: check_odd_lot(root),
         lambda: check_news(root),
         lambda: check_web_search(root),
