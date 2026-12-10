@@ -28,6 +28,33 @@ MIS_API_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
 
 Direction = Literal["gainers", "losers", "abs"]
 
+# 連續這麼多個批次失敗就停止掃描：被擋或 MIS 故障時不再把剩下的幾十個請求送出去
+# （每個批次逾時 20 秒，不停的話一次掃描會卡十幾分鐘）。
+MAX_FAILED_BATCHES_IN_A_ROW = 3
+
+
+def mis_backoff_left(root: Optional[Path]) -> float:
+    """報價層（bot.quotes）登記的 MIS 退避還剩幾秒；沒有 root 或讀不到就是 0。"""
+    if root is None:
+        return 0.0
+    try:
+        from bot.quotes import QuoteService
+        return float(QuoteService(Path(root)).mis_backoff_seconds())
+    except Exception:  # noqa: BLE001 - 退避狀態只是保護，讀不到不能讓掃描壞掉
+        return 0.0
+
+
+def report_scan_blocked(root: Optional[Path], logger: logging.Logger) -> None:
+    """掃描因為連續失敗而中止：登記到報價層，讓所有行程一起退避，不立即重試。"""
+    if root is None:
+        return
+    try:
+        from bot.quotes import QuoteService
+        wait = QuoteService(Path(root), logger=logger).report_mis_failure()
+        logger.warning("MIS 連續失敗，已登記退避 %d 秒", wait)
+    except Exception:  # noqa: BLE001
+        logger.debug("登記 MIS 退避失敗", exc_info=True)
+
 
 @dataclass
 class MoverRow:
@@ -251,6 +278,12 @@ def fetch_market_movers(
         result.duration_sec = round(time.time() - t0, 2)
         return result
 
+    backoff_left = mis_backoff_left(root)
+    if backoff_left > 0:
+        result.errors.append(f"MIS 最近連續失敗，退避中（還有 {backoff_left:.0f} 秒），這次不掃描")
+        result.duration_sec = round(time.time() - t0, 2)
+        return result
+
     sess = session or _session()
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
@@ -266,6 +299,7 @@ def fetch_market_movers(
     ]
     result.batch_count = len(batches)
 
+    failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
         try:
@@ -297,10 +331,19 @@ def fetch_market_movers(
                 except Exception:
                     log.debug("TWSE MIS market movers raw 保存失敗", exc_info=True)
             merged.update(_parse_mis_items(_parse_mis_response(resp)))
+            failed_in_a_row = 0
         except Exception as exc:  # noqa: BLE001
             msg = f"批次 {idx + 1}/{len(batches)} 失敗: {exc}"
             log.warning(msg)
             result.errors.append(msg)
+            failed_in_a_row += 1
+            if failed_in_a_row >= MAX_FAILED_BATCHES_IN_A_ROW:
+                msg = (f"連續 {failed_in_a_row} 個批次失敗，停止掃描"
+                       f"（還有 {len(batches) - idx - 1} 個批次沒有查），結果不完整")
+                log.warning(msg)
+                result.errors.append(msg)
+                report_scan_blocked(root, log)
+                break
         if idx + 1 < len(batches) and batch_pause_sec > 0:
             time.sleep(batch_pause_sec)
 

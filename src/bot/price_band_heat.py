@@ -17,6 +17,7 @@ from bot.market_meta import is_etf, load_market_map
 from bot.market_movers import (
     MIS_API_URL,
     MIS_INDEX_URL,
+    MAX_FAILED_BATCHES_IN_A_ROW,
     MoverRow,
     _ex_ch_for_batch,
     _parse_mis_response,
@@ -24,6 +25,8 @@ from bot.market_movers import (
     _session,
     filter_current_mis_rows,
     list_scan_tickers,
+    mis_backoff_left,
+    report_scan_blocked,
 )
 from bot.source_registry import SourceRegistry
 from bot.utils import get_logger, now_tw
@@ -103,6 +106,11 @@ def _scan_all_quotes(
     if not tickers:
         return {}, 0, 0, ["無可掃描代號 (market_map 為空)"]
 
+    backoff_left = mis_backoff_left(root)
+    if backoff_left > 0:
+        return {}, len(tickers), 0, [
+            f"MIS 最近連續失敗，退避中（還有 {backoff_left:.0f} 秒），這次不掃描"]
+
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
     except Exception as exc:  # noqa: BLE001
@@ -110,6 +118,7 @@ def _scan_all_quotes(
 
     merged: Dict[str, MoverRow] = {}
     batches = [tickers[i: i + batch_size] for i in range(0, len(tickers), batch_size)]
+    failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
         try:
@@ -144,10 +153,19 @@ def _scan_all_quotes(
                 except Exception:
                     logger.debug("TWSE MIS 價格帶 raw 保存失敗", exc_info=True)
             merged.update(_parse_mis_items(_parse_mis_response(resp)))
+            failed_in_a_row = 0
         except Exception as exc:  # noqa: BLE001
             msg = f"批次 {idx + 1}/{len(batches)} 失敗: {exc}"
             logger.warning(msg)
             errors.append(msg)
+            failed_in_a_row += 1
+            if failed_in_a_row >= MAX_FAILED_BATCHES_IN_A_ROW:
+                msg = (f"連續 {failed_in_a_row} 個批次失敗，停止掃描"
+                       f"（還有 {len(batches) - idx - 1} 個批次沒有查），結果不完整")
+                logger.warning(msg)
+                errors.append(msg)
+                report_scan_blocked(root, logger)
+                break
         if idx + 1 < len(batches) and batch_pause_sec > 0:
             time.sleep(batch_pause_sec)
     return merged, len(tickers), len(batches), errors

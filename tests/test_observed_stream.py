@@ -56,3 +56,14 @@ def test_stale_quotes_cannot_supply_fill_liquidity(stream):
     rows = copy.deepcopy(stream[2]);rows.pop(2);rows[-1]['payload']['datetime']='2026-11-06 09:01:03'
     ticks, _ = read(stream, rows)
     assert ticks[-1].bid_price is None and ticks[-1].ask_volume is None
+
+
+def test_capture_refuses_more_symbols_than_the_subscription_limit(tmp_path):
+    from bot.observed_stream import MAX_STREAM_SUBSCRIPTIONS, capture_stream
+
+    too_many = [str(1000+i) for i in range(MAX_STREAM_SUBSCRIPTIONS//2+1)]
+    output = tmp_path/'capture'
+    # Fails before any login or output directory is created.
+    with pytest.raises(ValueError, match='need 202 quote subscriptions; the Shioaji limit is 200'):
+        capture_stream(tmp_path, output, too_many, seconds=5)
+    assert not output.exists()

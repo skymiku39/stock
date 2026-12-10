@@ -80,3 +80,14 @@ def test_fugle_errors_do_not_break_the_loop():
     for exc in (SourceError("fugle", 401, "bad"), SourceError("fugle", None, "x", "network"),
                 QuotaExceeded("fugle", "day", 3000)):
         assert resolve_price("1514", None, TODAY, False, FakeFugle(exc=exc)) is None
+
+
+def test_trial_quote_is_not_a_price_and_falls_back_to_fugle():
+    # 09:00 剛過還拿到開盤前的試算快照（MIS ts=1）：試算價不能觸發提醒，改問富果的當日成交價
+    trial = {"price": 60.0, "quote_date": "2026-11-24", "price_basis": "previous_trade", "mis_trial": True}
+    f = FakeFugle(fq())
+    assert resolve_price("1514", trial, TODAY, False, f)[:2] == (76.4, "fugle") and f.calls == ["1514"]
+    assert resolve_price("1514", trial, TODAY, False, None) is None             # 沒有富果就略過這一輪
+    assert resolve_price("1514", {**trial, "mis_trial": False}, TODAY, False, None) == (60.0, "primary", "")
+    # 富果自己也標成試撮時一樣不用
+    assert resolve_price("1514", trial, TODAY, False, FakeFugle(fq(isTrial=True))) is None
