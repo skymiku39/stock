@@ -32,6 +32,24 @@ Direction = Literal["gainers", "losers", "abs"]
 # （每個批次逾時 20 秒，不停的話一次掃描會卡十幾分鐘）。
 MAX_FAILED_BATCHES_IN_A_ROW = 3
 
+# 全市場掃描時，兩次送出請求之間至少隔這麼多秒（進站的首頁請求也算一次）。
+# 社群回報的 MIS 上限是「5 秒 3 個請求，超過會被封」（twstock README；不是官方數字），
+# 1.7 秒一個剛好在上限內。原本只隔 0.12～0.15 秒，被封會連帶讓盯盤查不到價。
+# 約 1,990 檔、45 個批次，一次掃描約 75～90 秒。背景見 docs/quote-strategy.md。
+SCAN_BATCH_INTERVAL_SEC = 1.7
+
+
+def wait_for_send_slot(last_sent_at: float, interval_sec: float) -> float:
+    """等到距離上一次送出滿 interval_sec 秒，回傳這一次送出的時間（time.monotonic）。
+
+    請求本身花掉的時間算在間隔裡：上一個請求已經花了超過 interval_sec 秒就不再等。
+    """
+    if interval_sec > 0:
+        left = interval_sec - (time.monotonic() - last_sent_at)
+        if left > 0:
+            time.sleep(left)
+    return time.monotonic()
+
 
 def mis_backoff_left(root: Optional[Path]) -> float:
     """報價層（bot.quotes）登記的 MIS 退避還剩幾秒；沒有 root 或讀不到就是 0。"""
@@ -256,7 +274,7 @@ def fetch_market_movers(
     direction: Direction = "gainers",
     exclude_etf: bool = True,
     batch_size: int = 45,
-    batch_pause_sec: float = 0.15,
+    batch_pause_sec: float = SCAN_BATCH_INTERVAL_SEC,
     session: Optional[requests.Session] = None,
     logger: Optional[logging.Logger] = None,
 ) -> MarketMoversResult:
@@ -285,6 +303,7 @@ def fetch_market_movers(
         return result
 
     sess = session or _session()
+    sent_at = time.monotonic()
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
     except Exception as exc:  # noqa: BLE001
@@ -302,6 +321,7 @@ def fetch_market_movers(
     failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
+        sent_at = wait_for_send_slot(sent_at, batch_pause_sec)
         try:
             resp = sess.get(
                 MIS_API_URL,
@@ -344,8 +364,6 @@ def fetch_market_movers(
                 result.errors.append(msg)
                 report_scan_blocked(root, log)
                 break
-        if idx + 1 < len(batches) and batch_pause_sec > 0:
-            time.sleep(batch_pause_sec)
 
     merged, result.stale_count = filter_current_mis_rows(merged, fetched_at.date())
     if result.stale_count:
@@ -379,6 +397,7 @@ __all__ = [
     "Direction",
     "MarketMoversResult",
     "MoverRow",
+    "SCAN_BATCH_INTERVAL_SEC",
     "fetch_market_movers",
     "filter_current_mis_rows",
     "list_scan_tickers",

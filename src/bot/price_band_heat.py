@@ -18,6 +18,7 @@ from bot.market_movers import (
     MIS_API_URL,
     MIS_INDEX_URL,
     MAX_FAILED_BATCHES_IN_A_ROW,
+    SCAN_BATCH_INTERVAL_SEC,
     MoverRow,
     _ex_ch_for_batch,
     _parse_mis_response,
@@ -27,6 +28,7 @@ from bot.market_movers import (
     list_scan_tickers,
     mis_backoff_left,
     report_scan_blocked,
+    wait_for_send_slot,
 )
 from bot.source_registry import SourceRegistry
 from bot.utils import get_logger, now_tw
@@ -111,6 +113,7 @@ def _scan_all_quotes(
         return {}, len(tickers), 0, [
             f"MIS 最近連續失敗，退避中（還有 {backoff_left:.0f} 秒），這次不掃描"]
 
+    sent_at = time.monotonic()
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
     except Exception as exc:  # noqa: BLE001
@@ -121,6 +124,7 @@ def _scan_all_quotes(
     failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
+        sent_at = wait_for_send_slot(sent_at, batch_pause_sec)
         try:
             resp = sess.get(
                 MIS_API_URL,
@@ -166,8 +170,6 @@ def _scan_all_quotes(
                 errors.append(msg)
                 report_scan_blocked(root, logger)
                 break
-        if idx + 1 < len(batches) and batch_pause_sec > 0:
-            time.sleep(batch_pause_sec)
     return merged, len(tickers), len(batches), errors
 
 
@@ -181,7 +183,7 @@ def fetch_price_band_heat(
     exclude_dr: bool = True,
     watch_symbols: Optional[List[str]] = None,
     batch_size: int = 45,
-    batch_pause_sec: float = 0.12,
+    batch_pause_sec: float = SCAN_BATCH_INTERVAL_SEC,
     session: Optional[requests.Session] = None,
     logger: Optional[logging.Logger] = None,
 ) -> PriceBandHeatResult:

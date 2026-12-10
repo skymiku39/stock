@@ -8,6 +8,7 @@ from bot.market_meta import is_etf, load_market_map
 from bot.market_movers import (
     MIS_API_URL,
     MIS_INDEX_URL,
+    SCAN_BATCH_INTERVAL_SEC,
     _ex_ch_for_batch,
     _parse_mis_items,
     _session,
@@ -40,7 +41,7 @@ def scan(
             merged.update(_parse_mis_items(resp.json().get("msgArray") or []))
         except Exception as exc:
             print(f"batch {idx+1} fail: {exc}")
-        time.sleep(0.12)
+        time.sleep(SCAN_BATCH_INTERVAL_SEC)  # 5 秒 3 個請求以內，見 bot.market_movers
 
     rows: list[dict] = []
     for code, row in merged.items():

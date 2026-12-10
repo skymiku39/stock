@@ -11,6 +11,10 @@ from bot.dashboard.common import PROJECT_ROOT
 from bot.env_io import load_env
 from bot.utils import now_tw
 
+# 全市場掃描（漲跌排行、價格帶熱度）一次約 75～90 秒（bot.market_movers.SCAN_BATCH_INTERVAL_SEC），
+# 結果留 5 分鐘：快取太短的話，頁面每次重新整理都會再掃一次全市場，容易被證交所 MIS 封鎖。
+MARKET_SCAN_CACHE_TTL_SEC = 300
+
 
 @st.cache_data(ttl=120, show_spinner=False)
 def cached_env_values() -> Dict[str, str]:
@@ -51,7 +55,7 @@ def cached_board_rows_summary(
         db.close()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=MARKET_SCAN_CACHE_TTL_SEC, show_spinner=False)
 def cached_price_band_heat(
     price_low: float,
     price_high: float,
@@ -92,7 +96,7 @@ def cached_hot_stock_futures(
     return result.to_dict()
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=MARKET_SCAN_CACHE_TTL_SEC, show_spinner=False)
 def cached_market_movers(
     limit: int,
     direction: str,
