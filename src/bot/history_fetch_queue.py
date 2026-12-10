@@ -334,11 +334,13 @@ def _save_daily_rows(
     merged = merged.sort_values("date").reset_index(drop=True)
     merged.to_csv(cache_path, index=False, encoding="utf-8")
     mirror_file_to_cloud(cache_path, root=root)
-    _save_df_to_db(
+    # 回傳實際寫進資料庫的根數：_save_df_to_db 寫入失敗（例如資料庫被鎖）時只記錄、回 0，
+    # 這裡若照樣回報抓到的列數，佇列會把這個月當成已完成（2026-12-09 8099 的 2026/11 就這樣漏掉）。
+    written = _save_df_to_db(
         symbol, df, root=root, logger=logger,
         provenance_by_date=provenance_by_date,
     )
-    return len(rows)
+    return int(written or 0)
 
 
 def run_one_daily(
@@ -429,6 +431,12 @@ def run_one_daily(
             item.symbol, rows, root=root, db=db, logger=logger,
             provenance_by_date=provenance_by_date,
         )
+        if not n:
+            # http_status 給 0：這不是「來源沒有資料」，不能被標成空月份而 30 天不重抓。
+            return FetchRunResult(
+                item=item, ok=False, http_status=0,
+                message=f"抓到 {len(rows)} 根日K但寫入資料庫失敗，下次重抓",
+            )
         return FetchRunResult(
             item=item, ok=True, rows=n, http_status=meta.http_status,
             message=f"寫入 {n} 根日K ({source})",

@@ -185,6 +185,8 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
     data/fundamentals 的既有期別都保持原樣），記在 result['kept']；只補缺的期別。"""
     from bot.monthly_revenue_research import materialize_monthly_revenue_slice
     from bot.quarterly_research import materialize_quarterly_slice
+    # 回補也是一筆接一筆寫入（2026-12-09 晚上回補時 research、history_fetch 都被鎖到逾時），同樣要讓出寫入鎖。
+    from bot.fundamentals_research_batch import yield_to_other_writers
     root = Path(root)
     targets = set(symbols)
     if not targets or any(not re.fullmatch(r'[1-9]\d{3,5}', symbol) for symbol in targets):
@@ -229,6 +231,7 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                             symbol=parsed.ticker, year_month=period, revenue=parsed.revenue,
                             yoy_pct=parsed.yoy, mom_pct=parsed.mom, cumulative=parsed.cum_revenue,
                             cum_yoy_pct=parsed.cum_yoy, source_url=url, retrieved_at=document.retrieved_at)
+                        yield_to_other_writers()
                         if item.status not in {'ok', 'reused', 'stale_skipped'}:
                             raise ValueError(item.error)
                         histories[parsed.ticker]['monthly'][period] = asdict(parsed)
@@ -275,6 +278,7 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                             quality_status='ok', source_record_id=document.document_id)
                         registry.db.upsert_quarterly_report(report)
                         sliced = materialize_quarterly_slice(root=root, db=registry.db, report=report)
+                        yield_to_other_writers()
                         if sliced.status not in {'ok', 'reused'}:
                             raise ValueError(sliced.error)
                         result['quarterly'].append({'symbol': symbol, 'period': period,

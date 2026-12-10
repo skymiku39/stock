@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -77,6 +78,34 @@ class BatchStats:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+# 整批具體化是一筆接一筆的短寫入交易，中間幾乎沒有空檔。SQLite 的等待方每 100 毫秒才重試一次，
+# 幾乎碰不到空檔，等滿 busy_timeout（30 秒）就回「database is locked」——2026-12-10 00:25–01:28
+# 這一輪跑了一小時，同時段的 daily_inputs 因此連續失敗。每寫一段時間停一下，讓其他行程能寫入。
+WRITER_YIELD_EVERY_SECONDS = 2.0
+WRITER_YIELD_SECONDS = 0.25
+
+
+class _WriterPacer:
+    def __init__(self, *, every: float = WRITER_YIELD_EVERY_SECONDS, pause: float = WRITER_YIELD_SECONDS,
+                 clock: Any = time.monotonic, sleep: Any = time.sleep) -> None:
+        self.every, self.pause, self._clock, self._sleep = every, pause, clock, sleep
+        self._last = clock()
+
+    def tick(self) -> None:
+        """每寫完一筆呼叫一次；距上次讓出超過 every 秒就停 pause 秒。"""
+        if self.pause > 0 and self._clock() - self._last >= self.every:
+            self._sleep(self.pause)
+            self._last = self._clock()
+
+
+_PACER = _WriterPacer()
+
+
+def yield_to_other_writers() -> None:
+    """給其他一筆接一筆寫入的批次（例如 financial_history 的回補）共用同一個讓出點。"""
+    _PACER.tick()
 
 
 def _latest_documents(db: StockDB, source_prefix: str, *, include_history: bool = False) -> List[SourceDocumentRow]:
@@ -257,6 +286,7 @@ def _materialize_dividend(
         db.upsert_dividend_history(canonical)
         result = materialize_dividend_slice(root=root, dividend=canonical, db=db)
         stats.absorb(result.status, error=result.error)
+        _PACER.tick()
     logger.info("full-market dividend materialize: %s", stats.to_dict())
     return stats
 
@@ -337,6 +367,7 @@ def _materialize_monthly_revenue(
                 db=db,
             )
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market monthly revenue materialize: %s", stats.to_dict())
     return stats
 
@@ -391,6 +422,7 @@ def _materialize_valuation(
             db.upsert_valuation(canonical)
             result = materialize_valuation_slice(root=root, valuation=canonical, db=db)
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market valuation materialize: %s", stats.to_dict())
     return stats
 
@@ -464,6 +496,7 @@ def _materialize_quarterly(
             db.upsert_quarterly_report(report)
             result = materialize_quarterly_slice(root=root, report=report, db=db)
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market quarterly materialize: %s", stats.to_dict())
     return stats
 
