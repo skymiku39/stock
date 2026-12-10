@@ -666,3 +666,57 @@ def test_failed_remote_channel_is_retried_once_in_a_later_slot(tmp_path):
     again = FakeTelegram()
     _brief(tmp_path / "quiet", _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=again, notify=False)
     assert again.sent == []                                                # --no-notify 時不補送
+
+
+def test_disabled_local_notifier_is_recorded_as_skipped(tmp_path):
+    class Off(FakeNotifier):
+        enabled = False
+
+    n = Off()
+    brief = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=FakeTelegram(enabled=False))
+    assert n.sent == [] and brief["notify_results"]["local"] == "skipped"
+    assert brief["notified_at"] == ""           # 沒有任何頻道真的送出，不能記成已通知
+
+
+def test_morning_total_failure_is_retried_in_a_later_slot(tmp_path):
+    class Off(FakeNotifier):
+        enabled = False
+
+    first = _brief(tmp_path, _t(24, 8), notifier=Off(), telegram_notifier=FakeTelegram(ok=False),
+                   discord_notifier=FakeTelegram(boom=True), summarize=_ok_summary)
+    assert first["notified_at"] == "" and first["summary_notified_at"] == ""
+    tg, dc = FakeTelegram(), FakeTelegram(ok=False)
+    late = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=Off(), telegram_notifier=tg,
+                  discord_notifier=dc, summarize=_ok_summary)
+    assert len(tg.sent) == 1 and "📊 美股指數" in tg.sent[0] and "模型摘要補送" not in tg.sent[0]
+    assert late["notify_results"] == {"local": "skipped", "telegram": "ok", "discord": "failed"}
+    assert late["notified_at"] == late["generated_at"] == late["summary_notified_at"]
+    again = _brief(tmp_path, _t(24, 9), slot="preopen", notifier=Off(), telegram_notifier=tg,
+                   discord_notifier=dc, summarize=_ok_summary)
+    assert len(tg.sent) == 1 and len(dc.sent) == 2     # 只再補 Discord；Telegram 不重送
+    assert again["notified_at"] == late["notified_at"]
+
+
+def test_followup_sends_full_notice_to_channel_that_missed_the_morning_one(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    n, dc = FakeNotifier(), FakeDiscord()
+
+    def unavailable(_):
+        return {"status": "unavailable", "points": [], "model": "", "generated_at": "", "note": "額度用完"}
+
+    _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=FakeTelegram(boom=True),
+           discord_notifier=dc, summarize=unavailable)
+    tg = FakeTelegram()
+    late = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=tg,
+                  discord_notifier=dc, summarize=_ok_summary)
+    # Telegram 早上沒收到：補完整的一則（含行情與摘要），不是只有摘要
+    assert len(tg.sent) == 1 and "📊 美股指數" in tg.sent[0] and "輝達發表新晶片" in tg.sent[0]
+    assert "模型摘要補送" not in tg.sent[0]
+    # Discord 早上收到了：只補摘要
+    assert len(dc.embeds) == 2 and "模型摘要補送" in dc.embeds[1]["embed"]["title"]
+    assert late["notify_results"]["telegram"] == "ok"
+    assert late["summary_notify_results"] == {"telegram": "ok", "discord": "ok"}
+    assert late["summary_notified_at"] == late["generated_at"]
+    _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg, discord_notifier=dc,
+           summarize=_ok_summary)
+    assert len(tg.sent) == 1 and len(dc.embeds) == 2

@@ -24,6 +24,7 @@ from bot.utils import get_logger
 API_BASE = "https://discord.com/api/v10"
 MAX_CONTENT = 2000  # Discord 單則訊息上限
 MAX_RETRY_AFTER = 5.0  # 被限流時最多等幾秒重試一次；更久就放棄這則
+SERVER_ERROR_WAIT = 1.0  # 5xx（Discord 端暫時性錯誤）時等這麼久重試一次
 _TAG = re.compile(r"</?(?:b|i|u|s|pre|code)>", re.IGNORECASE)
 
 
@@ -75,8 +76,8 @@ class DiscordNotifier:
                 # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
                 self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
             return sent
-        except Exception:  # noqa: BLE001 - 例外內容可能含標頭，不記
-            self.logger.warning("Discord 發送例外")
+        except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
+            self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
             return False
 
     def send_embed(self, embed: dict, *, image: Optional[bytes] = None,
@@ -107,8 +108,8 @@ class DiscordNotifier:
                 self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
                                  str(embed.get("title") or "")[:60])
             return sent
-        except Exception:  # noqa: BLE001 - 例外內容可能含標頭，不記
-            self.logger.warning("Discord 發送例外")
+        except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
+            self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
             return False
 
     # ------------------------------------------------------------------
@@ -124,6 +125,8 @@ class DiscordNotifier:
         if not self._channel_id:
             data = self._post(f"{API_BASE}/users/@me/channels", {"recipient_id": self.user_id})
             self._channel_id = str((data or {}).get("id") or "")
+            if data is not None and not self._channel_id:  # 失敗時 _post 已記過原因
+                self.logger.warning("Discord 沒有回傳私訊頻道的 id，無法送出")
         return self._channel_id
 
     def _post(self, url: str, payload: dict, files: Optional[dict] = None) -> Optional[dict]:
@@ -139,6 +142,9 @@ class DiscordNotifier:
                 if wait is not None and wait <= MAX_RETRY_AFTER:
                     self._sleep(wait)
                     continue
+            if 500 <= resp.status_code < 600 and attempt == 0:
+                self._sleep(SERVER_ERROR_WAIT)
+                continue
             if not resp.ok:
                 self.logger.warning("Discord 發送失敗：HTTP %s%s", resp.status_code, _error_hint(resp))
                 return None

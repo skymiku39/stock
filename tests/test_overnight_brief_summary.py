@@ -138,3 +138,42 @@ def test_claude_unavailable_reasons(tmp_path):
     assert "被限流" in run(state={"reason": "rate limit: slow down"})
     assert "CLAUDE_API_MODEL" in run(state={"health": {"model_supported": False, "error": "找不到模型"}})
     assert run({"error": "boom"}) == "模型呼叫失敗：boom"
+
+
+def test_claude_provider_goes_through_the_real_client_wrapper(tmp_path, monkeypatch):
+    """LLM_PROVIDER=claude：GeminiClient → ModelAvailability → Claude 用戶端（假的，不連網）整條走得通。"""
+    from bot import claude_client
+    from bot.llm_analyzer import GeminiClient
+
+    class FakeClaude:
+        url, model, effort, timeout = "https://api.anthropic.com", "claude-test", "high", 30
+        prompts: list = []
+
+        def health(self, **kw):
+            return {"reachable": True, "authenticated": True, "quota_blocked": False,
+                    "available": True, "model_supported": True}
+
+        def generate(self, prompt):
+            self.prompts.append(prompt)
+            return GOOD, {"model": "claude-test-served"}
+
+    monkeypatch.setattr(claude_client, "client_from_settings", lambda settings: FakeClaude())
+    settings = SimpleNamespace(llm_provider="claude", llm_enabled=True, gemini_api_key="",
+                               claude_api_model="claude-test", claude_api_effort="high")
+    client = GeminiClient(settings=settings, root=tmp_path)
+    assert client.enabled and client.model == "claude-test"
+    out = obs.model_summarizer(tmp_path, settings=settings, client=client, now=lambda: NOW)(_brief())
+    assert out["status"] == "ok" and out["headline"] == "科技股反彈" and out["model"] == "claude-test-served"
+    assert len(FakeClaude.prompts) == 1 and "【候選新聞】" in FakeClaude.prompts[0]
+    state = json.loads((tmp_path / "data" / "llm_availability.json").read_text(encoding="utf-8"))
+    assert state["status"] == "available"
+
+    class Broken(FakeClaude):
+        def generate(self, prompt):
+            return "", {"error": "authentication: API 金鑰無效"}
+
+    root = tmp_path / "broken"
+    monkeypatch.setattr(claude_client, "client_from_settings", lambda settings: Broken())
+    client = GeminiClient(settings=settings, root=root)
+    out = obs.model_summarizer(root, settings=settings, client=client)(_brief())
+    assert out["status"] == "unavailable" and "ANTHROPIC_API_KEY" in out["note"]

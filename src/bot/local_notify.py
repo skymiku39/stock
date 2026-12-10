@@ -134,6 +134,9 @@ class NotificationQueue:
                     entry = json.loads(path.read_text(encoding="utf-8"))
                     queued = dt.datetime.fromisoformat(entry["ts"])
                     title, body = str(entry["title"]), str(entry.get("body", ""))
+                    # 放在 try 裡：ts 沒帶時區時相減會丟 TypeError，那一則要記成 invalid，
+                    # 不能讓整個 flush 中斷、之後的通知全部卡在佇列裡
+                    age_seconds = (current - queued).total_seconds()
                 except FileNotFoundError:
                     continue  # 另一個 flush 已處理
                 except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -142,7 +145,7 @@ class NotificationQueue:
                     path.unlink(missing_ok=True)
                     counts["invalid"] += 1
                     continue
-                if (current - queued).total_seconds() > max_age_hours * 3600:
+                if age_seconds > max_age_hours * 3600:
                     self.record(entry, "expired", current)
                     path.unlink(missing_ok=True)
                     counts["expired"] += 1
