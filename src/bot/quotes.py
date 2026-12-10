@@ -113,16 +113,20 @@ def grade(quote: dict, now: dt.datetime) -> dict:
 def _slim(quote: dict) -> dict:
     raw = quote.get("raw") if isinstance(quote.get("raw"), dict) else {}
     keep = ("symbol", "name", "price", "prev_close", "pct_chg", "volume", "best_bid", "best_ask", "price_basis",
-            "quote_date", "quote_time", "exchange", "fetched_at", "source", "open", "last_trade", "note")
+            "quote_date", "quote_time", "exchange", "fetched_at", "source", "open", "last_trade", "note", "board")
     out = {k: quote.get(k) for k in keep}
     out["limit_up"] = quote.get("limit_up") or _limit(raw, "u")
     out["limit_down"] = quote.get("limit_down") or _limit(raw, "w")
     return out
 
 
-def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float) -> Dict[str, dict]:
+def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float, odd_lot: bool = False) -> Dict[str, dict]:
     from bot.market_source import TwsePublicMarketSource
-    return TwsePublicMarketSource(symbols, poll_seconds=0, root=root, request_timeout=timeout).get_quotes()
+    source = TwsePublicMarketSource(symbols, poll_seconds=0, root=root, request_timeout=timeout)
+    if odd_lot:
+        # 盤中零股是另一個端點，欄位相同（2026-12-10 實測）；零股 09:10 才第一次撮合
+        source.MIS_API_URL = "https://mis.twse.com.tw/stock/api/getOddInfo.jsp"
+    return source.get_quotes()
 
 
 def _db_closes(root: Path, symbols: Iterable[str]) -> Dict[str, dict]:
@@ -151,12 +155,14 @@ class QuoteService:
     """查現價的唯一入口。可以注入假的來源，測試不連線。"""
 
     def __init__(self, root: Path, *, mis: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
+                 mis_odd: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  fugle: Any = None, closes: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  now: Callable[[], dt.datetime] = now_tw, sleep: Callable[[float], None] = time.sleep,
                  timeout: float = 10.0, logger=None):
         self.root = Path(root)
         self.path = self.root / CACHE_REL
         self._mis = mis or (lambda symbols: _mis_fetch(symbols, self.root, timeout))
+        self._mis_odd = mis_odd or (lambda symbols: _mis_fetch(symbols, self.root, timeout, odd_lot=True))
         self._fugle = fugle
         self._closes = closes or (lambda symbols: _db_closes(self.root, symbols))
         self._now, self._sleep = now, sleep
@@ -205,15 +211,18 @@ class QuoteService:
 
     # ---- 主流程 ----
     def get(self, symbols: Sequence[str], *, tier: str = "watch", max_age: Optional[float] = None,
-            fallback: bool = True) -> Dict[str, dict]:
+            fallback: bool = True, odd_lot: bool = False) -> Dict[str, dict]:
+        """odd_lot=True 查盤中零股的報價（另一份快取）；零股沒有後備來源，查不到就是 none。"""
         age = float(TIERS[tier] if max_age is None else max_age)
+        prefix = "odd:" if odd_lot else ""
+        fallback = fallback and not odd_lot
         wanted = list(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
         now = self._now()
         state = self._load()
         cache = state.get("quotes", {})
         found: Dict[str, dict] = {}
         for s in wanted:
-            cached = cache.get(s)
+            cached = cache.get(prefix + s)
             if isinstance(cached, dict) and cached.get("price") is not None and self._fresh_enough(cached, age, now):
                 found[s] = cached
                 self.stats["cache_hits"] += 1
@@ -223,7 +232,9 @@ class QuoteService:
             if now.timestamp() < float(state.get("mis_blocked_until_epoch") or 0):
                 self.stats["mis_skipped_backoff"] += 1
             else:
-                fetched = self._from_mis(missing, state)
+                fetched = self._from_mis(missing, state, self._mis_odd if odd_lot else self._mis)
+                for quote in fetched.values():
+                    quote["board"] = "odd_lot" if odd_lot else "regular"
         for s, q in fetched.items():
             found[s] = q
         if fallback:
@@ -239,13 +250,13 @@ class QuoteService:
                     self.stats["db_close"] += 1
         if fetched:
             self._save(lambda st: st["quotes"].update(
-                {s: q for s, q in fetched.items() if q.get("price") is not None}))
+                {prefix + s: q for s, q in fetched.items() if q.get("price") is not None}))
         now = self._now()
         return {s: grade(found[s], now) if s in found else
                 grade({"symbol": s, "price": None, "source": "", "note": "所有來源都沒有價格"}, now)
                 for s in wanted}
 
-    def _from_mis(self, symbols: List[str], state: dict) -> Dict[str, dict]:
+    def _from_mis(self, symbols: List[str], state: dict, fetch: Callable) -> Dict[str, dict]:
         out: Dict[str, dict] = {}
         for i in range(0, len(symbols), BATCH):
             chunk = symbols[i:i + BATCH]
@@ -253,7 +264,7 @@ class QuoteService:
             self.stats["mis_requests"] += 1
             stamp = self._now().timestamp()
             try:
-                got = self._mis(chunk) or {}
+                got = fetch(chunk) or {}
             except Exception as exc:  # noqa: BLE001 - 來源失敗走後備，不讓呼叫端壞掉
                 self.logger.warning("MIS 查詢失敗：%s", type(exc).__name__)
                 got = {}
@@ -269,6 +280,34 @@ class QuoteService:
             state.update(mis_failures=0, mis_blocked_until_epoch=0)
             self._save(lambda st: st.update(mis_failures=0, mis_last_request_epoch=stamp, mis_blocked_until_epoch=0))
             out.update({s: _slim(q) for s, q in got.items() if s in chunk})
+        return out
+
+    def cross_check(self, quotes: Dict[str, dict], *, max_ticks: int = 2, max_gap_seconds: int = 60) -> List[dict]:
+        """拿富果的成交價核對主來源。只比兩邊都是當日成交價、時間差在容許範圍內的；差超過 max_ticks 檔就記警告。
+
+        一檔一次請求，會用到富果的額度（免費方案每分鐘 60 次），所以只給少數重要標的用。
+        """
+        out: List[dict] = []
+        now = self._now()
+        for symbol, quote in quotes.items():
+            if quote.get("source") != "twse_mis" or quote.get("price_basis") != "last_trade" \
+                    or quote.get("quality") not in ("live", "close"):
+                continue
+            other = self._from_fugle(symbol, now)
+            if not other:
+                out.append({"symbol": symbol, "status": "no_second_source"})
+                continue
+            a = _quote_at(quote.get("quote_date") or "", quote.get("quote_time") or "", now.tzinfo)
+            b = _quote_at(other["quote_date"], other["quote_time"], now.tzinfo)
+            gap = None if a is None or b is None else abs(int((a - b).total_seconds()))
+            ticks = round(abs(quote["price"] - other["price"]) / tick_size(quote["price"]), 1)
+            status = ("time_gap" if gap is None or gap > max_gap_seconds
+                      else "mismatch" if ticks > max_ticks else "ok")
+            if status == "mismatch":
+                self.logger.warning("%s 兩個來源的成交價差 %.1f 檔：MIS %s、富果 %s", symbol, ticks,
+                                    quote["price"], other["price"])
+            out.append({"symbol": symbol, "status": status, "mis": quote["price"], "fugle": other["price"],
+                        "ticks": ticks, "time_gap_seconds": gap})
         return out
 
     def _from_fugle(self, symbol: str, now: dt.datetime) -> Optional[dict]:
@@ -288,6 +327,14 @@ class QuoteService:
                 "quote_date": now.date().isoformat(),
                 "quote_time": at.strftime("%H:%M:%S") if isinstance(at, dt.datetime) else now.strftime("%H:%M:%S"),
                 "fetched_at": now.isoformat(timespec="seconds"), "note": got.get("note") or ""}
+
+
+def tick_size(price: float) -> float:
+    """台股整股的升降單位（ETF 另有規則，這裡只用來判斷兩個來源差多少檔）。"""
+    for limit, tick in ((10, 0.01), (50, 0.05), (100, 0.1), (500, 0.5), (1000, 1.0)):
+        if price < limit:
+            return tick
+    return 5.0
 
 
 def plan_tiers(*, held: Iterable[str] = (), near_trigger: Iterable[str] = (),
@@ -317,10 +364,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--tier", choices=sorted(TIERS), default="watch")
     parser.add_argument("--no-fallback", action="store_true")
+    parser.add_argument("--odd-lot", action="store_true", help="查盤中零股的報價")
+    parser.add_argument("--check", action="store_true", help="同時查富果，列出兩個來源的價差")
     args = parser.parse_args(argv)
     service = build_service(args.root.resolve())
-    quotes = service.get(args.symbols, tier=args.tier, fallback=not args.no_fallback)
-    print(json.dumps({"quotes": quotes, "stats": service.stats}, ensure_ascii=False, indent=1))
+    quotes = service.get(args.symbols, tier=args.tier, fallback=not args.no_fallback, odd_lot=args.odd_lot)
+    out = {"quotes": quotes, "stats": service.stats}
+    if args.check:
+        out["cross_check"] = service.cross_check(quotes)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0 if all(q.get("price") is not None for q in quotes.values()) else 1
 
 

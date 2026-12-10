@@ -42,10 +42,23 @@
 .venv\Scripts\python.exe -m bot.quotes 2002 1101 6488 --root C:\skymiku\stock --tier watch
 ```
 
+查零股報價、同時用富果核對：
+
+```powershell
+.venv\Scripts\python.exe -m bot.quotes 2002 0050 --root C:\skymiku\stock --odd-lot
+.venv\Scripts\python.exe -m bot.quotes 2002 0050 --root C:\skymiku\stock --tier live --check
+```
+
+- 零股報價走另一個端點（`getOddInfo.jsp`）、另一份快取，沒有後備；零股 09:10 才第一次撮合。
+- `--check` 會一檔一次去查富果（免費方案每分鐘 60 次），只比兩邊都是當日成交價、時間差 60 秒內的；差超過 2 檔記警告。
+
+## 已經改用這一層的程式
+
+- 盤中追蹤表（`bot.intraday_live`）：儀表板、觀察池、盤中建議共用；多了 `quote_quality`、`quote_age_seconds`、`quote_is_trial` 三欄。
+
 ## 還沒做
 
-- 既有的呼叫端（盯盤、盤中追蹤表、問答、儀表板排行）還沒改用這一層；要一個一個搬，每搬一個都要在盤中實測。
+- 盯盤（`smile_watch`）、問答的即時報價、情緒紀錄還沒搬；每搬一個都要在盤中實測。
+- 全市場掃描（漲跌排行、價格帶熱度）的批次間隔只有 0.12～0.15 秒，遠高於社群回報的上限；放慢後一次掃描約 80 秒，要不要改需要決定。
 - 秒級報價改用永豐串流訂閱（不輪詢），並加上訂閱數上限檢查。
-- 兩個來源同時有價格時的交叉核對與告警。
-- 零股報價（`getOddInfo.jsp`）與興櫃。
-- 沒有在盤中實測過；2026-12-10 凌晨實測只驗到收盤價與快取。
+- 興櫃。
