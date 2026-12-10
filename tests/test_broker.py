@@ -260,3 +260,37 @@ def test_fetch_ticks_merges_multiple_days_for_current_sdk() -> None:
     assert result["close"] == [10, 10]
     assert result["volume"] == [2, 2]
     assert result["exchange"] == "TSE"
+
+
+def test_quote_subscriptions_stop_at_the_broker_limit(caplog) -> None:
+    """用假的 api 物件，不登入券商。"""
+    calls = []
+
+    class FakeQuote:
+        @staticmethod
+        def subscribe(contract, quote_type=None):
+            calls.append((contract, quote_type))
+
+    class FakeApi:
+        quote = FakeQuote()
+
+    broker = SjBroker(_settings(run_mode="watch", simulation=True))
+    broker.api = FakeApi()  # type: ignore[assignment]
+    broker.get_contract = lambda symbol: symbol  # type: ignore[method-assign]
+    limit = broker_module.MAX_QUOTE_SUBSCRIPTIONS
+    for i in range(limit // 2):
+        broker.subscribe_tick(f"{1000 + i}")
+        broker.subscribe_bidask(f"{1000 + i}")
+    assert len(calls) == limit == len(broker._subscriptions)
+
+    with caplog.at_level("ERROR", logger=broker.logger.name):
+        broker.subscribe_tick("9999")
+        broker.subscribe_bidask("9999")
+    assert len(calls) == limit and "9999" not in broker._subscribed_symbols      # 超過上限的不送出
+    assert "已達永豐上限 200 個" in caplog.text and "9999" in caplog.text
+
+    broker.subscribe_tick("1000")                                               # 已訂過的（斷線重訂）不受影響
+    assert len(calls) == limit + 1
+    broker._subscriptions.discard(("1001", "tick"))                             # 有空位後就能再訂
+    broker.subscribe_tick("9999")
+    assert ("9999", "tick") in broker._subscriptions

@@ -229,19 +229,20 @@ class LiveTickerAdapter:
             )
         try:
             from bot.market_source import TwsePublicMarketSource
+            from bot.quotes import QuoteService
 
-            source = TwsePublicMarketSource(
-                [plan.ticker],
-                poll_seconds=0,
-                root=self.root,
-                request_timeout=self.timeout,
-            )
-            quotes = source.get_quotes()
+            # 經過統一報價層（共用快取、跨行程節流、MIS 退避）；不用後備：這份證據只代表 MIS 的報價。
+            # 5 分鐘內重複問同一檔會拿到快取，快取裡保留原本那次回應的 source_document_id。
+            service = QuoteService(self.root, timeout=self.timeout)
+            quotes = service.get([plan.ticker], tier="browse", fallback=False)
             quote = quotes.get(plan.ticker)
             if not isinstance(quote, dict) or quote.get("price") is None:
+                backing_off = service.stats.get("mis_skipped_backoff", 0) > 0
                 return ResourceResult(
                     self.resource_name,
                     warnings=[
+                        "TWSE MIS 最近連續失敗，退避中、這次沒有查詢；不等於查無此事"
+                        if backing_off else
                         "TWSE MIS 沒有可用成交／委買委賣價格；不等於查無此事",
                     ],
                     status="partial",
@@ -296,6 +297,10 @@ class LiveTickerAdapter:
                     "exchange": quote.get("exchange") or "",
                     "price_basis": quote.get("price_basis") or "",
                     "source_document_id": source_document_id,
+                    # 報價層的判斷：live／indicative（試撮或寬價差的中間價）／delayed／close
+                    "quote_quality": quote.get("quality") or "",
+                    "quote_age_seconds": quote.get("age_seconds"),
+                    "is_trade_price": bool(quote.get("is_trade_price")),
                 },
             )
             return ResourceResult(

@@ -11,6 +11,8 @@ import pandas as pd
 from bot.source_registry import SourceRegistry
 from bot.stock_db import IntradayBar
 
+MAX_STREAM_SUBSCRIPTIONS = 200  # Shioaji's documented cap on quote subscriptions (docs/quote-strategy.md)
+
 
 def read_observed_stream(db, root, path, symbol, day):
     raw = Path(path).read_bytes()
@@ -107,6 +109,12 @@ def capture_stream(root, output, symbols, seconds=120):
 
     if not 1 <= seconds <= 16200 or not symbols:
         raise ValueError('provide symbols and a capture duration of 1..16200 seconds')
+    # Each symbol takes two subscriptions (Tick + BidAsk). Check before logging in:
+    # going over the broker limit fails on their side with an unclear error.
+    needed = 2*len(set(symbols))
+    if needed > MAX_STREAM_SUBSCRIPTIONS:
+        raise ValueError(f'{len(set(symbols))} symbols need {needed} quote subscriptions; the Shioaji limit is '
+                         f'{MAX_STREAM_SUBSCRIPTIONS} (at most {MAX_STREAM_SUBSCRIPTIONS//2} symbols per capture)')
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     settings = Settings(_env_file=str(Path(root)/'.env'), simulation=True, run_mode='watch')

@@ -266,3 +266,58 @@ class TestBuildExCh:
         result = source._build_ex_ch(["2330"])
         assert result == "tse_2330.tw"
         assert "otc" not in result
+
+
+class TestTrialAndFetchStatus:
+    """2026-12-10 08:31 的真實回應：試算撮合時 z 是 "-"、pz 是試算價、ts 是 "1"。"""
+
+    TRIAL = {"c": "2002", "d": "20261210", "t": "08:31:08", "z": "-", "pz": "17.6000", "ps": "19", "ts": "1",
+             "o": "-", "y": "17.5500", "v": "0", "ex": "tse",
+             "b": "17.6000_17.5500_", "a": "17.6500_17.7000_"}
+    REGULAR = {"c": "2002", "d": "20261210", "t": "09:02:00", "z": "-", "pz": "-", "ps": "-", "ts": "0",
+               "o": "17.5000", "y": "17.5500", "v": "257", "ex": "tse",
+               "b": "17.5000_17.4500_", "a": "17.5500_17.6000_"}
+
+    def test_trial_snapshot_is_flagged(self) -> None:
+        source = TwsePublicMarketSource(symbols=["2002"])
+        with patch.object(source, "_fetch_raw", return_value=[self.TRIAL]):
+            quote = source.get_quotes()["2002"]
+        assert quote["mis_trial"] is True
+        assert (quote["price"], quote["last_trade"], quote["open"]) == (17.6, None, None)
+
+    def test_regular_snapshot_is_not_flagged(self) -> None:
+        source = TwsePublicMarketSource(symbols=["2002"])
+        with patch.object(source, "_fetch_raw", return_value=[self.REGULAR]):
+            quote = source.get_quotes()["2002"]
+        assert quote["mis_trial"] is False and quote["price_basis"] == "bid_ask_mid"
+
+    def test_last_fetch_ok_tells_failure_from_empty_answer(self) -> None:
+        class _Response:
+            headers = {"Content-Type": "application/json"}
+            status_code = 200
+            url = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+            content = b'{"msgArray":[],"rtcode":"0000"}'
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self):
+                import json
+                return json.loads(self.content.decode("utf-8"))
+
+        class _Session:
+            def __init__(self, fail: bool) -> None:
+                self.fail = fail
+
+            def get(self, _url, **_kwargs):
+                if self.fail:
+                    raise OSError("connection reset")
+                return _Response()
+
+        source = TwsePublicMarketSource(symbols=["9999"], root=None)
+        assert source.last_fetch_ok is None
+        source._initialized = True
+        source._session = _Session(fail=False)
+        assert source.get_quotes() == {} and source.last_fetch_ok is True       # 回應正常，只是沒有這一檔
+        source._session = _Session(fail=True)
+        assert source.get_quotes() == {} and source.last_fetch_ok is False      # 連線失敗

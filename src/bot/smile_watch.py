@@ -523,6 +523,10 @@ def _usable_price(quote: Optional[dict], today: str) -> Optional[float]:
     if (not quote or quote.get("price") is None or quote.get("quote_date") != today
             or quote.get("price_basis") not in USABLE_PRICE_BASIS):
         return None
+    if quote.get("mis_trial"):
+        # MIS 標成試算撮合（ts=1）：價格是試算價、委買委賣是試算的掛單，都不是成交，不能拿來觸發提醒。
+        # 09:00 剛過還拿到開盤前的快照、延後開盤時會遇到；之後由富果的當日成交價接手，沒有就略過這一輪。
+        return None
     return float(quote["price"])
 
 

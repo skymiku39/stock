@@ -53,6 +53,9 @@ class TwsePublicMarketSource:
         self._prev_volumes: Dict[str, int] = {}
         self._prev_close: Dict[str, float] = {}
         self._last_source_document_id = ""
+        # 最近一次查詢有沒有拿到可用的回應：None＝還沒查過。讓呼叫端分得出「連線或格式失敗」
+        # 和「回應正常、只是沒有這幾檔」。
+        self.last_fetch_ok: Optional[bool] = None
         self._initialized = False
 
     # ------------------------------------------------------------------
@@ -82,6 +85,7 @@ class TwsePublicMarketSource:
             self._init_session()
 
         self._last_source_document_id = ""
+        self.last_fetch_ok = False
         ex_ch = self._build_ex_ch(symbols)
         try:
             resp = self._session.get(
@@ -105,6 +109,7 @@ class TwsePublicMarketSource:
                     "TWSE MIS 回應品質=%s: %s", result.status, result.error,
                 )
                 return []
+            self.last_fetch_ok = True
             return result.rows
         except Exception:
             self.logger.exception("TWSE 資料拉取失敗")
@@ -242,6 +247,9 @@ class TwsePublicMarketSource:
                 # 新增欄位（不改既有欄位語意）：當日開盤價 o 與這一輪的成交價 z；沒有就是 None。
                 "open": self._parse_price(item.get("o")),
                 "last_trade": last_trade,
+                # ts="1" 是試算撮合（開盤前、收盤前集合競價等）：這時 z 是 "-"、pz 是試算價，不是成交價
+                # （2026-12-10 08:31 實測）。price_basis 沿用 previous_trade，要不要用由呼叫端看這個旗標。
+                "mis_trial": str(item.get("ts") or "").strip() == "1",
             }
         return result
 

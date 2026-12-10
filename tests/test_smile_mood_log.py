@@ -110,3 +110,55 @@ def test_scheduler_jobs_and_switch(tmp_path) -> None:
     assert (b.window_start, b.window_end) == (dt.time(13, 0), dt.time(13, 25))
     assert a.extra_args == ["--root", str(tmp_path)]
     assert names(scheduler_smile_mood_log_enabled=False) == {}
+
+
+class _FakeMis:
+    """替換 bot.market_source.TwsePublicMarketSource；記下建立次數。"""
+    quote: dict = {}
+    made = 0
+
+    def __init__(self, symbols, **kwargs):
+        type(self).made += 1
+        self.last_fetch_ok = None
+
+    def get_quotes(self):
+        self.last_fetch_ok = True
+        return {"0050": dict(self.quote)} if self.quote else {}
+
+
+def _mis_quote(now, **over):
+    return {"symbol": "0050", "price": 92.0, "prev_close": 90.45, "pct_chg": 1.71, "price_basis": "last_trade",
+            "quote_date": now.date().isoformat(), "quote_time": now.strftime("%H:%M:%S"),
+            "fetched_at": now.isoformat(timespec="seconds"), "source": "twse_mis", **over}
+
+
+def test_market_change_goes_through_quote_layer(tmp_path, monkeypatch) -> None:
+    import bot.quotes as quotes
+    now = dt.datetime.now(TZ).replace(microsecond=0)
+    monkeypatch.setattr("bot.market_source.TwsePublicMarketSource", _FakeMis)
+    monkeypatch.setattr(quotes, "build_service", lambda root, logger=None: quotes.QuoteService(
+        root, logger=logger, closes=lambda s: {}, sleep=lambda s: None))
+    _FakeMis.made, _FakeMis.quote = 0, _mis_quote(now)
+    assert sml.fetch_market_change_pct(root=tmp_path) == 1.71
+    assert sml.fetch_market_change_pct(root=tmp_path) == 1.71 and _FakeMis.made == 1    # 第二次用共用快取
+    assert (tmp_path / quotes.CACHE_REL).exists()
+
+
+def test_market_change_ignores_quote_from_another_day(tmp_path, monkeypatch) -> None:
+    import bot.quotes as quotes
+    now = dt.datetime.now(TZ).replace(microsecond=0)
+    monkeypatch.setattr("bot.market_source.TwsePublicMarketSource", _FakeMis)
+    monkeypatch.setattr(quotes, "build_service", lambda root, logger=None: quotes.QuoteService(
+        root, logger=logger, closes=lambda s: {}, sleep=lambda s: None))
+    yesterday = (now - dt.timedelta(days=1)).date().isoformat()
+    _FakeMis.quote = _mis_quote(now, quote_date=yesterday)         # 休市日：MIS 給的是上一個交易日
+    assert sml.fetch_market_change_pct(root=tmp_path) is None
+    _FakeMis.quote = {}                                            # MIS 沒有報價、也沒有後備
+    assert sml.fetch_market_change_pct(root=tmp_path / "empty") is None
+
+
+def test_market_change_without_root_keeps_direct_query(monkeypatch) -> None:
+    now = dt.datetime.now(TZ).replace(microsecond=0)
+    monkeypatch.setattr("bot.market_source.TwsePublicMarketSource", _FakeMis)
+    _FakeMis.quote = _mis_quote(now, pct_chg=-0.5)
+    assert sml.fetch_market_change_pct() == -0.5
