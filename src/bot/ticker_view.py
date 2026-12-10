@@ -340,7 +340,7 @@ def build_snapshot(
                     "rows": [dataclasses.asdict(row)],
                 }
         except Exception:
-            pass
+            log.warning("[%s] 籌碼日快取讀取失敗，視為沒有籌碼資料", ticker, exc_info=True)
         # 仍然沒有 → local-first 模式只標示缺資料；一般模式才自動補抓。
         if auto_fill_missing and snap.chip_summary is None:
             try:

@@ -29,6 +29,11 @@ def make_evidence(*args: Any, **kwargs: Any) -> Dict[str, Any]:
     return _make_evidence(*args, **kwargs)
 
 
+def _log_swallowed(what: str) -> None:
+    """這些查詢失敗時回空結果（上層當成缺資源處理），但要留下紀錄，不能無聲無息。"""
+    get_logger("ask-adapters").warning("%s失敗，當成沒有資料處理", what, exc_info=True)
+
+
 def _observed(value: Any, fallback: str = "") -> str:
     if value is None:
         return fallback
@@ -64,6 +69,7 @@ def _replayable_source_document_ids(
         finally:
             db.close()
     except Exception:
+        _log_swallowed("來源文件回放檢查")
         return []
 
 
@@ -114,6 +120,7 @@ def _etf_holdings_evidence_context(
         finally:
             registry.close()
     except Exception:
+        _log_swallowed("ETF 持股來源查詢")
         return [], {}
 
 
@@ -184,6 +191,7 @@ def _fundamental_source_document_ids(
         finally:
             db.close()
     except Exception:
+        _log_swallowed("基本面來源查詢")
         return []
 
 
@@ -227,6 +235,7 @@ def _price_source_document_ids(
         finally:
             db.close()
     except Exception:
+        _log_swallowed("日 K 來源查詢")
         return []
 
 
@@ -280,6 +289,7 @@ def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]
         finally:
             db.close()
     except Exception:
+        _log_swallowed("TAIFEX 本地證據查詢")
         return []
 
 
@@ -641,6 +651,7 @@ def _collect_cached_news_evidence(
     try:
         news = load_cached_news_only(root=root, limit=200)
     except Exception:
+        _log_swallowed("新聞日快取讀取")
         return []
     out: List[Dict[str, Any]] = []
     db = None
