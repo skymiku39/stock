@@ -305,6 +305,14 @@ def screen(root: Path, *, db, universe: dict, config: dict) -> dict:
                for s in symbols}
     valid = [r["return_60"] for r in returns.values() if r["return_60"] is not None]
     median_return = statistics.median(valid) if valid else None
+    # #70 盤中零股日均量：只當參考，不是門檻；單位是股。
+    from bot.odd_lot import averages as odd_lot_averages
+    odd_window = int(universe.get("params", {}).get("window") or universe.get("session_count") or 20)
+    odd = odd_lot_averages(db, symbols, as_of.isoformat(), odd_window)
+    # #69 每股淨值、負債比、近四季營業現金流：只當參考，不是門檻；用 as_of 當天已知的最新一季。
+    from bot.balance_sheet import snapshot as balance_snapshot
+    balance_period = latest_known_quarter(as_of)
+    balance = balance_snapshot(db, symbols, balance_period)
 
     out_rows = []
     for row in rows_in:
@@ -354,6 +362,18 @@ def screen(root: Path, *, db, universe: dict, config: dict) -> dict:
                         else round(ref["return_60"] - median_return, 2))
         ref.update(revenue_reference(financials["yoy"][s], as_of, int(ref_cfg["accel_months"])))
         ref["min_volume_lots"] = row.get("min_volume_lots")
+        odd_row = odd["rows"].get(s, {})
+        ref["odd_lot_avg_shares"] = odd_row.get("avg_shares")
+        ref["odd_lot_avg_amount"] = odd_row.get("avg_amount")
+        ref["odd_lot_traded_days"] = odd_row.get("traded_days")
+        bal = balance.get(s, {})
+        ref["bvps"] = bal.get("bvps")
+        ref["price_to_book"] = (round(close / bal["bvps"], 2)
+                                if close is not None and (bal.get("bvps") or 0) > 0 else None)
+        ref["debt_ratio"] = bal.get("debt_ratio")
+        ref["statement_type"] = bal.get("statement_type")
+        ocf = bal.get("operating_cash_flow_ttm")
+        ref["operating_cash_flow_ttm_m"] = None if ocf is None else round(ocf / 1000, 1)   # 仟元 → 百萬元
 
         groups = {"price": price, "liquidity": liquidity, "concentration": concentration, "financial": financial}
         result = combine([g["result"] for g in groups.values()])
@@ -379,7 +399,9 @@ def screen(root: Path, *, db, universe: dict, config: dict) -> dict:
             "notes": {"median_return_60": median_return, "alerts_latest": alerts_latest,
                       "latest_known_month": latest_known_month(as_of),
                       "latest_known_quarter": latest_known_quarter(as_of),
-                      "dividend_years": f"{as_of.year - span}～{as_of.year - 1}"},
+                      "dividend_years": f"{as_of.year - span}～{as_of.year - 1}",
+                      "odd_lot": {k: odd[k] for k in ("sessions", "dates", "complete", "first_date", "last_date")},
+                      "balance": {"period": balance_period, "symbols": len(balance)}},
             "symbols": len(out_rows), "funnel": funnel, "counts": counts, "rows": out_rows}
 
 
@@ -391,6 +413,21 @@ def _fmt(value, digits=2) -> str:
     if isinstance(value, float):
         return f"{value:,.{digits}f}"
     return f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def _odd_lot_note(odd: Optional[dict]) -> str:
+    if not odd or not odd.get("dates"):
+        return "- 盤中零股日均量：還沒有資料（#70）。"
+    tail = "" if odd.get("complete") else f"，不滿 {odd['sessions']} 個交易日"
+    return (f"- 盤中零股日均量：{odd['first_date']}～{odd['last_date']} 共 {odd['dates']} 個交易日{tail}"
+            "（單位是股，不含盤後零股；只當參考，不是門檻）。")
+
+
+def _balance_note(balance: Optional[dict]) -> str:
+    if not balance or not balance.get("symbols"):
+        return "- 每股淨值、負債比、營業現金流：還沒有資料（#69）。"
+    return (f"- 每股淨值、負債比：{balance['period']}（{balance['symbols']} 檔有資料）；營業現金流是近四季合計。"
+            "負債比標 * 的是金融業，本來就高，不能和一般業比。都只當參考，不是門檻。")
 
 
 def render_markdown(result: dict) -> str:
@@ -412,6 +449,8 @@ def render_markdown(result: dict) -> str:
               f"- 季報：最新已知季別 {n['latest_known_quarter']}（法定期限隔天才算知道）。",
               f"- 現金股利：{n['dividend_years']}（除息日年份）。",
               f"- 注意／處置股資料最新到 {n['alerts_latest']}。",
+              _odd_lot_note(n.get("odd_lot")),
+              _balance_note(n.get("balance")),
               f"- 60 日報酬中位數 {_fmt(n['median_return_60'])}%（相對強度 = 個股 − 中位數；快取價格未還原除權息）。",
               ""]
 
@@ -419,11 +458,15 @@ def render_markdown(result: dict) -> str:
         out = [f"## {title}（{len(rows)} 檔）", ""]
         if not rows:
             return out + ["（無）", ""]
-        head = "| 代號 | 名稱 | 收盤 | 20 日均量 | 千張占比% | 股東人數 | 近 60 天注意 | 營收變化% | EPS 近四季 | 配息年數 | RS60 | 營收年增% | 加速 | ATR% |"
-        out += [head + (" 原因 |" if with_reasons else ""), "|" + "---|" * (14 + with_reasons)]
+        head = "| 代號 | 名稱 | 收盤 | 20 日均量 | 零股日均(股) | 每股淨值 | 負債比% | 營業現金流(百萬) | 千張占比% | 股東人數 | 近 60 天注意 | 營收變化% | EPS 近四季 | 配息年數 | RS60 | 營收年增% | 加速 | ATR% |"
+        out += [head + (" 原因 |" if with_reasons else ""), "|" + "---|" * (18 + with_reasons)]
         for r in rows:
             c, f, ref = r["concentration"], r["financial"], r["reference"]
             cells = [r["symbol"], r["name"], _fmt(r["price"]["close"]), _fmt(r["liquidity"]["avg_volume_lots"], 0),
+                     _fmt(ref.get("odd_lot_avg_shares"), 0),
+                     _fmt(ref.get("bvps")),
+                     _fmt(ref.get("debt_ratio")) + ("*" if ref.get("statement_type") == "financial" else ""),
+                     _fmt(ref.get("operating_cash_flow_ttm_m"), 0),
                      _fmt(c.get("pct_1000")), _fmt(c.get("holders")),
                      _fmt(next((v for k, v in c.items() if k.startswith("attention_days_")), None)),
                      _fmt(f["revenue"].get("change_pct")), _fmt(f["eps"].get("eps_ttm")),

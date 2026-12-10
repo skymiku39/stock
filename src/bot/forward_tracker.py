@@ -14,6 +14,8 @@
 - 還沒有隨機進場基準（樣本夠了再跑才有意義）。
 - 低價股策略（lowprice、lowprice_lt，#66）的名單與價格來自全市場日報快取，不是 60 檔名單；
   同期等權指數的回撤只對 60 檔名單有意義，低價股區段不列。
+- 營收年增率規則（revgrowth，#89）用自己的凍結名單（config/revenue_rule_universe.json），
+  同樣不列 60 檔等權指數的回撤；名單快照不存在時這一區段略過。
 """
 from __future__ import annotations
 
@@ -46,10 +48,13 @@ FROZEN = {
     "lowprice": {"max_hold_days": 90, "trail_atr": 4.0},
     # lowprice_lt：同一組規則加上 #68 套牢轉長期持有；長期部位另外記帳，期末仍持有的以收盤估值算一輪。
     "lowprice_lt": {"max_hold_days": 90, "trail_atr": 4.0},
+    # revgrowth：營收年增率規則（docs/reports/revenue-rule.md，#89），2026-12-10 只用參數決定段選定後凍結；
+    # 進場條件固定在 bot.revenue_rule.FIXED，名單固定在 config/revenue_rule_universe.json。
+    "revgrowth": {"max_hold_days": 90, "trail_atr": 4.0},
 }
 LABELS = {"smile": "微笑方案", "swing": "波段原型", "c2": "選股策略 C2", "crash": "大跌分批加碼",
           "crash_aggr": "大跌分批加碼（積極版）", "lowprice": "低價股策略",
-          "lowprice_lt": "低價股策略（#68 套牢轉長期）"}
+          "lowprice_lt": "低價股策略（#68 套牢轉長期）", "revgrowth": "營收年增率規則（#89）"}
 MIN_COVERAGE = 0.9                    # 名單中至少這個比例的標的有當日日 K，才算這一天可以記帳
 OUTPUT_REL = "data/forward_tracking"
 
@@ -132,7 +137,19 @@ def run_forward(root: Path, *, end: str = "") -> dict:
                                         warm, trade_start=FORWARD_START, ex_rights=warm_events),
                                     FROZEN["crash_aggr"]))
     result["strategies"].update(_lowprice_results(root, end))
+    result["strategies"].update(_revenue_results(root, end))
     return result
+
+
+def _revenue_results(root: Path, end: str) -> dict:
+    """營收年增率規則（#89）：用凍結的名單快照，暖機起點與 C2 相同。"""
+    from bot.revenue_rule import UNIVERSE_REL, forward, load_symbols
+    summary = forward(root, FROZEN["revgrowth"], start=FORWARD_START, warm_start=SWING_WARMUP_START, end=end)
+    if summary is None:
+        return {}
+    note = (f"名單：`{UNIVERSE_REL}` 的 {len(load_symbols(root))} 檔（不含 2330），"
+            "每天只有近 20 日平均成交金額 ≥ 0.5 億元的能進場")
+    return dict(revgrowth=_strategy_result(summary, FROZEN["revgrowth"], note=note))
 
 
 def _lowprice_results(root: Path, end: str) -> dict:
@@ -177,7 +194,8 @@ def render(result: dict) -> str:
                   f"| 勝率 | {m.get('win_rate', 0):.1f}% |",
                   f"| 最大回撤 | {m['max_drawdown_pct']:.2f}%" + (
                       f"（同期等權指數 {result['index_max_drawdown_pct']:.2f}%）"
-                      if result.get("index_max_drawdown_pct") is not None and not key.startswith("lowprice")
+                      if result.get("index_max_drawdown_pct") is not None
+                      and not key.startswith(("lowprice", "revgrowth"))
                       else "") + " |",
                   f"| 成交買進次數 | {m['filled_buys']} |",
                   f"| 未平倉部位 | {len(data['open_positions'])} 檔 |", ""]

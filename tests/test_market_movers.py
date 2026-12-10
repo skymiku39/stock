@@ -65,3 +65,10 @@ def test_fetch_market_movers_sorts_gainers(mock_map, mock_session_fn, _sleep):
     assert result.rows[0].ticker == "2330"
     assert result.rows[0].pct_chg == 10.0
     assert result.scanned == 2
+
+
+def test_zero_book_price_is_not_a_price():
+    from bot.market_movers import _resolve_price
+    assert _resolve_price({"z": "-", "pz": "-", "b": "47.25_47.20_", "a": "0.0000_"}) == (47.25, "best_bid")
+    assert _resolve_price({"z": "0", "pz": "-", "b": "0_", "a": "0_"}) == (None, "")
+    assert _resolve_price({"z": "12.5", "b": "0_", "a": "12.55_"}) == (12.5, "last_trade")

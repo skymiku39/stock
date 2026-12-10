@@ -17,6 +17,10 @@
 收盤 ÷ 近 high52_days 根最高收盤在當天的名單內排名百分位 >= rs_min，且營收加速（最新已知月營收
 年增率 − 前 3 個月平均）> yoy_min 就進場；候選多於空位時取 high52 較高者。
 
+進場規則四（entry="rev_yoy_rank"，營收年增率規則，見 docs/reports/revenue-rule.md，#89）：
+最近一期已公告的月營收年增率在當天的名單內（有已知年增率的代號）排名百分位 >= rs_min，且年增率
+> yoy_min 就進場；候選多於空位時取年增率較高者。
+
 名單（members，可選）：給定時只有 members(代號, 日期) 為真的代號能產生買單，排名也只在這些代號內算；
 用於名單每天變動的低價股（隨機進場基準同樣只在名單內抽）。
 
@@ -54,7 +58,7 @@ from bot.trade_cost import buy_cash_required, max_affordable_qty, sell_cash_rece
 
 UNIT = "share"
 SELL_TAX = 0.003
-ENTRIES = ("breakout", "rs_revenue", "high52_accel")
+ENTRIES = ("breakout", "rs_revenue", "high52_accel", "rev_yoy_rank")
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ class SwingParams:
     max_position_pct: float = 20.0
     max_positions: int = 6
     momentum_days: int = 60
-    entry: str = "breakout"          # "breakout"（規則一）、"rs_revenue"（規則二）或 "high52_accel"（規則三）
+    entry: str = "breakout"          # "breakout"（規則一）、"rs_revenue"（規則二）、"high52_accel"（規則三）或 "rev_yoy_rank"（規則四）
     rs_min: float = 0.6              # 規則二：相對強度百分位下限（0～1）
     yoy_min: float = 0.0             # 規則二：月營收年增率下限（%）
     market_ma: int = 0               # 回撤控制：大盤濾網均線天數（0＝關閉）
@@ -253,12 +257,12 @@ class SwingBacktester:
         Buy orders live for one session and use only the cash available before that morning's
         sales. A sell that cannot fill (price band, volume) is retried on later sessions.
         random_entry: 隨機進場基準；給定時不看突破與均線，改用 "entry" 的機率決定。
-        revenue: 規則二、三用的月營收 {代號: [(可用日期, 年增率%), ...]}（見 load_revenue）。
+        revenue: 規則二～四用的月營收 {代號: [(可用日期, 年增率%), ...]}（見 load_revenue）。
         members: 名單函式 (代號, 日期) → bool；見模組說明。
         long_term: #68 轉長期持有的資格函式 (代號, 日期) → bool；見模組說明。
         """
         p = self.params
-        if p.entry in ("rs_revenue", "high52_accel") and revenue is None and random_entry is None:
+        if p.entry != "breakout" and revenue is None and random_entry is None:
             raise ValueError(f"entry='{p.entry}' needs revenue data")
         revenue = revenue or {}
         revenue_dates = {s: [d for d, _ in rows] for s, rows in revenue.items()}
@@ -456,7 +460,8 @@ class SwingBacktester:
                 atr = s.atr(p.atr_days)
                 if p.entry != "breakout" and len(s.closes) >= p.warmup and listed(sym, date):
                     m = (s.momentum(p.momentum_days) if p.entry == "rs_revenue"
-                         else s.high52(p.high52_days))
+                         else s.high52(p.high52_days) if p.entry == "high52_accel"
+                         else latest_yoy(sym, date))
                     if m is not None:
                         momenta.append(m)
                 if sym in held:
@@ -501,6 +506,11 @@ class SwingBacktester:
                     accel = revenue_accel(sym, date)
                     if high is not None and accel is not None and accel > p.yoy_min:
                         rs_pending.append((sym, high, atr))
+                    continue
+                elif p.entry == "rev_yoy_rank":
+                    yoy = latest_yoy(sym, date)
+                    if yoy is not None and yoy > p.yoy_min:
+                        rs_pending.append((sym, yoy, atr))
                     continue
                 else:
                     fast, slow = s.sma(p.fast_ma), s.sma(p.slow_ma)
