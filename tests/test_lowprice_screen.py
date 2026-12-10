@@ -243,6 +243,19 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
                           (s, f"{y}-07-01"))
         c.execute("INSERT INTO trading_attention (market, symbol, name, notice_date, info) "
                   "VALUES ('twse', '9999', '', ?, 'x')", (as_of,))
+        for day, shares in ((days[-2], 500), (days[-1], 1500)):      # #70：只有兩天的盤中零股行情
+            c.execute("INSERT INTO odd_lot_daily (symbol, trade_date, market, shares, trades, amount) "
+                      "VALUES ('1101', ?, 'twse', ?, 3, 9000)", (day, shares))
+            c.execute("INSERT INTO odd_lot_daily (symbol, trade_date, market, shares, trades, amount) "
+                      "VALUES ('6488', ?, 'tpex', 1, 1, 500)", (day,))
+        period = ls.latest_known_quarter(D.fromisoformat(as_of))      # #69：1101 一般業、1102 金融業
+        year, quarter = int(period[:4]), int(period[5])
+        for p, ocf in ((period, 3000.0), (f"{year - 1}Q4", 10000.0), (f"{year - 1}Q{quarter}", 7000.0)):
+            c.execute("INSERT INTO quarterly_balance (symbol, period, market, statement_type, bvps, debt_ratio, "
+                      "total_equity, operating_cash_flow) VALUES ('1101', ?, 'sii', 'general', 8.0, 40.0, 1, ?)",
+                      (p, ocf))
+        c.execute("INSERT INTO quarterly_balance (symbol, period, market, statement_type, bvps, debt_ratio, "
+                  "total_equity) VALUES ('1102', ?, 'sii', 'financial', 25.0, 92.5, 1)", (period,))
         c.commit()
         universe = {"as_of": as_of, "generated_at": "x", "params": {"window": 20}, "rows": [
             {"symbol": "1101", "name": "A", "market": "twse", "close": 16.0, "avg_volume_lots": 1000.0,
@@ -271,8 +284,20 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
     assert ref["return_60"] == round(100 * (16.0 / 10.0 - 1), 2)
     assert ref["rs_60"] == round(ref["return_60"] - (ref["return_60"] + 0.0) / 2, 2)
     assert ref["revenue_yoy_latest"] == 5.0 and ref["min_volume_lots"] == 800.0
+    assert ref["odd_lot_avg_shares"] == 1000.0 and ref["odd_lot_traded_days"] == 2
+    assert rows["1102"]["reference"]["odd_lot_avg_shares"] is None      # 行情單沒列的不補 0
+    assert result["notes"]["odd_lot"] == {"sessions": 20, "dates": 2, "complete": False,
+                                          "first_date": days[-2], "last_date": days[-1]}
+    assert (ref["bvps"], ref["price_to_book"], ref["debt_ratio"]) == (8.0, 2.0, 40.0)
+    assert ref["operating_cash_flow_ttm_m"] == 6.0                       # (3000 + 10000 − 7000) 仟元
+    bank = rows["1102"]["reference"]
+    assert bank["statement_type"] == "financial" and bank["operating_cash_flow_ttm_m"] is None
+    assert rows["1103"]["reference"]["bvps"] is None
+    assert result["notes"]["balance"] == {"period": period, "symbols": 2}
     md = ls.render_markdown(result)
+    assert "| 8.00 | 40.00 | 6 |" in md and "金融業" in md          # 1102 沒過流動性，不在表格裡
     assert "| 名單 | 3 |" in md and "| 財務 | 1 |" in md and "1101" in md
+    assert "零股日均(股)" in md and "不滿 20 個交易日" in md and "| 1,000 |" in md
     paths = ls.write_outputs(tmp_path, result)
     assert Path(paths["latest"]).exists() and Path(paths[as_of]).exists()
 

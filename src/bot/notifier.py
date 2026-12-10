@@ -46,7 +46,10 @@ class TelegramNotifier:
         """同步發送純文字（不做 HTML 解析），回傳是否成功；未設定回 False。不拋例外。"""
         if not self._enabled:
             return False
-        return self._post({"chat_id": self.chat_id, "text": text})
+        sent = self._post({"chat_id": self.chat_id, "text": text})
+        if sent:  # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出
+            self.logger.info("Telegram 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
+        return sent
 
     def _do_send(self, text: str) -> None:
         self._post({"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"})
