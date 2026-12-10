@@ -182,6 +182,26 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 注意：排程器是常駐程序，`collection` 這類**新增的工作**要重啟排程器後才會出現；
 既有工作的程式改動則在下一次執行時就生效，因為每次都是另開程序。
+
+**模型輸出被拒收的每日上限**：模型的輸出沒通過驗證（`rejected_output`，例如
+`observation is not an exact source field`）時，同一檔、同一份輸入（同一個輸入指紋）一天最多送模型
+2 次（`verified_research_batch.REJECTED_OUTPUT_DAILY_LIMIT`）；一輪內的立即重試（`--max-attempts`，預設 2）
+也算次數，所以第一輪用完 2 次後當天就停，隔天或資料更新（輸入指紋改變）後重新計數。
+
+- 次數記在輸出目錄的 `rejected-output-counts.json`（每日研究是
+  `data\daily_research\<日期>\verified\rejected-output-counts.json`），鍵是日期＋標的＋輸入指紋。
+  檔案損毀時當成 0 次並在工作日誌印 `WARNING ... rejected-output counts restart from 0`。
+- 已達上限的標的在 `status.json` 的 `results` 仍是 `rejected_output`，另有 `capped: true`、
+  `rejected_today` 與原因「…；當天已拒收 N 次，停到隔天」；每日研究的 `status.json` 另列在
+  `rejected_capped`，`summary.txt` 與通知摘要多一行「N 檔當天拒收已達上限」。它們仍算在「待完成」裡
+  （沒有產出），當天的結果維持 partial。
+- 每次略過在工作日誌留一行 `Skip <代號>: output rejected N times today ...`。
+- 剩下沒完成的都已達上限時，這一輪不建立模型連線、不呼叫模型，結束碼是 `3`（partial，不算失敗、
+  不觸發 300 秒的失敗重試）。排程器仍照正常間隔（預設 30 分鐘）再跑 `research`，才接得到之後更新的資料，
+  但那些標的不會再送模型。
+- 上限只管驗證拒收。整批被模型拒答、輸出被截斷或執行例外（`failed`）與模型被擋（`blocked`）不計入，
+  照原本的方式重試。
+- 確定要在當天重送（例如改了提示詞）時，刪掉該輸出目錄的 `rejected-output-counts.json` 再跑。
 重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
 `--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
 
