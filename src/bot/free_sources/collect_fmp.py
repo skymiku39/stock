@@ -351,9 +351,9 @@ def main(argv: Optional[List[str]] = None, *, root: Optional[Path] = None, sessi
         print(json.dumps(res, ensure_ascii=False))
         return 0
 
-    from bot.config import Settings
+    from bot.free_sources.base import load_settings
 
-    key = str(getattr(Settings(), "fmp_api_key", "") or "").strip()
+    key = str(getattr(load_settings(root), "fmp_api_key", "") or "").strip()
     if not key:
         print("fmp: skipped (no FMP_API_KEY)")
         return 0

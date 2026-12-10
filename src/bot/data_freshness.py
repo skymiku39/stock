@@ -138,10 +138,21 @@ def _news(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
         age = _hours_since(rss.get("collected_at", ""), now)
         # 來源分好幾輪才抓完一遍；正常率只看已經輪到的來源。
         bad = age is None or age > 3 or (seen and good / seen < 0.7)
+        # 不正常的來源列出名稱、原因與從哪天開始；少數來源長期被拒（403、406）不算警告，但要看得到。
+        states = rss.get("feeds") if isinstance(rss.get("feeds"), dict) else {}
+        since = rss.get("failing_since") if isinstance(rss.get("failing_since"), dict) else {}
+        failed = [str(n) for n in rss.get("feeds_failed") or []]
+        notes = []
+        for feed in failed[:8]:
+            reason = str(states.get(feed) or "")[:40]
+            start = str(since.get(feed) or "")
+            tail = "，".join(x for x in (reason, f"自 {start} 起" if start else "") if x)
+            notes.append(f"{feed}（{tail}）" if tail else feed)
         out.append(_check("RSS 存檔", WARN if bad else OK,
                           f"已輪到的 {seen} 個來源中 {good} 個正常（共 {total} 個），累積 {rss.get('total_items', 0)} 則，"
-                          f"上次收集 {rss.get('collected_at', '未知')}",
-                          failed=rss.get("feeds_failed", [])))
+                          f"上次收集 {rss.get('collected_at', '未知')}"
+                          + (f"；不正常：{'、'.join(notes)}{' 等' if len(failed) > 8 else ''}" if notes else ""),
+                          failed=failed))
     return out
 
 

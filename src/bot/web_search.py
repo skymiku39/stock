@@ -783,7 +783,11 @@ def _load_feed(
         )
     except Exception as exc:  # noqa: BLE001
         reason = _feed_reason(exc)
-        log.debug("RSS %s 失敗", feed.name, exc_info=True)
+        if isinstance(exc, (FeedFetchError, requests.RequestException)):
+            # 被來源拒絕（403、406）、逾時、斷線都是預期內的降級：一行就夠，不印 traceback。
+            log.warning("RSS %s 失敗：%s", feed.name, reason[:200])
+        else:
+            log.debug("RSS %s 失敗", feed.name, exc_info=True)
         if pace:
             time.sleep(0.3)
         stale = _read_feed_cache(feed, root)

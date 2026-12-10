@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -534,20 +535,21 @@ def main(argv=None):
             # 工作成功不代表資料有更新；每輪都把各類資料的最新日期寫下來，摘要會引用。
             from bot.data_freshness import check_data_freshness
             atomic_json(root / 'data/freshness_status.json', check_data_freshness(root, settings=settings))
-        except Exception:
-            pass
+        except Exception as exc:
+            # 這三步失敗不影響收集結果，但要留下紀錄：否則新鮮度報告或追蹤悄悄停更也看不出來。
+            print(f'freshness check failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             # 凍結參數的前瞻追蹤：資料日有前進且名單涵蓋率足夠時才重算。
             from bot.forward_tracker import update as update_forward
             update_forward(root)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'forward tracker update failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             # ETF 關注名單：只讀已存的持股快照，重算很快，每輪都更新。
             from bot.etf_focus import update as update_etf_focus
             update_etf_focus(root)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'etf focus update failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         state = read_json(root / 'data/daily_research' / result['date'] / 'status.json')
         state = state or {'date': result['date'], 'phase': 'awaiting_research', 'complete': False}
         write_daily_summary(root, {**state, 'daily_inputs': result})

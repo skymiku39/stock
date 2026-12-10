@@ -145,9 +145,9 @@ def collect(
 
     if client is None:
         if settings is None:
-            from bot.config import Settings
+            from bot.free_sources.base import load_settings
 
-            settings = Settings()
+            settings = load_settings(root)
         key = str(getattr(settings, "marketaux_api_token", "") or "").strip()
         if not key:
             return {"status": "skipped"}
