@@ -193,7 +193,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 ```powershell
 .venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --start 2026-06-01 --end 2026-12-08
-.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe	rading_alerts_report.json
+.venv\Scripts\python.exe -m bot.trading_alerts --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --days 183 --output data\lowprice_universe\trading_alerts_report.json
 ```
 
 查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
@@ -203,6 +203,29 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
 結果在 `data\daily_research\<日期>
 otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
+**盤中零股每日行情**（#70）每日收集會自動收最近 7 天裡還沒收到的交易日（一天一次；當天 15:00 後才收）。
+單位是股與元，只含盤中零股（09:00–13:30），不含盤後零股；存 `odd_lot_daily`，已有的列不覆寫。回補區間、輸出名單的零股均量分布：
+
+```powershell
+.venv\Scripts\python.exe -m bot.odd_lot --root C:\skymiku\stock --start 2026-09-01 --end 2026-12-09
+.venv\Scripts\python.exe -m bot.odd_lot --root C:\skymiku\stock --no-fetch --report data\lowprice_universe\latest.json --as-of 2026-12-09 --output data\lowprice_universe\odd_lot_report.json
+```
+
+查詢函式：`averages(db, 代號清單, 迄日, 交易日數)` 每檔的零股日均成交股數、金額、有成交的天數。篩選報告（`bot.lowprice_screen`）的「零股日均(股)」欄用它，只當參考、不是門檻。
+
+**資產負債表與現金流量**（#69）每日收集會自動收「最新已知的一季」（法定期限隔天起；資料庫已有就不連線）。
+來源是公開資訊觀測站的全市場彙總（資產負債表 `ajax_t163sb05`、現金流量表 `ajax_t163sb20`），存 `quarterly_balance`，
+不動 `quarterly_report`。金額單位仟元；現金流量是年初至當季累計；已有的列不覆寫。回補區間、看名單的涵蓋情形：
+
+```powershell
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --start 2023Q4 --end 2026Q3
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --no-fetch --start 2024Q4 --end 2026Q3 --coverage data\lowprice_universe\latest.json
+.venv\Scripts\python.exe -m bot.balance_sheet --root C:\skymiku\stock --start 2026Q3 --end 2026Q3 --refresh
+```
+
+第三個指令重新下載那一季，補上期限後才申報的公司（既有列仍不覆寫）。查詢函式：`snapshot(db, 代號清單, 季別)`
+回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
+三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
