@@ -155,3 +155,42 @@ def test_closed_session_reuses_final_quote(tmp_path: Path):
 def test_plan_tiers():
     plan = q.plan_tiers(held=["2002"], near_trigger=["1101", "2002"], watchlist=["1101", "2324", "2883"])
     assert plan == {"live": ["2002", "1101"], "watch": ["2324", "2883"]}
+
+
+def test_odd_lot_uses_its_own_source_and_cache(tmp_path: Path):
+    clock = Clock(2026, 12, 10, 10, 0, 0)
+    regular, odd = Mis(clock, prices={"2002": 17.5}), Mis(clock, prices={"2002": 17.6, "9999": None})
+    service = q.QuoteService(tmp_path, mis=regular, mis_odd=odd, now=clock, sleep=clock.sleep,
+                             closes=lambda s: {x: {"symbol": x, "price": 1.0, "source": "db_close",
+                                                   "quote_date": "2026-12-09", "quote_time": "13:30:00"} for x in s})
+    assert service.get(["2002"])["2002"]["price"] == 17.5
+    got = service.get(["2002", "9999"], odd_lot=True)
+    assert (got["2002"]["price"], got["2002"]["board"]) == (17.6, "odd_lot")
+    assert got["9999"]["quality"] == "none"                      # 零股不用收盤價當後備
+    assert service.get(["2002"])["2002"]["price"] == 17.5 and len(regular.calls) == 1
+    clock.now += dt.timedelta(seconds=2)
+    service.get(["2002"], odd_lot=True)
+    assert len(odd.calls) == 1                                   # 零股也有自己的快取
+
+
+def test_cross_check_flags_price_gap(tmp_path: Path):
+    clock = Clock(2026, 12, 10, 10, 0, 0)
+
+    class Fugle:
+        price = 17.55
+
+        def intraday_quote(self, symbol):
+            return {"lastTrade": {"price": self.price, "time": int(clock.now.timestamp() * 1_000_000)},
+                    "date": "2026-12-10", "referencePrice": 17.5}
+
+    fugle = Fugle()
+    service = _service(tmp_path, clock, Mis(clock, prices={"2002": 17.5}), fugle=fugle)
+    quotes = service.get(["2002"])
+    assert service.cross_check(quotes) == [{"symbol": "2002", "status": "ok", "mis": 17.5, "fugle": 17.55,
+                                            "ticks": 1.0, "time_gap_seconds": 0}]
+    fugle.price = 18.0
+    assert service.cross_check(quotes)[0]["status"] == "mismatch"
+    clock.now += dt.timedelta(minutes=5)
+    assert service.cross_check(quotes)[0]["status"] == "time_gap"
+    assert (q.tick_size(9.99), q.tick_size(17.5), q.tick_size(90), q.tick_size(530), q.tick_size(1200)) == (
+        0.01, 0.05, 0.1, 1.0, 5.0)

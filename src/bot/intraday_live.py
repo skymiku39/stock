@@ -197,17 +197,22 @@ def build_live_tracking_rows(
     if refresh_quotes and tickers:
         try:
             from bot.market_source import TwsePublicMarketSource
-            try:
-                quote_source = TwsePublicMarketSource(
-                    tickers, logger=log, root=root_path,
-                )
-            except TypeError as exc:
-                # Keep compatibility with injected test/legacy source
-                # implementations that predate the optional provenance root.
-                if "root" not in str(exc):
-                    raise
-                quote_source = TwsePublicMarketSource(tickers, logger=log)
-            quote_map = quote_source.get_quotes()
+            from bot.quotes import QuoteService
+
+            def fetch(symbols):
+                try:
+                    source = TwsePublicMarketSource(symbols, logger=log, root=root_path)
+                except TypeError as exc:
+                    # Keep compatibility with injected test/legacy source
+                    # implementations that predate the optional provenance root.
+                    if "root" not in str(exc):
+                        raise
+                    source = TwsePublicMarketSource(symbols, logger=log)
+                return source.get_quotes()
+
+            # #87：經過統一報價層——60 秒內的重複查詢（儀表板、觀察池、盤中建議）共用同一份快取，
+            # 並自我節流。不用後備：這張表只顯示當日的 MIS 報價，舊規則不變。
+            quote_map = QuoteService(root_path, mis=fetch, logger=log).get(tickers, tier="watch", fallback=False)
         except Exception:
             log.debug("TWSE MIS quote refresh failed", exc_info=True)
 
@@ -269,6 +274,9 @@ def build_live_tracking_rows(
                 "quote_best_bid": quote.get("best_bid"),
                 "quote_best_ask": quote.get("best_ask"),
                 "quote_fetched_at": quote.get("fetched_at", ""),
+                "quote_quality": quote.get("quality", ""),          # live／indicative／delayed／close／none
+                "quote_age_seconds": quote.get("age_seconds"),
+                "quote_is_trial": bool(quote.get("is_trial")),
             })
             if quote_is_today and quote.get("price") is not None:
                 live.update({
