@@ -127,6 +127,8 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 - `pending`：還沒輪到，下一輪會抓。
 - `behind`：抓過但來源日仍較舊（停牌、下市），同一個目標日不重抓。
 - `failed`：同一個目標日已失敗的標的與原因；每檔最多試三次。
+- `retired`：最新日 K 比目標日舊 90 天以上的標的（下市、長期停牌），不會每天重抓，也不算失敗；
+  恢復交易時由 `history_fetch` 補回。
 
 海外持股（例如 `NVDA US`）沒有 TWSE／TPEx 來源，不在擴充名單內，籌碼也不抓。
 
@@ -143,6 +145,17 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 新鮮度檢查的「每日收集」一項會列出今天尚未完成的原因。
 新納入的標的先只有近一個月日 K；較早的歷史由 `history_fetch` 佇列補：佇列跑完後每天會把
 擴充名單併入一次，並依「月份由近到遠、同一個月內逐檔」的順序回補。
+
+只想補資料、不想動用模型時：
+
+```powershell
+.venv\Scripts\python.exe -m bot.daily_research --root C:\skymiku\stock --collect-only
+```
+
+注意：排程器是常駐程序，`collection` 這類**新增的工作**要重啟排程器後才會出現；
+既有工作的程式改動則在下一次執行時就生效，因為每次都是另開程序。
+重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
+`--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
 
 **RSS 存檔**寫在 `data/news/rss_<日期>.json`，依網址去重、累積當天看過的項目；
 每個來源的狀態在同一個檔案的 `feeds`。手動執行：
@@ -221,11 +234,6 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 第三個指令重新下載那一季，補上期限後才申報的公司（既有列仍不覆寫）。查詢函式：`snapshot(db, 代號清單, 季別)`
 回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
 三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
-**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
-隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次。
-每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
-結果在 `data\daily_research\<日期>
-otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
@@ -309,27 +317,49 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 規則與參數已凍結（2026-12-09），重跑只是重現，不能改參數。
 
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
-`src/bot/forward_tracker.py` 開頭的說明）。之後陸續加入選股策略 C2、大跌分批加碼，以及低價股策略
-（`lowprice`、`lowprice_lt`，名單與價格來自全市場日報快取，每次重算約多 10 秒）。資料日前進時自動重算，結果在
+`src/bot/forward_tracker.py` 開頭的說明）。之後陸續加入選股策略 C2、大跌分批加碼、低價股策略
+（`lowprice`、`lowprice_lt`，名單與價格來自全市場日報快取，每次重算約多 10 秒），以及營收年增率規則（`revgrowth`，見下）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
 
 ```powershell
 .venv\Scripts\python.exe -m bot.forward_tracker --root C:\skymiku\stock --force
 ```
 
-只想補資料、不想動用模型時：
+**營收年增率規則**（#89，`bot.revenue_rule`）是前瞻追蹤裡的 `revgrowth`：最近一期已公告的月營收年增率在名單內排名前 40% 且為正才進場，
+名單凍結在 `config/revenue_rule_universe.json`（不含 ETF 與 2330）。只讀資料庫、只跑回測，報告在 `docs/reports/revenue-rule.md`。
+規則與參數已凍結（2026-12-10），重跑只是重現：
 
 ```powershell
-.venv\Scripts\python.exe -m bot.daily_research --root C:\skymiku\stock --collect-only
+.venv\Scripts\python.exe -m bot.revenue_rule --root C:\skymiku\stock --output docs\reports\revenue-rule.md --json work\revenue-rule\result.json
 ```
 
-注意：排程器是常駐程序，`collection` 這類**新增的工作**要重啟排程器後才會出現；
-既有工作的程式改動則在下一次執行時就生效，因為每次都是另開程序。
-重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
-`--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
+**個股大跌分類**（#90，`bot.crash_classify`）把個股大跌分成「大盤一起跌」與「個股自己跌」，統計之後 5／10／20／60 日的報酬。
+只做研究：唯讀開啟資料庫，不改任何策略、不下單。輸出 `work/crash-classification/results.json` 與 `tables.md`，
+整理後的報告在 `docs/reports/crash-classification.md`：
 
-`extended` 另外有 `retired`：最新日 K 比目標日舊 90 天以上的標的（下市、長期停牌），
-不會每天重抓，也不算失敗；恢復交易時由 `history_fetch` 補回。
+```powershell
+.venv\Scripts\python.exe -m bot.crash_classify --root C:\skymiku\stock
+```
+
+**現價查詢**（`bot.quotes`）是各處查現價共用的一層：依用途分三級（`live` 5 秒、`watch` 60 秒、`browse` 5 分鐘內不重查），
+所有行程共用 `data/quotes/cache.json`，對證交所 MIS 自我節流（一次最多 50 檔、兩次請求至少隔 2 秒，失敗退避 30～600 秒）。
+後備順序是 MIS → 富果（有 `FUGLE_API_KEY` 才用）→ 資料庫最近一個交易日的收盤價。每筆報價帶來源、報價時間、年齡與品質：
+`live`（盤中、夠新）、`indicative`（試撮時段，不是成交價）、`delayed`（盤中但超過 5 分鐘）、`close`（收盤後或後備的收盤價）、`none`。
+儀表板「今日當沖即時追蹤」的「報價狀態」欄就是這個品質（試撮／過期／收盤價／無報價／中間價）。只讀公開資料，不登入券商。
+設計緣由見 [quote-strategy.md](quote-strategy.md)。手動查：
+
+```powershell
+.venv\Scripts\python.exe -m bot.quotes --root C:\skymiku\stock 2330 1514
+.venv\Scripts\python.exe -m bot.quotes --root C:\skymiku\stock --tier live --check 2330
+```
+
+`--odd-lot` 查盤中零股的報價，`--no-fallback` 只用 MIS，`--check` 同時查富果並列出兩個來源的價差。
+
+**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
+隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次。
+每日研究跑完會送一則進度摘要（`bot.research_notify`：完成幾檔、待完成、原因，不含買賣建議），分「模型無法使用／部分完成／全部完成」三級，
+每級一天最多一則，而且只在比上一則更好時才送；結果在 `data\daily_research\<日期>\notify.json`，兩個頻道都沒送出時不記錄、下次再試。
+不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
 
 ---
 
@@ -612,11 +642,11 @@ log/
 | `全出場: 2330 2 張 (市價 IOC)` | 收盤清倉 |
 | `[虛擬買入] 2330 600.00 x 1` | watch/report 模式產生 `would-buy` 訊號 |
 | `[虛擬賣出] 2330 610.00 x 1` | watch/report 模式產生 `would-sell` 訊號 |
-
-> **持倉用詞**：策略 log 用「部位」；券商 API 用「庫存」；`PositionInfo` 稱「持倉」；投組分析用「持股」。對照見 [glossary.md](glossary.md)。
 | `嘗試重連 (1/10)` | 行情斷線，開始重連 |
 | `重連成功!` | 重連成功 |
 | `已達重連上限` | 重連失敗，需人工處理 |
+
+> **持倉用詞**：策略 log 用「部位」；券商 API 用「庫存」；`PositionInfo` 稱「持倉」；投組分析用「持股」。對照見 [glossary.md](glossary.md)。
 
 ### 過濾特定 log
 
