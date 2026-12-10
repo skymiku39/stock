@@ -98,3 +98,67 @@ def code_identity(root):
         head = None
     return {'git_head': head, 'source_sha256': hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest(),
             'files': digests}
+
+
+def git_head(root):
+    """目前簽出的 commit；不是 git 目錄或 git 不可用時回傳 None。"""
+    try:
+        return subprocess.check_output(
+            ['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True, timeout=5,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# 排程器程序自己載入、啟動後不會重新讀取的程式；其餘模組由每個子工作各自載入新版。
+SCHEDULER_PROCESS_FILES = ('src/bot/scheduler.py', 'src/bot/config.py', 'src/bot/job_process.py',
+                           'src/bot/runtime_state.py', 'src/bot/model_recovery.py', 'src/bot/watch_control.py')
+
+
+def scheduler_restart_reasons(root, status=None):
+    """常駐排程器啟動後，有哪些變更要重啟才生效（唯讀；查不出來的項目略過）。
+
+    子工作每次都另開程序，會讀到新的 .env 與新程式；排程器自己的工作清單、間隔、時間窗、
+    逾時與重試設定只在啟動時讀一次。舊版排程器的狀態檔沒有啟動時間，這時改用看門狗
+    記錄的程序建立時間（pid 要相同）。
+    """
+    root = Path(root)
+    status = read_json(root / 'data/scheduler_status.json') if status is None else status
+    if not isinstance(status, dict) or status.get('state') == 'stopped' or status.get('run_once'):
+        return []
+
+    def number(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    config = status.get('config') if isinstance(status.get('config'), dict) else {}
+    started = number(config.get('started_epoch'))
+    if not started:
+        services = read_json(root / 'data/watchdog_status.json').get('services')
+        observed = (services.get('scheduler') or {}).get('observation') if isinstance(services, dict) else None
+        if isinstance(observed, dict) and number(observed.get('pid')) == number(status.get('pid')) != 0:
+            started = number(observed.get('created_epoch'))
+    reasons = []
+    try:
+        env_mtime = (root / '.env').stat().st_mtime
+    except OSError:
+        env_mtime = 0.0
+    if started and env_mtime > started + 1:
+        reasons.append('.env 在排程器啟動後修改過（工作清單、間隔、時間窗、逾時與重試設定仍是啟動時的值）')
+    runtime = status.get('runtime') if isinstance(status.get('runtime'), dict) else {}
+    files = runtime.get('files') if isinstance(runtime.get('files'), dict) else {}
+    changed = []
+    for name in SCHEDULER_PROCESS_FILES:
+        if name not in files:
+            continue
+        try:
+            digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+        except OSError:
+            digest = None
+        if files[name] != digest:
+            changed.append(name.rsplit('/', 1)[-1])
+    if changed:
+        reasons.append('排程器自己的程式在啟動後有變更：' + '、'.join(changed))
+    return reasons

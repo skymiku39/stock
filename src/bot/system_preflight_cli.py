@@ -29,6 +29,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
+    if not args.skip_audit:
+        # 稽核期間沒有其他輸出；先說一聲，才不會被當成卡住。寫到 stderr，--json 的輸出不受影響。
+        print("完整資料稽核進行中：要逐檔核對 raw hash，資料多時要好幾分鐘，期間不會有輸出；"
+              "只想快速檢查請加 --skip-audit。", file=sys.stderr, flush=True)
     # Optional dashboard/market packages can log deprecation notices while
     # being imported.  Keep --json a strict JSON stream for CI and schedulers.
     with contextlib.ExitStack() as stack:

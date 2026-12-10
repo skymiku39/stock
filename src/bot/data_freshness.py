@@ -104,11 +104,18 @@ def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
         if idle is not None and idle > RETIRED_JOB_DAYS * 24:
             retired.append(name)
             continue
+        reason = str(job.get("error") or "").strip()
         problems.append(f"{name}：{state}（最後成功 {job.get('last_success_at') or '無紀錄'}；"
-                        f"下次重試 {job.get('next_retry_at') or '未排定'}）")
+                        f"下次重試 {job.get('next_retry_at') or '未排定'}"
+                        + (f"；原因 {reason[:160]}" if reason else "") + "）")
     out.append(_check("排程工作", WARN if problems else OK,
                       ("；".join(problems) if problems else "執行中的工作上次都成功")
                       + (f"（{RETIRED_JOB_DAYS} 天以上沒有執行、視為已停用：{'、'.join(retired)}）" if retired else "")))
+    # 排程器的設定與工作清單只在啟動時讀一次；之後改了 .env 或排程器程式，要重啟才生效。
+    from bot.runtime_state import scheduler_restart_reasons
+    reasons = scheduler_restart_reasons(root, status)
+    if reasons:
+        out.append(_check("排程器需要重啟", WARN, "；".join(reasons) + "。重啟排程器後才會生效"))
     return out
 
 
