@@ -438,7 +438,12 @@ def _write_daily_summary(root, state):
              f"資料摘要：{state.get('completed', 0)} / {state.get('requested', 0)}；"
              f"排除 {len(state.get('excluded', []))}，待完成 {len(state.get('pending', []))}。",
              f"研究條件齊備：{state.get('research_completed', 0)} / {state.get('requested', 0)}；"
-             f"不同資料組：{state.get('unique_input_sets', 0)}。", _llm_usage_line(root, date), "",
+             f"不同資料組：{state.get('unique_input_sets', 0)}。"]
+    capped = state.get("rejected_capped") or []
+    if capped:
+        lines.append(f"{len(capped)} 檔當天拒收已達上限（停到隔天或資料更新，不再送模型）："
+                     + "、".join(str(t) for t in capped[:20]) + ("…" if len(capped) > 20 else ""))
+    lines += [_llm_usage_line(root, date), "",
              f"新聞：{news.get('status', 'pending')}；本次快取 {news.get('cached_count', 0)} 則，"
              f"今天發布 {news.get('today_count', 0)} 則。"]
     for item in news.get("headlines", []):

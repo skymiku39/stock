@@ -38,6 +38,10 @@ def summary_text(state: dict) -> str:
              f"排除 {len(state.get('excluded') or [])} 檔；待完成 {len(pending)} 檔。"]
     if pending and kind != "blocked":
         lines.append("待完成：" + "、".join(str(t) for t in pending[:8]) + ("…" if len(pending) > 8 else ""))
+    capped = state.get("rejected_capped") or []
+    if capped:
+        lines.append(f"其中 {len(capped)} 檔當天拒收已達上限，停到隔天：" + "、".join(str(t) for t in capped[:8])
+                     + ("…" if len(capped) > 8 else ""))
     if state.get("error"):
         lines.append("原因：" + str(state["error"])[:200])
     gaps = [name for name, ok in (("資料收集", state.get("collection_complete")),

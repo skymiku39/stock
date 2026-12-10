@@ -116,3 +116,10 @@ def test_corrupt_notify_record_does_not_block_sending(tmp_path: Path):
     tg = Chan()
     assert rn.notify(tmp_path, _state(completed=3), telegram=tg, discord=Chan())["kind"] == "partial"
     assert len(tg.sent) == 1
+
+
+def test_text_lists_symbols_stopped_by_the_daily_rejection_limit():
+    text = rn.summary_text(_state(completed=8, pending=["A", "B"], rejected_capped=["A"]))
+    assert rn.kind_of(_state(completed=8, rejected_capped=["A"])) == "partial"
+    assert "其中 1 檔當天拒收已達上限，停到隔天：A" in text
+    assert "拒收已達上限" not in rn.summary_text(_state(completed=8, pending=["A"]))

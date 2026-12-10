@@ -226,3 +226,120 @@ def test_refused_or_truncated_batch_fails_alone_and_later_batches_still_run(tmp_
     assert not (out / 'reports/1101.json').exists() and not (out / 'reports/2330.json').exists()
     assert json.loads((out / 'reports/2454.json').read_text(encoding='utf-8'))['conclusions_verified'] is False
     assert [p['2454'] for p in progress] == ['pending', 'pending', 'completed']   # 每批結束回報一次
+
+
+def _rejection_fixture(tmp_path, monkeypatch, bad):
+    """三檔同一批；bad(標的, 第幾次呼叫) 為真時回錯的值（會被驗證拒收）。回傳 (每次送出的標的清單, 參數, 輸出目錄)。"""
+    from bot import config, llm_analyzer
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            {'公司代號': t, '營收': '100', '資料年月': '11509'} for t in ('1101', '2330', '2454')]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    monkeypatch.setattr(config, 'Settings', lambda **kw: SimpleNamespace(gemini_api_key='', gemini_model='test'))
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: SimpleNamespace(enabled=True))
+    calls = []
+
+    def generate(prompt, *, metadata, inputs_json, **kwargs):
+        batch = json.loads(inputs_json)
+        calls.append([i['ticker'] for i in batch])
+        with SourceRegistry(tmp_path) as registry:
+            run_id = 'cap-' + str(len(calls))
+            registry.db.conn.execute("INSERT INTO llm_runs(run_id,status,metadata_json) VALUES (?,'ok',?)",
+                                     (run_id, json.dumps(metadata)))
+            for eid in metadata['evidence_ids']:
+                registry.db.conn.execute('INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES (?,?)', (run_id, eid))
+            registry.db.conn.commit()
+        reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
+                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                                      'value': 'wrong' if bad(i['ticker'], len(calls)) else '100'}]} for i in batch]
+        return json.dumps({'reports': reports}), {}
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    out = tmp_path / 'output'
+    args = ['--root', str(tmp_path), '--tickers', '1101', '2330', '2454', '--output-dir', str(out), '--execute']
+    return calls, args, out
+
+
+def test_rejected_output_stops_for_the_day_after_the_limit_without_dragging_the_batch(tmp_path, monkeypatch, capsys):
+    from bot import verified_research_batch as batch
+    assert batch.REJECTED_OUTPUT_DAILY_LIMIT == 2
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330')
+    # 第一輪：整批送一次，立即重試只重送被拒收的那一檔；用完 2 次後回 3（不是 2，不再當成失敗重試）
+    assert main(args) == 3
+    assert calls == [['1101', '2330', '2454'], ['2330']]
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['1101']['status'] == results['2454']['status'] == 'completed'
+    assert results['2330']['status'] == 'rejected_output' and results['2330']['capped'] is True
+    assert results['2330']['rejected_today'] == 2
+    assert 'observation is not an exact source field' in results['2330']['reason']
+    assert '當天已拒收 2 次，停到隔天' in results['2330']['reason']
+    saved = json.loads((out / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
+    assert saved['date'] == batch.now_tw().date().isoformat() and list(saved['counts']) == ['2330']
+    assert [e['count'] for e in saved['counts']['2330'].values()] == [2]
+    capsys.readouterr()
+    # 之後的每一輪：剩下的只有已達上限的標的 → 不建立模型用戶端、不呼叫模型、結束碼 3、留一行日誌
+    monkeypatch.setattr('bot.llm_analyzer.GeminiClient',
+                        lambda **kw: pytest.fail('no model client when everything left is capped'))
+    for _ in range(2):
+        assert main(args) == 3
+    assert len(calls) == 2
+    assert 'Skip 2330: output rejected 2 times today' in capsys.readouterr().out
+    summary = json.loads((out / 'verification-summary.json').read_text(encoding='utf-8'))
+    assert not summary['complete'] and summary['counts'] == {'completed': 2, 'rejected_output': 1}
+    assert summary['results']['2330']['capped'] is True
+
+
+def test_rejected_output_count_restarts_on_new_input_and_on_the_next_day(tmp_path, monkeypatch):
+    from bot import verified_research_batch as batch
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330')
+    assert main(args) == 3 and main(args) == 3
+    assert sum('2330' in c for c in calls) == 2
+    # 資料更新：2330 多了一期 → 輸入指紋改變 → 重新計數，再送 2 次後又停
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            {'公司代號': '2330', '營收': '120', '資料年月': '11510'}]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    assert main(args) == 3 and main(args) == 3
+    assert sum('2330' in c for c in calls) == 4
+    path = out / batch.REJECTED_COUNTS_FILE
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    assert sorted(e['count'] for e in saved['counts']['2330'].values()) == [2, 2]   # 兩個指紋各自計數
+    # 隔天：計數檔是前一天的 → 重新計數
+    saved['date'] = '2000-01-01'
+    path.write_text(json.dumps(saved), encoding='utf-8')
+    assert main(args) == 3 and main(args) == 3
+    assert sum('2330' in c for c in calls) == 6
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    assert saved['date'] == batch.now_tw().date().isoformat()
+    assert [e['count'] for e in saved['counts']['2330'].values()] == [2]
+
+
+def test_one_rejection_below_the_limit_keeps_the_existing_retry(tmp_path, monkeypatch):
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2454' and n == 1)
+    assert main(args) == 3                                  # 第二次通過：報告齊全（研究條件不足所以是 3）
+    assert calls == [['1101', '2330', '2454'], ['2454']]
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'completed'}
+
+
+def test_damaged_rejection_counts_are_treated_as_zero_with_a_warning(tmp_path, monkeypatch, capsys):
+    from bot import verified_research_batch as batch
+    today = batch.now_tw().date().isoformat()
+    path = tmp_path / batch.REJECTED_COUNTS_FILE
+    for text in ('{not json', '[1, 2]', json.dumps({'date': today}),
+                 json.dumps({'date': today, 'counts': {'2330': {'fp': {'count': 'many'}}}}),
+                 json.dumps({'date': today, 'counts': {'2330': ['x']}})):
+        path.write_text(text, encoding='utf-8')
+        assert batch.load_rejected_counts(tmp_path, today) == {}
+        assert 'rejected-output counts restart from 0' in capsys.readouterr().out
+    path.write_text(json.dumps({'date': '2000-01-01', 'counts': 'old'}), encoding='utf-8')
+    assert batch.load_rejected_counts(tmp_path, today) == {}       # 別天的檔案不是損毀，不警告
+    assert capsys.readouterr().out == ''
+    # 整個流程：已達上限後計數檔壞掉 → 當成 0，再送 2 次後重新停住，檔案也重寫成可讀的
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330')
+    assert main(args) == 3 and len(calls) == 2
+    (out / batch.REJECTED_COUNTS_FILE).write_text('{broken', encoding='utf-8')
+    assert main(args) == 3 and main(args) == 3
+    assert calls[2:] == [['2330'], ['2330']]
+    assert 'rejected-output counts restart from 0' in capsys.readouterr().out
+    saved = json.loads((out / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
+    assert [e['count'] for e in saved['counts']['2330'].values()] == [2]

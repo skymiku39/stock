@@ -58,6 +58,8 @@ def _tally(state, tickers):
     state["completed"] = sum(v.get("status") == "completed" for v in results.values())
     state["excluded"] = [t for t, v in results.items() if v.get("status") == "excluded"]
     state["pending"] = [t for t in tickers if results.get(t, {}).get("status") != "completed"]
+    # 當天拒收已達上限、停到隔天的標的（仍算在 pending 裡，因為沒有產出；但不會再送模型）。
+    state["rejected_capped"] = [t for t in tickers if results.get(t, {}).get("capped")]
     state["research_completed"] = sum(bool(r.get("research_ready")) for r in results.values())
     state["research_pending"] = [t for t in tickers if not results.get(t, {}).get("research_ready")]
     state["unique_input_sets"] = len({r["input_fingerprint"] for r in results.values() if r.get("input_fingerprint")})
