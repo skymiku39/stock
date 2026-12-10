@@ -287,7 +287,13 @@ def test_smile_unsupported_symbol_raises_at_construction(tmp_path):
         setup(tmp_path, symbols=["00878"])
 
 
-@pytest.mark.parametrize("content", ["{broken", '{"0050": {"reference": 100}}'])
+@pytest.mark.parametrize("content", [
+    "{broken", '{"0050": {"reference": 100}}',
+    "",                                                      # 寫到一半當掉留下的空檔
+    '{"0050": {"reference": 100, "tiers_done": [0], "bottom_dates": [], "lots": [{"entry_price": 98',
+    "[]", "null", '{"0050": "x"}',                          # 合法 JSON 但不是狀態檔的形狀
+    '{"0050": {"reference": 100, "tiers_done": [], "bottom_dates": [], "lots": [{"price": 98}]}}',
+])
 def test_smile_corrupt_state_fails_closed(tmp_path, content):
     strategy, _ = setup(tmp_path)
     path = strategy._smile_state_path
@@ -296,6 +302,35 @@ def test_smile_corrupt_state_fails_closed(tmp_path, content):
     with pytest.raises(RuntimeError) as err:
         _strategy(strategy.settings, strategy.broker, tmp_path)
     assert str(path.resolve()) in str(err.value) and ".bak" in str(err.value)
+
+
+@pytest.mark.parametrize("lost", ["deleted", "emptied"])
+def test_smile_lost_state_with_open_position_refuses_to_start(tmp_path, lost):
+    """狀態檔不見或變成空的、但成交紀錄還有持倉：不能當成沒有部位重新開始買，啟動就要失敗。"""
+    strategy, api = setup(tmp_path)
+    tick(strategy, 100)
+    tick(strategy, 98)
+    assert strategy.positions["0050"].quantity == 10
+    if lost == "deleted":
+        strategy._smile_state_path.rename(strategy._smile_state_path.with_name("smile_state.lost"))
+    else:
+        strategy._smile_state_path.write_text("{}", encoding="utf-8")
+    restored = _strategy(strategy.settings, strategy.broker, tmp_path)
+    with pytest.raises(RuntimeError, match="do not reconcile"):
+        restored._run_startup_safety_and_restore()
+    assert len(api.trades) == 1
+
+
+def test_smile_unresolved_order_from_previous_run_refuses_to_start(tmp_path):
+    """上一次執行留下還沒成交也沒取消的委託：重啟後不知道它會不會成交，不能直接開始交易。"""
+    strategy, api = setup(tmp_path, auto_fill=False)
+    tick(strategy, 100)
+    tick(strategy, 98)
+    assert len(api.trades) == 1 and strategy._has_pending("0050")
+    restored = _strategy(strategy.settings, strategy.broker, tmp_path)
+    with pytest.raises(RuntimeError, match="Unresolved simulation orders"):
+        restored._run_startup_safety_and_restore()
+    assert len(api.trades) == 1
 
 
 def test_smile_state_save_keeps_previous_backup(tmp_path):
@@ -498,6 +533,19 @@ def test_live_kill_switch_file_blocks_simulation_buy(tmp_path):
     tick(strategy, 100)
     tick(strategy, 98)
     assert strategy.risk.is_kill_switch_engaged()
+    assert api.trades == []
+
+
+def test_smile_tick_refuses_to_act_when_connected_api_is_not_simulation(tmp_path):
+    """連線中的 API 不是模擬（或設定被改成非模擬）：微笑策略每個 tick 都先檢查，不產生任何委託。"""
+    strategy, api = setup(tmp_path)
+    tick(strategy, 100)
+    with patch.object(type(api), "simulation", new=False):
+        with pytest.raises(RuntimeError, match="must be connected to simulation"):
+            tick(strategy, 98)
+    strategy.settings.simulation = False
+    with pytest.raises(RuntimeError, match="must be connected to simulation"):
+        tick(strategy, 98)
     assert api.trades == []
 
 

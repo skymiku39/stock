@@ -16,6 +16,8 @@
   同期等權指數的回撤只對 60 檔名單有意義，低價股區段不列。
 - 營收年增率規則（revgrowth，#89）用自己的凍結名單（config/revenue_rule_universe.json），
   同樣不列 60 檔等權指數的回撤；名單快照不存在時這一區段略過。
+- 低價股與營收規則兩個區段略過或計算失敗時，原因寫在結果的 sections_skipped 與報告最後一節；
+  其他策略照常記帳。計算失敗時命令列回傳 1。
 """
 from __future__ import annotations
 
@@ -87,17 +89,16 @@ def _strategy_result(summary, params: dict, **extra) -> dict:
 def run_forward(root: Path, *, end: str = "") -> dict:
     from bot.backtest_universe import load_universe
     from bot.benchmark_index import index_max_drawdown_pct
-    from bot.stock_db import StockDB, default_db_path
     from bot.strategy_comparison import (EXECUTION, INITIAL_CASH, REFERENCE_ROUNDS, _smile_backtester,
                                          _swing_backtester)
     from bot.crash_ladder_strategy import _aggr_backtester, _crash_backtester
     from bot.selection_strategy import _c2_backtester
-    from bot.swing_backtest import load_histories, load_revenue
+    from bot.swing_backtest import load_histories, load_revenue, open_readonly_db
 
     root = Path(root)
     symbols = load_universe(root / "config" / "backtest_universe.json")
     end = end or now_tw().date().isoformat()
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)
     try:
         forward, forward_events = load_histories(db, symbols, start=FORWARD_START, end=end)
         warm, warm_events = load_histories(db, symbols, start=SWING_WARMUP_START, end=end)
@@ -136,9 +137,34 @@ def run_forward(root: Path, *, end: str = "") -> dict:
                                     _aggr_backtester(FROZEN["crash_aggr"]).run_histories(
                                         warm, trade_start=FORWARD_START, ex_rights=warm_events),
                                     FROZEN["crash_aggr"]))
-    result["strategies"].update(_lowprice_results(root, end))
-    result["strategies"].update(_revenue_results(root, end))
+    # 名單或價格來源和 60 檔不同的區段：沒有資料就略過並寫明原因；算到一半出錯也只影響該區段，
+    # 其他策略照常記帳（原因寫進報告，命令列回傳 1）。
+    skipped = {}
+    for key, build in (("lowprice", _lowprice_results), ("revgrowth", _revenue_results)):
+        try:
+            part = build(root, end)
+            reason = "" if part else _skip_reason(key, root)
+        except Exception as exc:
+            part, reason = {}, f"{FAILED_PREFIX}（{type(exc).__name__}: {exc}）"
+        result["strategies"].update(part)
+        if reason:
+            skipped[key] = reason
+    if skipped:
+        result["sections_skipped"] = skipped
     return result
+
+
+FAILED_PREFIX = "計算失敗"
+
+
+def _skip_reason(key: str, root: Path) -> str:
+    if key == "lowprice":
+        from bot.lowprice_factor import CACHE_REL
+        return f"全市場日報快取（`{CACHE_REL}`）沒有 {FORWARD_START} 之後的資料"
+    from bot.revenue_rule import UNIVERSE_REL, load_symbols
+    if not load_symbols(root):
+        return f"名單快照 `{UNIVERSE_REL}` 不存在或是空的"
+    return f"名單內的標的沒有 {FORWARD_START} 之後的日 K"
 
 
 def _revenue_results(root: Path, end: str) -> dict:
@@ -210,6 +236,10 @@ def render(result: dict) -> str:
             lines.append("")
     if not result["strategies"]:
         lines.append("還沒有 FORWARD_START 之後的日 K。")
+    if result.get("sections_skipped"):
+        lines += ["## 這次沒有算的區段", ""]
+        lines += [f"- {LABELS.get(key, key)}：{reason}" for key, reason in result["sections_skipped"].items()]
+        lines.append("")
     lines += ["## 怎麼讀", "",
               "- 這是樣本外的實際走法，不是調參數的依據；看到結果後改參數，這段就不再是樣本外。",
               "- 輪數少的時候每輪期望值與勝率沒有意義，先看有沒有照規則進出場、有沒有異常。",
@@ -249,7 +279,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     result = update(args.root.resolve(), force=args.force, end=args.end)
     print(render(result))
-    return 0
+    failed = [k for k, reason in (result.get("sections_skipped") or {}).items() if reason.startswith(FAILED_PREFIX)]
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

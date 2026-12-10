@@ -42,7 +42,11 @@ def load_ex_rights(db: StockDB, symbols: Sequence[str], *, start: str = "", end:
     for sym in sorted(set(symbols)):
         try:
             rows = load_events(db, sym, start=start, end=end)
-        except sqlite3.Error:
+        except sqlite3.OperationalError as exc:
+            # 只有「資料表不存在」才當成沒有事件；資料庫鎖住、損毀等錯誤要讓它失敗，
+            # 否則回測會在沒有除權息調整的情況下照跑，數字錯了也看不出來。
+            if "no such table" not in str(exc).lower():
+                raise
             return {}
         if rows:
             out[sym] = rows

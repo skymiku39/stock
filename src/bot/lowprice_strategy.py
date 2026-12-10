@@ -132,12 +132,11 @@ def load(root: Path, *, start: str = DATA_START, end: str = "") -> dict:
     """讀快取與資料庫 → 回測需要的全部資料（只含期間內曾經在名單內的股票）。"""
     from bot.ex_rights import cash_dividend_years
     from bot.smile_curve_backtest import load_ex_rights
-    from bot.stock_db import StockDB, default_db_path
-    from bot.swing_backtest import load_revenue
+    from bot.swing_backtest import load_revenue, open_readonly_db
     end = end or dt.date.today().isoformat()
     calendar, bars, markers, volumes = read_cache(root, start, end)
     ok = make_eligible(calendar, volumes)
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)
     try:
         events = load_ex_rights(db, sorted(bars))
         members: Dict[str, set] = {d: set() for d in calendar}
@@ -362,7 +361,7 @@ def render(result: dict) -> str:
              "（以前一日收盤強制平倉），後一段重新暖機 250 根才能進場。跳空在 10.5% 以內的斷點照一般漲跌處理，"
              "持有中遇到時損益會略失真。",
              "- 已下市的公司：下市前都在快取裡，下市後以資料中斷平倉；評估期間之前就下市的公司不在名單裡。", ""]
-    lines += notes_block(result)
+    lines += notes_block(result, own_index="低價股名單的等權指數（每天取前一日在名單內的股票）")
     lines += ["## 參數決定段", "", "| 持有期限 | ATR 倍數 | 輪數 | 每輪期望值 | 年化 | 最大回撤 | 選定 |", "|---|---|---|---|---|---|---|"]
     for c in result["combos"]:
         m = c["train"]

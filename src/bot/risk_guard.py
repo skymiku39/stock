@@ -57,6 +57,7 @@ EntryKind = Literal["enter", "reenter", "rebuy"]
 from bot.models import QtyUnit, qty_multiplier
 from bot.trade_cost import buy_cash_required, max_affordable_qty, sell_cash_received
 
+from bot.runtime_state import atomic_text
 from bot.utils import get_logger, now_tw
 
 
@@ -183,18 +184,30 @@ class RiskGuard:
                 position_shares={k: int(v) for k, v in data.get("position_shares", {}).items()},
             )
         except Exception as e:
-            self.logger.warning("讀取風控狀態失敗，重設今日狀態: %s", e)
-            return DailyState(date=today_iso)
+            # 今日狀態檔存在卻讀不出來（損毀、只寫了一半）：今天已下幾單、已實現虧損多少都不知道，
+            # 當成全新的一天會讓每日下單上限與虧損熔斷失效。拉起 Kill Switch 擋新進場（出場不受影響），
+            # 由人確認後再解除；原檔另存一份 .corrupt 供查。
+            self.logger.error(
+                "讀取風控狀態失敗（%s），已拉起 Kill Switch，確認今日委託與損益後再解除: %s", p, e)
+            try:
+                p.with_name(p.name + ".corrupt").write_bytes(p.read_bytes())
+            except OSError:
+                self.logger.warning("無法另存損毀的風控狀態檔", exc_info=True)
+            try:
+                # 旗標檔也寫一份，系統匣與戰情室才看得到（它們只看檔案）。
+                self.kill_switch_path.write_text(
+                    f"engaged_at={now_tw().isoformat()}\nreason=risk_state_unreadable\n", encoding="utf-8")
+            except OSError:
+                self.logger.warning("無法寫入 Kill Switch 旗標檔", exc_info=True)
+            return DailyState(date=today_iso, kill_switch_engaged=True)
 
     def _persist(self) -> None:
         p = self._state_path()
         try:
             self.state.fund_used = self._fund_used
             self.state.open_positions = self._open_positions
-            p.write_text(
-                json.dumps(asdict(self.state), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            # 先寫暫存檔再換名：寫到一半當掉也不會留下半個狀態檔。
+            atomic_text(p, json.dumps(asdict(self.state), ensure_ascii=False, indent=2))
         except Exception:
             self.logger.exception("寫入風控狀態失敗")
 
