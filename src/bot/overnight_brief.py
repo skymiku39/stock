@@ -318,6 +318,9 @@ def _pct(row: dict) -> str:
     return f"{row['pct_change']:+.2f}%"
 
 
+REMOTE_CHANNELS = ("telegram", "discord")
+
+
 def notification_text(brief: dict) -> str:
     """第一行標題，其餘為內文。"""
     lines = [f"美股隔夜重點（{brief['date'][5:]}）"]
@@ -480,6 +483,9 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
         "warnings": warnings,
         "notified_at": str(existing.get("notified_at") or ""),
         "summary_notified_at": str(existing.get("summary_notified_at") or ""),
+        # 各頻道送出的結果（ok／failed／skipped）；notified_at 只代表「至少一個頻道送出」
+        "notify_results": dict(existing.get("notify_results") or {}),
+        "summary_notify_results": dict(existing.get("summary_notify_results") or {}),
     }
     previous = existing.get("summary")
     if isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points"):
@@ -498,10 +504,14 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     # 早上那則送出時還沒有摘要、之後才產生：補送一則只有摘要的
     followup = (notify and not first_notice and bool(brief["notified_at"]) and has_summary
                 and not brief["summary_notified_at"])
-    if first_notice or followup:
+    # 早上那則已經送出，但 Telegram 或 Discord 當時失敗：之後的時段只補送失敗的頻道
+    retry = ([] if first_notice or followup or not notify or not brief["notified_at"]
+             else [c for c in REMOTE_CHANNELS if brief["notify_results"].get(c) == "failed"])
+    if first_notice or followup or retry:
         text = notification_text(brief)
         long_text = rich.detail_text(brief, followup=followup)
-        sent = False
+        results = brief["summary_notify_results"] if followup else brief["notify_results"]
+        wanted = set(retry) if retry else set(REMOTE_CHANNELS)
         if first_notice:
             try:  # 本機通知
                 if notifier is None:
@@ -509,35 +519,44 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                     from bot.local_notify import LocalNotifier
                     notifier = LocalNotifier(Settings().local_notify_enabled)
                 notifier.send(text)
-                sent = True
+                results["local"] = "ok"
             except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗
-                pass
-        try:  # Telegram：與本機通知互不影響；沒設定就略過
-            if telegram_notifier is None and default_telegram:
-                from bot.config import Settings
-                from bot.notifier import TelegramNotifier
-                s = Settings()
-                telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
-            if telegram_notifier is not None and telegram_notifier.enabled:
-                if telegram_notifier.send_plain(long_text):
-                    sent = True
-        except Exception:  # noqa: BLE001
-            pass
-        try:  # Discord 私訊：同樣互不影響；沒設定就略過
-            if discord_notifier is None and default_telegram:
-                from bot.config import Settings
-                from bot.discord_notify import DiscordNotifier
-                s = Settings()
-                discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
-            if discord_notifier is not None and discord_notifier.enabled:
-                if _send_discord(discord_notifier, brief, long_text, out_dir, followup=followup):
-                    sent = True
-        except Exception:  # noqa: BLE001
-            pass
-        if sent:
+                results["local"] = "failed"
+        if "telegram" in wanted:
+            try:  # Telegram：與本機通知互不影響；沒設定就略過
+                if telegram_notifier is None and default_telegram:
+                    from bot.config import Settings
+                    from bot.notifier import TelegramNotifier
+                    s = Settings()
+                    telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
+                if telegram_notifier is not None and telegram_notifier.enabled:
+                    results["telegram"] = "ok" if telegram_notifier.send_plain(long_text) else "failed"
+                else:
+                    results["telegram"] = "skipped"
+            except Exception:  # noqa: BLE001
+                results["telegram"] = "failed"
+        if "discord" in wanted:
+            try:  # Discord 私訊：同樣互不影響；沒設定就略過
+                if discord_notifier is None and default_telegram:
+                    from bot.config import Settings
+                    from bot.discord_notify import DiscordNotifier
+                    s = Settings()
+                    discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
+                if discord_notifier is not None and discord_notifier.enabled:
+                    ok = _send_discord(discord_notifier, brief, long_text, out_dir, followup=followup)
+                    results["discord"] = "ok" if ok else "failed"
+                else:
+                    results["discord"] = "skipped"
+            except Exception:  # noqa: BLE001
+                results["discord"] = "failed"
+        failed = [c for c in ("local", *REMOTE_CHANNELS) if c in wanted | {"local"} and results.get(c) == "failed"]
+        if failed:  # 原本失敗完全沒有紀錄，事後查不出哪個頻道沒送到
+            get_logger("overnight_brief", log_dir=root / "log").warning(
+                "隔夜重點通知沒送出的頻道：%s（Telegram、Discord 會在下一個時段補送）", "、".join(failed))
+        if any(results.get(c) == "ok" for c in ("local", *REMOTE_CHANNELS)):
             if first_notice:
                 brief["notified_at"] = at
-            if has_summary:
+            if has_summary and not retry:
                 brief["summary_notified_at"] = at
 
     atomic_json(out_dir / f"{day}.json", brief)
@@ -612,6 +631,7 @@ def main(argv=None) -> int:
         "summary": brief["summary"]["status"], "summary_note": brief["summary"].get("note", ""),
         "warnings": brief["warnings"],
         "notified_at": brief["notified_at"],
+        "notify_results": brief.get("notify_results", {}),
     }, ensure_ascii=False))
     return 0
 

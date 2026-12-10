@@ -640,3 +640,29 @@ def test_summary_in_first_notice_needs_no_followup(tmp_path):
     assert brief["summary_notified_at"] == brief["generated_at"]
     _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, discord_notifier=dc)
     assert len(dc.embeds) == 1
+
+
+def test_notify_results_are_recorded_per_channel(tmp_path):
+    n, tg, dc = FakeNotifier(), FakeTelegram(ok=False), FakeTelegram(enabled=False)
+    brief = _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=tg, discord_notifier=dc)
+    assert brief["notify_results"] == {"local": "ok", "telegram": "failed", "discord": "skipped"}
+    assert brief["notified_at"] == brief["generated_at"]          # 至少一個頻道送出就算通知過
+    saved = json.loads((tmp_path / "data" / "overnight_brief" / "latest.json").read_text(encoding="utf-8"))
+    assert saved["notify_results"]["telegram"] == "failed"
+
+
+def test_failed_remote_channel_is_retried_once_in_a_later_slot(tmp_path):
+    n, dc = FakeNotifier(), FakeTelegram()
+    _brief(tmp_path, _t(24, 8), notifier=n, telegram_notifier=FakeTelegram(boom=True), discord_notifier=dc)
+    assert len(n.sent) == 1 and len(dc.sent) == 1
+    tg = FakeTelegram()
+    brief = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=tg, discord_notifier=dc)
+    assert len(tg.sent) == 1 and tg.sent[0].startswith("美股隔夜重點")     # 只補送早上失敗的 Telegram
+    assert len(n.sent) == 1 and len(dc.sent) == 1                          # 本機與 Discord 不重送
+    assert brief["notify_results"] == {"local": "ok", "telegram": "ok", "discord": "ok"}
+    _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg, discord_notifier=dc)
+    assert len(tg.sent) == 1                                               # 補送成功後不再送
+    _brief(tmp_path / "quiet", _t(24, 8), notifier=n, telegram_notifier=FakeTelegram(ok=False), notify=True)
+    again = FakeTelegram()
+    _brief(tmp_path / "quiet", _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=again, notify=False)
+    assert again.sent == []                                                # --no-notify 時不補送

@@ -98,9 +98,15 @@ class DiscordNotifier:
                 url = f"{API_BASE}/channels/{channel}/messages"
                 if image:
                     payload["attachments"] = [{"id": 0, "filename": image_name}]
-                    return self._post(url, payload, files={
+                    sent = self._post(url, payload, files={
                         "files[0]": (image_name, image, "image/png")}) is not None
-                return self._post(url, payload) is not None
+                else:
+                    sent = self._post(url, payload) is not None
+            if sent:
+                # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
+                self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
+                                 str(embed.get("title") or "")[:60])
+            return sent
         except Exception:  # noqa: BLE001 - 例外內容可能含標頭，不記
             self.logger.warning("Discord 發送例外")
             return False
