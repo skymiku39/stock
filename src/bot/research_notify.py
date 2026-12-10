@@ -1,0 +1,97 @@
+"""每日研究跑完後，送一則精簡摘要到 Telegram 與 Discord（#83）。
+
+只報進度與缺口，不含買賣建議。同一天的通知分三級：模型被擋（完全沒有新產出）、部分完成、全部完成；
+每一級一天最多送一次，而且只在比上一則「更好」時才送，所以重跑不會洗版。
+各頻道的結果寫在 data/daily_research/<日期>/notify.json；兩個頻道都沒送出時不記錄，下次再試。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+
+from bot.runtime_state import read_json
+from bot.verified_research_batch import write_json
+from bot.utils import get_logger, now_tw
+
+RANK = {"blocked": 0, "partial": 1, "complete": 2}
+CHANNELS = ("telegram", "discord")
+_LABEL = {"blocked": "模型無法使用，今天還沒有研究產出", "partial": "部分完成", "complete": "全部完成"}
+
+
+def kind_of(state: dict) -> str:
+    if state.get("complete"):
+        return "complete"
+    if state.get("model_blocked") and not state.get("completed"):
+        return "blocked"
+    return "partial"
+
+
+def summary_text(state: dict) -> str:
+    kind = kind_of(state)
+    requested = int(state.get("requested") or 0)
+    pending = state.get("pending") or []
+    lines = [f"每日研究｜{state.get('date', '')}｜{_LABEL[kind]}",
+             f"完成 {int(state.get('completed') or 0)} / {requested} 檔；"
+             f"研究條件齊備 {int(state.get('research_completed') or 0)} 檔；"
+             f"排除 {len(state.get('excluded') or [])} 檔；待完成 {len(pending)} 檔。"]
+    if pending and kind != "blocked":
+        lines.append("待完成：" + "、".join(str(t) for t in pending[:8]) + ("…" if len(pending) > 8 else ""))
+    if state.get("error"):
+        lines.append("原因：" + str(state["error"])[:200])
+    gaps = [name for name, ok in (("資料收集", state.get("collection_complete")),
+                                  ("官方財務", state.get("official_complete")),
+                                  ("當日輸入", (state.get("daily_inputs") or {}).get("complete")))
+            if ok is False]
+    if gaps:
+        lines.append("資料缺口：" + "、".join(gaps))
+    lines.append("明細在儀表板與 data/daily_research/" + str(state.get("date", "")) + "/summary.txt。這是進度通知，不是買賣建議。")
+    return "\n".join(lines)
+
+
+def should_send(previous: dict, state: dict) -> bool:
+    if previous.get("date") != state.get("date") or previous.get("kind") not in RANK:
+        return True
+    return RANK[kind_of(state)] > RANK[previous["kind"]]
+
+
+def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None,
+           settings: Any = None) -> Optional[dict]:
+    """回傳這次的通知紀錄；不需要送時回 None。不拋例外。"""
+    try:
+        if not state.get("date"):
+            return None
+        path = Path(root) / "data/daily_research" / str(state["date"]) / "notify.json"
+        if not should_send(read_json(path, {}), state):
+            return None
+        if telegram is None or discord is None:
+            if settings is None:
+                from bot.config import Settings
+                settings = Settings()
+            if telegram is None:
+                from bot.notifier import TelegramNotifier
+                telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
+            if discord is None:
+                from bot.discord_notify import DiscordNotifier
+                discord = DiscordNotifier(settings.discord_bot_token, settings.discord_user_id)
+        text = summary_text(state)
+        results = {}
+        for name, channel in zip(CHANNELS, (telegram, discord)):
+            try:
+                if not getattr(channel, "enabled", False):
+                    results[name] = "skipped"
+                else:
+                    results[name] = "ok" if channel.send_plain(text) else "failed"
+            except Exception:  # noqa: BLE001 - 一個頻道失敗不影響另一個
+                results[name] = "failed"
+        record = {"date": state["date"], "kind": kind_of(state), "completed": int(state.get("completed") or 0),
+                  "results": results, "sent_at": now_tw().isoformat()}
+        failed = [n for n in CHANNELS if results[n] == "failed"]
+        if failed:
+            get_logger("research_notify", log_dir=Path(root) / "log").warning(
+                "每日研究摘要沒送出的頻道：%s", "、".join(failed))
+        if "ok" in results.values():
+            write_json(path, record)
+        return record
+    except Exception:  # noqa: BLE001 - 通知失敗不能讓研究工作失敗
+        get_logger("research_notify", log_dir=Path(root) / "log").exception("每日研究摘要通知失敗")
+        return None

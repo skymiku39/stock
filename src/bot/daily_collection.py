@@ -286,8 +286,20 @@ def collect_trading_alerts(root):
     return collect_daily(root)
 
 
+def collect_odd_lot(root):
+    """盤中零股每日行情（#70）：最近 7 天裡還沒收到的交易日；當天 15:00 後才收。"""
+    from bot.odd_lot import collect_daily
+    return collect_daily(root)
+
+
+def collect_balance_sheet(root):
+    """季報的資產負債表與現金流量（#69）：最新已知的一季；資料庫已有就不連線。"""
+    from bot.balance_sheet import collect_latest
+    return collect_latest(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding", "trading_alerts")
+ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet")
 
 
 def collect_daily_inputs(root, settings, *, force=False):
