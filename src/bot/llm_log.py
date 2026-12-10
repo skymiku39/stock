@@ -403,6 +403,86 @@ def _persist_research_llm_run(
 
 
 # ----------------------------------------------------------------------
+# 每日用量（從 llm_runs.metadata_json 的 usage 加總）
+# ----------------------------------------------------------------------
+
+USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                    "cache_creation_input_tokens")
+
+
+def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
+    """加總某一天（台灣時間 ``YYYY-MM-DD``）實際送出的模型呼叫次數與 token。
+
+    只讀資料庫，不建立資料表；資料庫不存在或還沒有 ``llm_runs`` 時回 0。被熔斷擋下
+    （deferred）的呼叫沒有執行紀錄，所以不計入。``calls_without_usage`` 是提供者沒有
+    回報用量的呼叫數（Codex、閘道，或 API 在產生內容前就失敗），這些不在 token 加總裡。
+    """
+    import sqlite3
+
+    totals: Dict[str, Any] = {"date": date, "calls": 0, "ok": 0, "failed": 0,
+                              "calls_without_usage": 0, "truncated": 0,
+                              **{key: 0 for key in USAGE_TOKEN_KEYS}, "by_task": {}}
+    path = Path(root) / "data" / "stock.db"
+    if not path.exists():
+        return totals
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        rows = con.execute(
+            "SELECT task_type, status, metadata_json FROM llm_runs "
+            "WHERE run_id LIKE 'llm:%' AND started_at >= ? AND started_at < ?",
+            (date, date + "U")).fetchall()   # ISO 時間字串的第 11 個字元是 'T'，'U' 剛好在它之後
+    except sqlite3.OperationalError:
+        return totals
+    finally:
+        con.close()
+    for task, status, raw in rows:
+        try:
+            usage = json.loads(raw or "{}").get("usage")
+        except (TypeError, ValueError):
+            usage = None
+        usage = usage if isinstance(usage, dict) else {}
+        bucket = totals["by_task"].setdefault(
+            str(task or "unknown"), {"calls": 0, "input_tokens": 0, "output_tokens": 0})
+        totals["calls"] += 1
+        bucket["calls"] += 1
+        totals["ok" if status == "ok" else "failed"] += 1
+        counted = False
+        for key in USAGE_TOKEN_KEYS:
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                totals[key] += value
+                counted = True
+                if key in bucket:
+                    bucket[key] += value
+        if not counted:
+            totals["calls_without_usage"] += 1
+        if usage.get("truncated"):
+            totals["truncated"] += 1
+    return totals
+
+
+def format_usage(usage: Dict[str, Any]) -> str:
+    """把 ``usage_for_date`` 的結果寫成每日摘要用的一行。"""
+    calls = int(usage.get("calls") or 0)
+    if not calls:
+        return "模型用量：當天還沒有模型呼叫紀錄。"
+    line = f"模型用量：當天 {calls} 次呼叫（成功 {usage.get('ok', 0)}、失敗 {usage.get('failed', 0)}）；"
+    if int(usage.get("calls_without_usage") or 0) >= calls:
+        return line + "都沒有用量紀錄（提供者沒有回報，或是開始記錄用量之前的呼叫）。"
+    line += f"輸入 {usage.get('input_tokens', 0):,}、輸出 {usage.get('output_tokens', 0):,} tokens"
+    cached = int(usage.get("cache_read_input_tokens") or 0)
+    written = int(usage.get("cache_creation_input_tokens") or 0)
+    if cached or written:
+        line += f"（另有快取讀取 {cached:,}、快取寫入 {written:,}）"
+    line += "。"
+    if usage.get("calls_without_usage"):
+        line += f"其中 {usage['calls_without_usage']} 次沒有用量紀錄，不在加總內。"
+    if usage.get("truncated"):
+        line += f"{usage['truncated']} 次輸出被 max_tokens 截斷。"
+    return line
+
+
+# ----------------------------------------------------------------------
 # Singleton
 # ----------------------------------------------------------------------
 
@@ -432,4 +512,5 @@ def get_call_logger(
     return _logger_instance
 
 
-__all__ = ["LlmCallLogger", "LlmCallRecord", "analysis_record_id", "research_run_id", "get_call_logger"]
+__all__ = ["LlmCallLogger", "LlmCallRecord", "analysis_record_id", "research_run_id", "get_call_logger",
+           "usage_for_date", "format_usage"]

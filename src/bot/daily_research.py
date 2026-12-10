@@ -52,6 +52,26 @@ def refresh_official(root):
     return errors
 
 
+def _tally(state, tickers):
+    """由 state["results"] 重算各項計數；開始分析、每批結束、整輪結束都用同一套算法。"""
+    results = state["results"]
+    state["completed"] = sum(v.get("status") == "completed" for v in results.values())
+    state["excluded"] = [t for t, v in results.items() if v.get("status") == "excluded"]
+    state["pending"] = [t for t in tickers if results.get(t, {}).get("status") != "completed"]
+    state["research_completed"] = sum(bool(r.get("research_ready")) for r in results.values())
+    state["research_pending"] = [t for t in tickers if not results.get(t, {}).get("research_ready")]
+    state["unique_input_sets"] = len({r["input_fingerprint"] for r in results.values() if r.get("input_fingerprint")})
+
+
+def _llm_usage(root, date):
+    """當天的模型呼叫次數與 token 加總；讀不到時回報原因，不讓研究流程中斷。"""
+    from bot.llm_log import usage_for_date
+    try:
+        return usage_for_date(root, date)
+    except Exception as exc:
+        return {"date": date, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_daily(root, collect_only=False):
     from bot.data_pipeline import PipelineConfig, blocking_warnings, run_full_pipeline
     from bot.verified_research_batch import main as verified
@@ -141,9 +161,30 @@ def run_daily(root, collect_only=False):
     valid = [t for t in valid if t not in accepted]
     result = 0
     if valid:
-        result = verified(["--root", str(root), "--tickers", *valid,
-                           "--output-dir", str(out / "verified"),
-                           "--require-collected-today", "--execute"])
+        # 一輪可能跑兩小時：先把上一輪留下的「被擋」結果換成這一輪的實際狀態，
+        # 之後每批結束更新一次，status.json／summary.txt 才不會整輪都顯示舊數字。
+        from bot import verified_research_batch as batch_module
+        waiting = {t: {"status": "pending"} for t in valid}
+
+        def progress(batch_state=None):
+            done = (batch_state or {}).get("results", {})
+            state["results"] = {**accepted, **waiting, **done, **unsupported}
+            state["model_blocked"] = any(v.get("status") == "blocked" for v in state["results"].values())
+            _tally(state, tickers)
+            state["llm_usage"] = _llm_usage(root, date)
+            state["progress_at"] = now_tw().isoformat()
+            write_json(path, state)
+            write_daily_summary(root, state)
+
+        state["next_retry_epoch"] = 0
+        progress()
+        previous_hook, batch_module.on_batch = batch_module.on_batch, progress
+        try:
+            result = verified(["--root", str(root), "--tickers", *valid,
+                               "--output-dir", str(out / "verified"),
+                               "--require-collected-today", "--execute"])
+        finally:
+            batch_module.on_batch = previous_hook
     summary_path = out / "verified/verification-summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if valid and summary_path.exists() else {}
     state["results"] = {**accepted, **summary.get("results", {}), **unsupported}
@@ -160,12 +201,8 @@ def run_daily(root, collect_only=False):
             import datetime as dt
             retry = dt.datetime.fromtimestamp(state["next_retry_epoch"], now_tw().tzinfo)
             state["error"] += f"; retry after {retry.isoformat()}"
-    state["completed"] = sum(v.get("status") == "completed" for v in state["results"].values())
-    state["excluded"] = [t for t, v in state["results"].items() if v.get("status") == "excluded"]
-    state["pending"] = [t for t in tickers if state["results"].get(t, {}).get("status") != "completed"]
-    state["research_completed"] = sum(bool(r.get("research_ready")) for r in state["results"].values())
-    state["research_pending"] = [t for t in tickers if not state["results"].get(t, {}).get("research_ready")]
-    state["unique_input_sets"] = len({r["input_fingerprint"] for r in state["results"].values() if r.get("input_fingerprint")})
+    _tally(state, tickers)
+    state["llm_usage"] = _llm_usage(root, date)
     state["complete"] = now_tw().date().isoformat() == date and bool(tickers) and not state["research_pending"] and state.get("collection_complete", False) and state.get("official_complete", False) and state["daily_inputs"].get("complete", False)
     state["outcome"] = "complete" if state["complete"] else "blocked" if blocked else "partial"
     state.update(phase="complete" if state["complete"] else "partial", finished_at=now_tw().isoformat())

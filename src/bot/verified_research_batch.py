@@ -13,6 +13,11 @@ from bot.utils import now_tw
 from bot.research_symbols import sec_symbol, supported_ticker
 
 
+# 每批結束後呼叫 on_batch(state)。每日研究用它把進度寫回當天的 status.json；
+# 用模組屬性而不是 main() 的參數，命令列介面與既有呼叫端都不用改。
+on_batch = None
+
+
 def write_json(path, value):
     from bot.runtime_state import atomic_json
     atomic_json(path, value)
@@ -324,6 +329,11 @@ def _main(argv=None):
                 state['updated_at'] = now_tw().isoformat()
                 write_json(out / 'status.json', state)
                 break
+            # 拒答與截斷只影響這一批：標成失敗（下一輪重試），其餘批次照常進行。
+            if info.get('error_kind') == 'content':
+                raise ValueError(str(info.get('error') or 'model refused this batch'))
+            if info.get('truncated'):
+                raise ValueError('model output truncated at max_tokens; batch not parsed')
             parsed = extract_json(raw or '')
             reports = parsed.get('reports', []) if isinstance(parsed, dict) else []
             revalidate(root, batch)
@@ -347,6 +357,11 @@ def _main(argv=None):
                 state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc)}
         state['updated_at'] = now_tw().isoformat()
         write_json(out / 'status.json', state)
+        if on_batch is not None:
+            try:
+                on_batch(state)
+            except Exception as exc:  # 進度回報失敗不能中斷研究
+                print(f'progress hook failed: {exc}', flush=True)
         print(f'Batch {batch_id}: ' + str({i['ticker']: state['results'][i['ticker']]['status'] for i in batch}), flush=True)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)

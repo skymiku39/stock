@@ -528,6 +528,14 @@ def _catalyst_text(events: List[Dict[str, Any]]) -> str:
 # ----------------------------------------------------------------------
 
 
+def _model_failure(info: Dict[str, Any]) -> str:
+    """gemini_call 沒有回覆時的原因：被熔斷擋下、呼叫失敗，或回了空字串。"""
+    reason = str(info.get("error") or info.get("validation_error") or "").strip()
+    if info.get("deferred"):
+        return f"模型暫停中，這次沒有送出：{reason or '未知原因'}"
+    return reason or "回覆是空的"
+
+
 def run_next_day_watch(
     *,
     mode: str = "draft",
@@ -684,6 +692,7 @@ def run_next_day_watch(
             raw, _info = gemini_call(
                 "next_day_radar",
                 client=client,
+                root=root,
                 metadata={"task": "next_day_radar", "mode": mode, "target": target.isoformat()},
                 target_date=target.isoformat(),
                 mode=mode,
@@ -708,6 +717,11 @@ def run_next_day_watch(
                         len(report.carry_themes), len(report.event_focus),
                         len(report.strong_carry_llm), report.market_tone,
                     )
+                else:
+                    report.errors.append("next_day_radar: 模型回覆不是可解析的 JSON")
+            else:
+                # 模型被擋或呼叫失敗時不能當成「沒有題材」默默略過
+                report.errors.append(f"next_day_radar: 模型沒有回覆（{_model_failure(_info)}）")
         except Exception as e:
             log.exception("next_day_radar 失敗")
             report.errors.append(f"next_day_radar: {e}")
@@ -878,6 +892,7 @@ def run_next_day_watch(
             raw, info = gemini_call(
                 "next_day_brief",
                 client=client,
+                root=root,
                 metadata={"task": "next_day_brief", "mode": mode, "target": target.isoformat()},
                 target_date=target.isoformat(),
                 mode=mode,
@@ -890,6 +905,8 @@ def run_next_day_watch(
                 report.brief_md = raw
                 report.brief_prompt_id = info.get("prompt_id", "")
                 report.brief_prompt_version = info.get("prompt_version", "")
+            else:
+                report.errors.append(f"next_day_brief: 模型沒有回覆（{_model_failure(info)}）")
         except Exception as e:
             log.exception("next_day_brief 失敗")
             report.errors.append(f"next_day_brief: {e}")

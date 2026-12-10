@@ -10,6 +10,9 @@ from bot.runtime_state import FileLock, atomic_json, read_json
 
 def error_kind(error):
     value = str(error).lower()
+    # 拒答是針對這一則輸入的結果，服務本身正常；不能當成提供者故障把所有模型工作擋掉。
+    if value.startswith('refusal'):
+        return 'content'
     if any(s in value for s in ('usage limit', 'quota', 'rate limit', 'rate_limit', 'credits depleted')):
         return 'quota'
     if any(s in value for s in ('unauthorized', 'authentication', 'not logged', 'token expired', '401')):
@@ -61,6 +64,13 @@ class ModelAvailability:
                 error = str(info.get('error') or 'model returned no usable output')
                 kind = error_kind(error)
                 retry = time.time() + 1800
+                if kind == 'content':
+                    # 模型有回應，只是拒答這一則；不熔斷，讓呼叫端自己處理這一筆。
+                    state.update(status='available', reason='', error_kind='', next_retry_at=0)
+                    info.update(error=error, error_kind=kind)
+                    state.pop('lease_until', None)
+                    atomic_json(self.path, state)
+                    return text, info
                 if kind == 'quota':
                     health = self.client.health(timeout=10)
                     retry = health.get('next_retry_epoch', retry)

@@ -417,6 +417,15 @@ def write_daily_summary(root, state):
         lock.release()
 
 
+def _llm_usage_line(root, date):
+    """當天模型呼叫次數與 token 加總（直接讀資料庫，研究以外的模型工作也算在內）。"""
+    try:
+        from bot.llm_log import format_usage, usage_for_date
+        return format_usage(usage_for_date(root, date))
+    except Exception as exc:
+        return f"模型用量：讀取失敗（{type(exc).__name__}: {exc}）"
+
+
 def _write_daily_summary(root, state):
     date = state["date"]
     inputs = state.get("daily_inputs", {})
@@ -428,7 +437,7 @@ def _write_daily_summary(root, state):
              f"資料摘要：{state.get('completed', 0)} / {state.get('requested', 0)}；"
              f"排除 {len(state.get('excluded', []))}，待完成 {len(state.get('pending', []))}。",
              f"研究條件齊備：{state.get('research_completed', 0)} / {state.get('requested', 0)}；"
-             f"不同資料組：{state.get('unique_input_sets', 0)}。", "",
+             f"不同資料組：{state.get('unique_input_sets', 0)}。", _llm_usage_line(root, date), "",
              f"新聞：{news.get('status', 'pending')}；本次快取 {news.get('cached_count', 0)} 則，"
              f"今天發布 {news.get('today_count', 0)} 則。"]
     for item in news.get("headlines", []):

@@ -182,3 +182,47 @@ def test_collection_crash_cannot_leave_previous_success_current(tmp_path, monkey
     assert status['complete'] is False and status['phase']=='collecting'
     archived=list((out/'attempts').glob('*-previous-verification.json'))
     assert len(archived)==1 and json.loads(archived[0].read_text())['complete']
+
+
+def test_refused_or_truncated_batch_fails_alone_and_later_batches_still_run(tmp_path, monkeypatch):
+    from bot import config, llm_analyzer, verified_research_batch
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            {'公司代號': t, '營收': '100', '資料年月': '11509'} for t in ('1101', '2330', '2454')]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    monkeypatch.setattr(config, 'Settings', lambda **kw: SimpleNamespace(gemini_api_key='', gemini_model='test'))
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: SimpleNamespace(enabled=True))
+    calls, progress = [], []
+
+    def generate(prompt, *, metadata, inputs_json, **kwargs):
+        batch = json.loads(inputs_json)
+        ticker = batch[0]['ticker']
+        calls.append(ticker)
+        if ticker == '1101':
+            return None, {'error': 'refusal: 模型拒絕回答（unspecified）', 'error_kind': 'content'}
+        if ticker == '2330':
+            return '{"reports": [{"ticker": "2330", "summ', {'truncated': True, 'stop_reason': 'max_tokens'}
+        with SourceRegistry(tmp_path) as registry:
+            registry.db.conn.execute("INSERT INTO llm_runs(run_id,status,metadata_json) VALUES ('ok-run','ok',?)",
+                                     (json.dumps(metadata),))
+            for eid in metadata['evidence_ids']:
+                registry.db.conn.execute("INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES ('ok-run',?)", (eid,))
+            registry.db.conn.commit()
+        reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
+                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                                      'value': '100'}]} for i in batch]
+        return json.dumps({'reports': reports}), {}
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    monkeypatch.setattr(verified_research_batch, 'on_batch',
+                        lambda state: progress.append({t: r['status'] for t, r in state['results'].items()}))
+    out = tmp_path / 'output'
+    assert verified_research_batch._main(['--root', str(tmp_path), '--tickers', '1101', '2330', '2454',
+                                          '--output-dir', str(out), '--batch-size', '1', '--execute']) == 2
+    assert calls == ['1101', '2330', '2454']                 # 拒答不再把後面的批次全部標成被擋
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['1101']['status'] == 'failed' and results['1101']['reason'].startswith('refusal')
+    assert results['2330']['status'] == 'failed' and 'truncated' in results['2330']['reason']
+    assert results['2454']['status'] == 'completed'
+    assert not (out / 'reports/1101.json').exists() and not (out / 'reports/2330.json').exists()
+    assert json.loads((out / 'reports/2454.json').read_text(encoding='utf-8'))['conclusions_verified'] is False
+    assert [p['2454'] for p in progress] == ['pending', 'pending', 'completed']   # 每批結束回報一次
