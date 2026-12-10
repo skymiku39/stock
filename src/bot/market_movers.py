@@ -127,10 +127,12 @@ def _parse_mis_response(response: Any) -> List[dict]:
 def _resolve_price(item: Dict[str, Any]) -> tuple[Optional[float], str]:
     z_str = item.get("z", "-")
     pz_str = item.get("pz", "-")
-    last_trade = _parse_float(z_str)
-    previous_trade = _parse_float(pz_str)
-    best_bid = _first_book_price(item.get("b"))
-    best_ask = _first_book_price(item.get("a"))
+    # 0 或負數不是價格：漲跌停鎖住時另一邊的第一檔會是 0（market_source 已有同樣的過濾）
+    positive = lambda v: v if v is not None and v > 0 else None  # noqa: E731
+    last_trade = positive(_parse_float(z_str))
+    previous_trade = positive(_parse_float(pz_str))
+    best_bid = positive(_first_book_price(item.get("b")))
+    best_ask = positive(_first_book_price(item.get("a")))
     if last_trade is not None:
         return last_trade, "last_trade"
     if previous_trade is not None:
