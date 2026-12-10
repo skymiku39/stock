@@ -222,10 +222,11 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
 三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
 **通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
-隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次。
-每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
-結果在 `data\daily_research\<日期>
-otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
+隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送完整的一則（早上全部頻道都失敗時也會補；當天之後每次執行都只補還沒送到的頻道）。
+本機通知停用時記 `skipped`，不算送出。
+每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則；
+只有一個頻道失敗時，之後同一級的執行只對那個頻道補送，最多 3 次。
+結果在 `data\daily_research\<日期>\notify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
@@ -481,7 +482,7 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 ```
 
-- `--slot morning` 是 08:00 版，當天第一次會跳一則本機通知；`--slot preopen` 是開盤前更新，不通知。加 `--no-notify` 可以完全不通知。
+- `--slot morning` 是 08:00 版，當天第一次會跳一則本機通知；`--slot preopen` 是開盤前更新，不發新的通知，只補送（早上沒送到的頻道、晚到的模型摘要）。加 `--no-notify` 可以完全不通知。
 - 輸出在 `data/overnight_brief/<日期>.json` 與 `latest.json`。同一天重跑會覆寫內容，`runs` 保留每次產生的時間。
 - 看的地方：系統匣視窗的「美股隔夜」卡片（行情與提醒），儀表板「美股隔夜重點」頁（完整行情、候選新聞與連結）。
 - 新聞範圍：前一個平日 21:00 到產生當下，只取美國來源、排除官媒。來源是每日 RSS 存檔，所以**前提是電腦整晚開著**；連續兩小時以上沒有收到任何新項目時，檔案的 `warnings` 會寫出是哪一段。
@@ -673,17 +674,19 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 **排查步驟**:
 1. 確認 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID` 正確
 2. 確認 Bot 沒有被停用
-3. Telegram 通知失敗不影響交易，可忽略
+3. Telegram 通知失敗不影響交易，可忽略。程式已處理的情況：超過 4096 字會截短；HTML 解析失敗
+   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、或 5xx 時重試一次
 4. 用測試指令確認：`uv run python -m bot.notifier --test "測試訊息"`（不會印 token）
 5. 美股隔夜重點（早上那次，`--slot morning`，沒加 `--no-notify`）會同時發本機通知與 Telegram；
-   兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發。
+   兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發新的，只補送早上沒送到的頻道。
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
 
 ### 4.4.1 Discord 私訊通知
 
 盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
-失敗只記 `Discord 發送失敗：HTTP …`，不影響本機通知、Telegram 與盯盤。日誌不記 token。
+失敗只記 `Discord 發送失敗：HTTP …`（連線例外記 `Discord 發送例外：<例外類別>`），不影響本機通知、Telegram 與盯盤。日誌不記 token。
+被限流且等待 5 秒內、或 5xx 時重試一次。
 
 設定（只需做一次）：
 1. 到 Discord Developer Portal（`https://discord.com/developers/applications`）按 New Application，取個名字。

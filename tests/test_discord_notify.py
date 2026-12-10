@@ -175,3 +175,29 @@ def test_send_embed_failure_and_disabled():
     n, _ = _notifier([RuntimeError("boom TOKEN123")])
     assert n.send_embed({"title": "x"}) is False
     assert dn.DiscordNotifier("", "", session=FakeSession([])).send_embed({"title": "x"}) is False
+
+
+def test_server_error_retries_once_then_gives_up(caplog):
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), FakeResp(502), FakeResp(200, {"id": "m"})],
+                     sleep=waits.append)
+    assert n.send_plain("x") is True
+    assert waits == [dn.SERVER_ERROR_WAIT] and len(s.calls) == 3
+    n, s = _notifier([FakeResp(200, {"id": "9"}), FakeResp(503), FakeResp(503)])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain("x") is False
+    assert len(s.calls) == 3 and "HTTP 503" in caplog.text
+
+
+def test_dm_channel_without_id_is_logged(caplog):
+    n, s = _notifier([FakeResp(200, {})])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain("x") is False
+    assert "私訊頻道" in caplog.text and len(s.calls) == 1
+
+
+def test_network_exception_logs_only_the_class_name(caplog):
+    n, s = _notifier([ConnectionError("boom Bot TOKEN123")])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_embed({"title": "t"}) is False
+    assert "ConnectionError" in caplog.text and "TOKEN123" not in caplog.text
