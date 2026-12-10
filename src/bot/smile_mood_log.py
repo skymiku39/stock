@@ -32,11 +32,28 @@ def slot_for(now: dt.datetime) -> str:
     return "morning" if now.hour < 12 else "midday"
 
 
-def fetch_market_change_pct(logger=None) -> Optional[float]:
-    """唯讀查 0050 即時漲跌幅（%）；失敗或沒有報價回 None。"""
+def fetch_market_change_pct(logger=None, root=None) -> Optional[float]:
+    """唯讀查 0050 即時漲跌幅（%）；失敗或沒有報價回 None。
+
+    有給 root 時走統一報價層（bot.quotes：共用快取與節流，MIS 失敗時用富果的當日成交價），
+    而且只認當日的報價——休市日 MIS 給的是上一個交易日的漲跌幅，不能記成今天的。
+    沒給 root 時直接查 MIS（舊行為）。
+    """
     try:
-        from bot.market_source import TwsePublicMarketSource
-        quote = TwsePublicMarketSource([MARKET_SYMBOL], logger=logger).get_quotes().get(MARKET_SYMBOL)
+        if root is None:
+            from bot.market_source import TwsePublicMarketSource
+            quote = TwsePublicMarketSource([MARKET_SYMBOL], logger=logger).get_quotes().get(MARKET_SYMBOL)
+        else:
+            from bot.quotes import build_service
+            quote = build_service(Path(root), logger=logger).get(
+                [MARKET_SYMBOL], tier="browse").get(MARKET_SYMBOL)
+            if quote and (quote.get("quality") == "none"
+                          or quote.get("quote_date") != now_tw().date().isoformat()):
+                if logger:
+                    logger.info("%s 沒有當日可用的報價（品質 %s、報價日 %s、來源 %s），漲跌幅記為空",
+                                MARKET_SYMBOL, quote.get("quality"), quote.get("quote_date") or "無",
+                                quote.get("source") or "無")
+                return None
     except Exception as exc:  # 行情只是紀錄用，失敗不可讓整個工作失敗
         if logger:
             logger.warning("查 %s 報價失敗：%s: %s", MARKET_SYMBOL, type(exc).__name__, exc)
@@ -213,7 +230,7 @@ def main(argv=None) -> int:
         print(format_summary(summarize(read_rows(log_path(args.root)), settings)))
         return 0
     logger = get_logger("smile-mood-log")
-    row = run_log(args.root, settings, fetch_change=lambda: fetch_market_change_pct(logger),
+    row = run_log(args.root, settings, fetch_change=lambda: fetch_market_change_pct(logger, root=args.root),
                   write=not args.no_write)
     print(json.dumps(row, ensure_ascii=False))
     return 0
