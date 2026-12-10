@@ -17,8 +17,32 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
 
 `data/scheduler_status.json` 的 `heartbeat_at` 只表示排程器存活。檢查實際成果請看
 `jobs.<任務>.state`、`exit_code`、`started_at`、`finished_at`、`last_success_at` 與 `log_path`。
-狀態分為 `running`、`succeeded`、`failed`、`timed_out`、`interrupted`、`dry_run`；
+狀態分為 `running`、`succeeded`、`failed`、`timed_out`、`interrupted`、`dry_run`，以及
+`research`／`collection`／`daily_inputs` 專用的 `busy`、`blocked`、`partial`；
 啟動時若發現上次仍為 running，會標記 interrupted。dry-run 不更新真正的成功時間。
+
+結束碼與重試（`jobs.<任務>.error` 會寫原因，同一行也寫在該次的工作日誌結尾）：
+
+- `0` 成功，連續失敗次數歸零。
+- `4` busy：另一個行程持有同一個鎖（`error` 會寫是哪個鎖、排程器看到誰正在跑）。不算失敗，60 秒後再試。
+  `research` 執行期間每小時的 `collection` 都會是 busy，屬正常。
+- `3` blocked／partial：模型被擋或當天還沒做完。不算失敗、不歸零；`research` 依
+  `data/daily_research/<日期>/status.json` 的 `next_retry_epoch` 等待，沒有就等一個正常間隔。
+- `124` 逾時；其他非零為失敗，`error` 會附上工作日誌最後一行輸出（通常是例外訊息）。
+  失敗後每 `SCHEDULER_FAILURE_RETRY_SECONDS`（預設 300 秒）重試，最多
+  `SCHEDULER_FAILURE_MAX_RETRIES`（預設 2）次，之後回到正常間隔；一天一次的工作在時段內每 5 分鐘重試。
+
+**哪些變更要重啟排程器才生效：** 每個工作都另開程序，所以工作本身的程式與它讀的 `.env`
+（例如 `LLM_PROVIDER`）下一輪就是新的；模型恢復探測也會跟著 `.env` 換提供者。但排程器自己的
+**工作清單、是否啟用、間隔、時間窗、逾時與重試設定**只在啟動時讀一次，`scheduler.py`、`config.py`
+的修改也一樣。狀態檔的 `config.env_changed_since_start` 與資料新鮮度檢查的「排程器需要重啟」
+（系統匣也會顯示）會標示這種情況。
+
+**不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
+工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
+`ModuleNotFoundError` 結束）。開發一律在 git worktree 進行；要更新主工作目錄時，先確認
+`scheduler_status.json` 沒有 `running` 的工作（盯盤除外）。排程器會在每個工作開始與結束時記下
+git HEAD，途中改變時在日誌與 `jobs.<任務>.code_changed_during_run`、`error` 標示。
 
 ## 零、研究系統整合體檢（唯讀）
 
@@ -42,11 +66,15 @@ exact-only 與「我不確定」閘門。即時筆數請以當次 `stock-data-au
 勿沿用其他文件中的歷史 4／43 快照。
 
 若 Windows 上已有舊版 Dashboard 正在執行、導致 `uv run` 無法更新 `.venv\Scripts`
-入口檔，使用等價的模組入口：
+入口檔，使用等價的模組入口（`python -m bot.system_preflight` 也會轉到同一個入口）：
 
 ```powershell
 uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --json
 ```
+
+不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash），正式資料要好幾分鐘，期間只在
+一開始往 stderr 印一行提示、之後沒有輸出，不是卡住。只想快速確認記憶、模型與同步設定時加
+`--skip-audit`（約半分鐘）。
 
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 

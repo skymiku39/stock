@@ -674,3 +674,10 @@ __all__ = [
     "run_system_preflight",
     "report_to_dict",
 ]
+
+
+if __name__ == "__main__":
+    # 命令列入口在 bot.system_preflight_cli；直接執行這個模組時轉過去，不要沒有任何輸出就結束。
+    from bot.system_preflight_cli import main
+
+    raise SystemExit(main())
