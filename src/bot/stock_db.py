@@ -4200,7 +4200,9 @@ class StockDB:
                 "SELECT consecutive_failures FROM source_health WHERE source = ?",
                 (run.source,),
             ).fetchone()
-            healthy = run.status in {"ok", "partial"}
+            # succeeded 是回補類工具（financial_history、balance_sheet）用的成功狀態；
+            # 少了它，每次成功都會被記成一次連續失敗（2026-12-10 稽核：月營收回補 101 次）。
+            healthy = run.status in {"ok", "partial", "succeeded"}
             if run.status in {"running", "pending"}:
                 failures = int(previous[0] if previous else 0)
             else:

@@ -268,3 +268,15 @@ def test_system_preflight_cli_announces_long_audit_on_stderr(monkeypatch, tmp_pa
     assert json.loads(captured.out)["status"] == "ready" and "--skip-audit" in captured.err
     assert main(["--root", str(tmp_path), "--json", "--skip-audit"]) == 0
     assert capsys.readouterr().err == ""
+
+
+def test_import_sweep_survives_a_module_that_parses_argv_on_import(monkeypatch):
+    """Streamlit 腳本在 import 時解析命令列；不能讓它把預檢自己的參數當成錯誤而結束行程。"""
+    import sys
+
+    from bot import system_preflight
+
+    monkeypatch.setattr(sys, "argv", ["stock-system-preflight", "--skip-audit", "--imports"])
+    checks = system_preflight._import_checks()
+    assert checks[0].status == "ok", checks[0].extra
+    assert sys.argv == ["stock-system-preflight", "--skip-audit", "--imports"]

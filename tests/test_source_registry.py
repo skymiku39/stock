@@ -191,3 +191,39 @@ def test_raw_archive_mirrors_and_restores_from_cloud_cache(
     restored = resolve_source_document_path(project, document)
     assert restored == local_path
     assert restored.read_bytes() == b"immutable raw fixture"
+
+
+def test_succeeded_run_resets_consecutive_failures(tmp_path: Path) -> None:
+    db = StockDB.open(path=tmp_path / "registry.db")
+    registry = SourceRegistry(tmp_path, db)
+    failed = registry.start_ingestion("history_fixture")
+    registry.finish_ingestion(failed.run_id, status="failed", error="boom")
+    assert db.get_source_health("history_fixture").consecutive_failures == 1
+    done = registry.start_ingestion("history_fixture")
+    registry.finish_ingestion(done.run_id, status="succeeded")
+    health = db.get_source_health("history_fixture")
+    assert (health.last_status, health.consecutive_failures) == ("succeeded", 0)
+
+
+def test_start_closes_runs_abandoned_by_a_dead_process_but_not_recent_ones(tmp_path: Path) -> None:
+    import datetime as dt
+
+    from bot.utils import now_tw
+
+    db = StockDB.open(path=tmp_path / "registry.db")
+    registry = SourceRegistry(tmp_path, db)
+    old = registry.start_ingestion("rss_fixture")
+    recent = registry.start_ingestion("rss_fixture")
+    other = registry.start_ingestion("other_fixture")
+    stale = (now_tw() - dt.timedelta(hours=7)).isoformat(timespec="seconds")
+    for run_id in (old.run_id, other.run_id):
+        db.conn.execute("UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?", (stale, run_id))
+    db.conn.commit()
+
+    new = registry.start_ingestion("rss_fixture")
+
+    closed = db.get_ingestion_run(old.run_id)
+    assert closed.status == "failed" and closed.error.startswith("abandoned") and closed.completed_at
+    assert db.get_ingestion_run(recent.run_id).status == "running"
+    assert db.get_ingestion_run(other.run_id).status == "running"  # 別的來源不動
+    assert db.get_ingestion_run(new.run_id).status == "running"

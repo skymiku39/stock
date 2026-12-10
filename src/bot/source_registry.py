@@ -11,6 +11,7 @@ raw 檔案以內容 hash 命名；同一份內容不覆蓋既有檔案，SQLite 
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -42,6 +43,9 @@ def _as_bytes(content: bytes | bytearray | str) -> bytes:
     if isinstance(content, (bytes, bytearray)):
         return bytes(content)
     return str(content).encode("utf-8")
+
+
+ABANDONED_RUN_HOURS = 6  # 同一來源的 run 停在 running 超過這麼久就視為遺留
 
 
 class SourceRegistry:
@@ -85,6 +89,7 @@ class SourceRegistry:
             ),
         )
         row.source_run_id = row.source_run_id or row.run_id
+        self._close_abandoned_runs(row.source)
         self.db.upsert_ingestion_run(row)
         metadata_obj = json.loads(row.metadata_json or "{}")
         self.db.record_source_run(SourceRun(
@@ -96,6 +101,32 @@ class SourceRegistry:
             details_json=row.metadata_json,
         ))
         return self.db.get_ingestion_run(row.run_id) or row
+
+    def _close_abandoned_runs(self, source: str) -> None:
+        """把同一來源停在 running 超過 ABANDONED_RUN_HOURS 的舊 run 標成失敗。
+
+        行程在 finish_ingestion 之前結束（當掉、被砍、資料庫被鎖）時，run 會永遠停在 running，
+        資料稽核因此一直報 ingestion_runs_left_running。門檻以外的才處理，不會動到同時在跑的 run。
+        """
+        try:
+            cutoff = now_tw() - dt.timedelta(hours=ABANDONED_RUN_HOURS)
+            for old in self.db.list_ingestion_runs(source=source, limit=200):
+                if old.status != "running" or old.completed_at:
+                    continue
+                try:
+                    started = dt.datetime.fromisoformat(str(old.started_at))
+                except ValueError:
+                    continue
+                if started.tzinfo is None or started > cutoff:
+                    continue
+                self.finish_ingestion(
+                    old.run_id, status="failed",
+                    error=f"abandoned: still running after {ABANDONED_RUN_HOURS}h; the process ended before finishing",
+                )
+        except Exception:  # noqa: BLE001 - 收尾失敗不能擋住新的收集
+            import logging
+            logging.getLogger(__name__).warning("關閉 %s 遺留的 ingestion run 失敗", source, exc_info=True)
+
 
     def finish_ingestion(
         self,

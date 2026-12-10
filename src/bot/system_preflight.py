@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import json
 import pkgutil
+import sys
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -572,18 +573,32 @@ def _memory_checks(root: Path) -> List[SystemCheck]:
     return checks
 
 
+_IMPORT_SWEEP_SCRIPTS = frozenset({"bot.smile_dashboard"})
+
+
 def _import_checks() -> List[SystemCheck]:
     import bot
 
     failures: List[Dict[str, str]] = []
     module_names: List[str] = []
     for module_info in pkgutil.walk_packages(bot.__path__, bot.__name__ + "."):
+        # import 就會執行的腳本不載入：__main__（python -m 的入口，會直接啟動程式，例如系統匣）
+        # 與 Streamlit 腳本（import 時就畫頁面、讀資料）。它們的入口由 --help 與各自的測試涵蓋。
+        if module_info.name.endswith(".__main__") or module_info.name in _IMPORT_SWEEP_SCRIPTS:
+            continue
         module_names.append(module_info.name)
-    for name in sorted(module_names):
-        try:
-            importlib.import_module(name)
-        except Exception as exc:  # noqa: BLE001 - report module boundary only
-            failures.append({"module": name, "error": f"{type(exc).__name__}: {exc}"})
+    # 有些模組是 import 時就解析命令列的腳本（例如 Streamlit 的 smile_dashboard）；
+    # 不清掉 argv 的話，它會把本指令的 --skip-audit、--imports 當成自己的參數而結束整個行程。
+    saved_argv = sys.argv
+    sys.argv = [saved_argv[0] if saved_argv else ""]
+    try:
+        for name in sorted(module_names):
+            try:
+                importlib.import_module(name)
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - report module boundary only
+                failures.append({"module": name, "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        sys.argv = saved_argv
     if failures:
         return [SystemCheck(
             "bot 模組 import sweep",
