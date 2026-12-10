@@ -2007,7 +2007,7 @@ def page_llm_analysis() -> None:
             if up:
                 df_up = pd.DataFrame([_conference_row_dict(e) for e in up])
                 st.dataframe(df_up, hide_index=True, use_container_width=True)
-                for e in up:
+                for up_idx, e in enumerate(up):
                     if getattr(e, "presentation_url", ""):
                         with st.expander(
                             f"📎 {e.ticker} {e.company} — {e.date.isoformat()} 簡報",
@@ -2027,7 +2027,8 @@ def page_llm_analysis() -> None:
                                 st.text(str(cached_pdf)[:8000])
                             if st.button(
                                 "下載並抽字 (PDF)",
-                                key=f"cal_dl_{e.ticker}_{e.date.isoformat()}",
+                                # 同一家公司同一天可能有兩場（上午、下午），key 要含列序才不會重複
+                                key=f"cal_dl_{up_idx}_{e.ticker}_{e.date.isoformat()}",
                             ):
                                 from bot.mops_scraper import download_presentation
                                 dest = (
@@ -6550,6 +6551,31 @@ def page_market_movers() -> None:
             st.rerun()
 
 
+def _quote_quality_label(row: Dict[str, Any]) -> str:
+    """報價品質的短標籤（試撮／過期／收盤價／無報價／中間價）；盤中夠新的成交價回空字串。
+
+    欄位來自 bot.quotes.grade：quote_quality、quote_age_seconds、quote_is_trial。
+    舊快取的列沒有這三個欄位時也回空字串，不猜。
+    """
+    quality = str(row.get("quote_quality") or "")
+    parts: List[str] = []
+    if row.get("quote_is_trial") or quality == "indicative":
+        parts.append("試撮")
+    elif quality == "delayed":
+        age = row.get("quote_age_seconds")
+        try:
+            parts.append(f"過期 {int(age) // 60} 分")
+        except (TypeError, ValueError):
+            parts.append("過期")
+    elif quality == "close":
+        parts.append("收盤價")
+    elif quality == "none":
+        parts.append("無報價")
+    if row.get("quote_price_basis") == "bid_ask_mid":
+        parts.append("中間價")
+    return "・".join(parts)
+
+
 def _render_intraday_live_tracking_table(
     report: Dict[str, Any],
     today: dt.date,
@@ -6602,6 +6628,12 @@ def _render_intraday_live_tracking_table(
         st.info(f"{missing_quote_count} 檔尚未取得 TWSE 即時報價；不會用日 K 快照假裝盤中數值。")
     if estimated_quote_count:
         st.caption(f"{estimated_quote_count} 檔 MIS 未提供最新成交價，已用前揭示價或買賣中間價估算。")
+    flagged_quote_count = sum(
+        1 for row in rows
+        if row.get("quote_is_trial") or row.get("quote_quality") in ("indicative", "delayed")
+    )
+    if flagged_quote_count:
+        st.caption(f"{flagged_quote_count} 檔是試撮價或過期報價，見「報價狀態」欄；試撮價不是成交價。")
 
     table_rows = []
     basis_labels = {
@@ -6620,6 +6652,7 @@ def _render_intraday_live_tracking_table(
             "即時%": row.get("quote_pct_change"),
             "即時量": row.get("quote_volume"),
             "價格基準": basis_labels.get(row.get("quote_price_basis", ""), row.get("quote_price_basis", "")),
+            "報價狀態": _quote_quality_label(row),
             "買一": row.get("quote_best_bid"),
             "賣一": row.get("quote_best_ask"),
             "報價日": row.get("quote_date", ""),

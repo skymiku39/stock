@@ -51,7 +51,7 @@ from bot.stock_db import (
     MemoryItemRow,
     StockDB,
 )
-from bot.utils import now_tw
+from bot.utils import get_logger, now_tw
 
 
 UNCERTAIN_ANSWER = "我不確定，目前沒有足夠的可驗證資料。"
@@ -476,9 +476,18 @@ class AskEngine:
         live_evidence_ids: set[str] = set()
         outcomes: List[Dict[str, Any]] = []
         allow_conversation = wants_conversation_context(plan)
-        local_items, local_warnings, local_outcomes = (
-            self._collect_local_ticker_evidence(plan)
-        )
+        log = get_logger("ask")
+        try:
+            local_items, local_warnings, local_outcomes = (
+                self._collect_local_ticker_evidence(plan)
+            )
+        except Exception as exc:
+            # 本地資料表讀取失敗（例如資料庫被鎖住）要回報成失敗的資源，不能讓整個問答丟例外，
+            # 也不能看起來像「查無資料」。
+            log.warning("本地資料讀取失敗，該來源未納入本次回答", exc_info=True)
+            local_items = []
+            local_warnings = [f"本地資料讀取失敗：{type(exc).__name__}: {exc}；不等於查無此事"]
+            local_outcomes = [{"resource": "canonical_local", "status": "resource_failed", "live": False}]
         for item in local_items:
             if item["id"] not in seen:
                 seen.add(item["id"])
@@ -491,6 +500,7 @@ class AskEngine:
             })
         outcomes.extend(local_outcomes)
         search_terms = [plan.normalized_query, *plan.keywords]
+        search_failures: Dict[str, str] = {}
         for term in search_terms:
             if not str(term).strip():
                 continue
@@ -498,7 +508,9 @@ class AskEngine:
                 evidence_rows = self.db.search_evidence(
                     str(term), limit=plan.max_sources,
                 )
-            except Exception:
+            except Exception as exc:
+                log.warning("evidence 搜尋失敗：%r", term, exc_info=True)
+                search_failures.setdefault("evidence_search", f"{type(exc).__name__}: {exc}")
                 evidence_rows = []
             for row in evidence_rows:
                 # Filter identity before replaying large shared market archives.
@@ -526,7 +538,9 @@ class AskEngine:
                     scope_id=plan.scope_id if plan.scope_id else None,
                     limit=plan.max_sources,
                 )
-            except Exception:
+            except Exception as exc:
+                log.warning("記憶搜尋失敗：%r", term, exc_info=True)
+                search_failures.setdefault("memory_search", f"{type(exc).__name__}: {exc}")
                 memory_rows = []
             for memory_row in memory_rows:
                 linked: List[EvidenceItemRow] = []
@@ -565,6 +579,11 @@ class AskEngine:
             # 基本面與重大訊息時，local ticker evidence 可能吃滿 quota，讓
             # news/MOPS 永遠不會進入 pack。最後再做「每個要求資源至少保留一筆」
             # 的公平選擇。
+
+        for resource, reason in search_failures.items():
+            # 搜尋本身失敗和「搜尋不到」不同：留下失敗的資源結果，collection_status 才不會是 no_evidence。
+            local_warnings.append(f"{resource} 失敗：{reason}；不等於查無此事")
+            outcomes.append({"resource": resource, "status": "resource_failed", "live": False})
 
         if allow_conversation:
             try:
@@ -834,7 +853,8 @@ class AskEngine:
                         resource_needs=["taifex"],
                     ), [], []
                 except Exception as exc:
-                    return [], [f"TAIFEX local adapter 失敗：{type(exc).__name__}: {exc}"], []
+                    return [], [f"TAIFEX local adapter 失敗：{type(exc).__name__}: {exc}"], [
+                        {"resource": "taifex", "status": "resource_failed", "live": False}]
             return [], [], []
         items: List[Dict[str, Any]] = []
         warnings: List[str] = []
