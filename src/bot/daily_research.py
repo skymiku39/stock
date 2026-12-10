@@ -175,11 +175,22 @@ def run_daily(root, collect_only=False):
     return 0 if state["complete"] else (result or 3)
 
 
+def _notify(root):
+    """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。"""
+    from bot.research_notify import notify
+    from bot.runtime_state import read_json
+    date = now_tw().date().isoformat()
+    state = read_json(root / "data/daily_research" / date / "status.json")
+    if state.get("date") == date and state.get("phase") in {"complete", "partial", "failed"}:
+        notify(root, state)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--collect-only", action="store_true",
                         help="只做資料收集（ETF 持股、籌碼、官方財務），不呼叫模型")
+    parser.add_argument("--no-notify", action="store_true", help="不送 Telegram／Discord 摘要（#83）")
     args = parser.parse_args(argv)
     from bot.scheduler import _ProcessLock
     # Separate from the daemon lock; also protects manual CLI invocations.
@@ -187,7 +198,10 @@ def main(argv=None):
     if not lock.acquire():
         return 4
     try:
-        return run_daily(args.root.resolve(), collect_only=args.collect_only)
+        code = run_daily(args.root.resolve(), collect_only=args.collect_only)
+        if not args.collect_only and not args.no_notify:
+            _notify(args.root.resolve())
+        return code
     finally:
         lock.release()
 
