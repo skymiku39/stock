@@ -315,7 +315,37 @@ def test_members_also_limit_random_entry():
     assert buys(r) == {"A"}
 
 
-STOPPED = FLAT + [104, 104, 95, 95, 96, 97]
+YOY = dict(entry="rev_yoy_rank", rs_min=0.6, yoy_min=0.0)
+
+
+def test_rev_yoy_rank_buys_highest_known_yoy_regardless_of_price_trend():
+    # 三檔價格走勢都一樣（下跌也行：規則四不看價格排名），只有 C 的年增率排名夠高。
+    histories = {s: bars(s, FALLING) for s in "ABC"}
+    revenue = {"A": [("2025-12-11", 5.0)], "B": [("2025-12-11", 10.0)], "C": [("2025-12-11", 40.0)]}
+    r = run_ext(histories, revenue=revenue, **YOY)
+    assert buys(r) == {"C"}
+    first = next(o for o in r.orders if o["side"] == "buy")
+    assert first["momentum"] == pytest.approx(40.0) and first["rs"] == 1.0
+
+
+def test_rev_yoy_rank_needs_positive_published_yoy_and_ranks_within_members():
+    histories = {s: bars(s, RISING) for s in "ABC"}
+    negative = {"A": [("2025-12-11", -20.0)], "B": [("2025-12-11", -10.0)], "C": [("2025-12-11", -5.0)]}
+    assert run_ext(histories, revenue=negative, **YOY).orders == []        # 排名夠但年增率不是正的
+    late = {"A": [("2026-01-09", 30.0)], "B": [("2025-12-11", 1.0)], "C": [("2025-12-11", 2.0)]}
+    first_a = min(o["signal_date"] for o in run_ext(histories, revenue=late, **YOY).orders
+                  if o["side"] == "buy" and o["symbol"] == "A")
+    assert first_a >= "2026-01-09"                                        # 公告前不知道 A 的年增率
+    revenue = {"A": [("2025-12-11", 50.0)], "B": [("2025-12-11", 3.0)], "C": [("2025-12-11", 1.0)]}
+    assert buys(run_ext(histories, revenue=revenue, **YOY)) == {"A"}
+    # A 不在名單內：不參加排名，B 成為名單內最高的一檔。
+    only_bc = run_ext(histories, revenue=revenue, members=lambda sym, date: sym != "A", **YOY)
+    assert buys(only_bc) == {"B"}
+    with pytest.raises(ValueError):
+        run_ext(histories, **YOY)                                         # 規則四需要營收
+
+
+STOPPED =FLAT + [104, 104, 95, 95, 96, 97]
 
 
 def test_long_term_converts_losing_exit_instead_of_selling():
