@@ -534,7 +534,7 @@ otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則�
   - 範圍：只改盯盤。儀表板與 `position_safety` 的 `fetch_broker_positions` 仍在自己的行程裡查，沒有動。
   - 實測：經子行程唯讀查實際帳戶 2.5 秒、無錯誤，1514 逐筆 4 筆、賣出 1 筆。新增 `tests/test_broker_query.py`（含一個真的啟動子行程、不連線的測試）。
   - 未驗證：排程器裡的盯盤要下一輪啟動才用新程式；登入失敗時子行程是否真的會當掉、搬出去後截斷鍵是否不再出現，都要等實際發生才知道。
-- **2026-12-02 盤點與收尾（使用者要求「把你能做的都先做起來」；分支 `feat/tray-management`，從 `docs/progress-pr55` 拉出；issue #56、PR #57 於 12-02 開立，尚未合併）**：
+- **2026-12-02 盤點與收尾（使用者要求「把你能做的都先做起來」；分支 `feat/tray-management`，從 `docs/progress-pr55` 拉出；issue #56、PR #57 於 12-02 開立；12-09 合進 master 解掉 `tests/test_discord_notify.py` 的衝突（兩邊測試都保留）後合併，合併 commit `ff7ab3d`，兩個分支已刪除）**：
   - 清理：丟棄 11-11 的 stash（只有本檔一段過期紀錄）；里程碑「M1 波段策略證據」已關閉。
   - **系統匣第 3 階段（管理動作）**：`src/bot/tray/control.py`、`src/bot/watch_control.py`；選單「管理」與主視窗底部「管理」卡片。立即收集一次（依序跑 `bot.daily_collection` 與 `bot.daily_research --collect-only`）、排程器啟動／停止／重啟、盯盤開關、盯盤通知暫停（1 小時／到今天結束）、Kill Switch、登入時自動啟動。說明在 `docs/operations.md`「〇・六」。
     - 決策：盯盤與通知的暫停寫在控制檔 `data/control/watch_control.json`，排程器（不啟動 `smile_watch`）與盯盤（登入券商前與每輪開頭檢查）都讀它。為什麼：系統匣是前台、不直接碰背景行程；控制檔壞掉一律當成沒有暫停，不能因此讓盯盤停掉。
