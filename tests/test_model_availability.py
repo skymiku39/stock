@@ -48,3 +48,19 @@ def test_empty_response_blocks_and_old_probe_lease_survives_restart(tmp_path, mo
     c.generate = lambda text: ('', {})
     assert 'no usable' in gate.generate('empty')[1]['error']
     assert read_json(gate.path)['status'] == 'blocked'
+
+
+def test_refusal_is_reported_without_tripping_the_circuit(tmp_path, monkeypatch):
+    c = client()
+    monkeypatch.setattr('bot.model_availability.time.time', lambda: 1000)
+    c.generate = lambda text: (c.calls.append(text) or '', {'error': 'refusal: 模型拒絕回答（cyber）',
+                                                            'input_tokens': 9})
+    gate = ModelAvailability(tmp_path, c)
+    text, info = gate.generate('refused input')
+    assert text == '' and info['error_kind'] == 'content' and info['error'].startswith('refusal')
+    assert 'next_retry_at' not in info and not info.get('deferred') and info['input_tokens'] == 9
+    state = read_json(gate.path)
+    assert state['status'] == 'available' and 'lease_until' not in state
+    c.generate = lambda text: (c.calls.append(text) or 'report', {})
+    assert ModelAvailability(tmp_path, c).generate('next input')[0] == 'report'   # 下一則照常送出
+    assert c.calls == ['refused input', 'next input']

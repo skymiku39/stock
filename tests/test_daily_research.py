@@ -263,3 +263,50 @@ def test_collect_only_stays_incomplete_on_blocking_warning(tmp_path, monkeypatch
     assert daily.run_daily(tmp_path, collect_only=True) == 3
     status = json.loads(next((tmp_path / "data/daily_research").glob("*/status.json")).read_text(encoding="utf-8"))
     assert status["collection_complete"] is False
+
+
+def test_status_and_summary_follow_the_running_batch_and_carry_llm_usage(tmp_path, monkeypatch):
+    from bot import llm_log, verified_research_batch
+    date = daily.now_tw().date().isoformat()
+    out = tmp_path / "data/daily_research" / date
+    # 上一輪留下「全部被擋」的結果
+    write_json(out / "status.json", {
+        "collection_complete": True, "official_complete": True, "date": date, "tickers": ["2317", "2330"],
+        "model_blocked": True, "next_retry_epoch": 1, "completed": 0, "outcome": "blocked",
+        "results": {t: {"status": "blocked", "reason": "old provider"} for t in ("2317", "2330")}})
+    monkeypatch.setattr(daily, "Settings", lambda **kw: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(daily, "tracked_tickers", lambda *a: ["2317", "2330"])
+    usage = {"calls": 0}
+    monkeypatch.setattr(llm_log, "usage_for_date", lambda root, day: {
+        "date": day, "calls": usage["calls"], "ok": usage["calls"], "failed": 0,
+        "input_tokens": 45000 * usage["calls"], "output_tokens": 15000 * usage["calls"]})
+    seen = []
+
+    def snapshot():
+        state = json.loads((out / "status.json").read_text(encoding="utf-8"))
+        seen.append((state["phase"], state["completed"], state["model_blocked"], len(state["pending"]),
+                     state["llm_usage"]["calls"], (out / "summary.txt").read_text(encoding="utf-8")))
+
+    def verified(args):
+        assert verified_research_batch.on_batch is not None
+        snapshot()                                           # 開始分析時就不再顯示上一輪的「被擋」
+        usage["calls"] = 1
+        verified_research_batch.on_batch({"results": {"2317": {"status": "completed"},
+                                                      "2330": {"status": "pending"}}})
+        snapshot()                                           # 第一批結束
+        usage["calls"] = 2
+        write_json(out / "verified/verification-summary.json", {"results": {
+            "2317": {"status": "completed", "research_ready": True},
+            "2330": {"status": "completed", "research_ready": True}}})
+        return 0
+
+    monkeypatch.setattr(verified_research_batch, "main", verified)
+    assert daily.run_daily(tmp_path) == 0
+    assert verified_research_batch.on_batch is None          # 結束後還原
+    assert [s[:5] for s in seen] == [("analysing", 0, False, 2, 0), ("analysing", 1, False, 1, 1)]
+    assert "資料摘要：1 / 2" in seen[1][5] and "模型用量：當天 1 次呼叫" in seen[1][5]
+    final = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert final["complete"] and final["completed"] == 2
+    assert final["llm_usage"]["calls"] == 2 and final["llm_usage"]["input_tokens"] == 90000
+    summary = (out / "summary.txt").read_text(encoding="utf-8")
+    assert "模型用量：當天 2 次呼叫" in summary and "輸入 90,000、輸出 30,000 tokens" in summary

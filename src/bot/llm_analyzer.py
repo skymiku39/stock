@@ -277,6 +277,33 @@ class GeminiClient:
 # ----------------------------------------------------------------------
 
 
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+               "cache_creation_input_tokens")
+
+
+def call_usage(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """從各提供者回傳的 metadata 取出這次呼叫的用量，統一成 Claude API 的欄位名。
+
+    Claude 用戶端回 ``input_tokens``／``output_tokens``／快取兩項；Gemini SDK 回
+    ``tokens_in``／``tokens_out``。沒有任何用量數字時回空 dict（Codex、閘道不回報）。
+    """
+    usage: Dict[str, Any] = {}
+    for key, legacy in zip(_USAGE_KEYS, ("tokens_in", "tokens_out", "", "")):
+        value = meta.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            value = meta.get(legacy) if legacy else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            usage[key] = value
+    if not usage:
+        return usage
+    for key in ("stop_reason", "truncated"):
+        if meta.get(key):
+            usage[key] = meta[key]
+    if meta.get("model"):
+        usage["served_model"] = str(meta["model"])   # 拒答後援時可能和設定的模型不同
+    return usage
+
+
 def gemini_call(
     prompt_id: str,
     *,
@@ -382,6 +409,7 @@ def gemini_call(
         # No model call occurred. Do not manufacture a failed execution receipt.
         return None, info
     success = text is not None and not meta.get("error")
+    usage = call_usage(meta)
     record = log.record(
         prompt_id=prompt.id,
         prompt_version=prompt.version,
@@ -389,16 +417,19 @@ def gemini_call(
         input_text=rendered,
         output_text=text or "",
         latency_ms=meta.get("latency_ms", 0),
-        tokens_in=meta.get("tokens_in"),
-        tokens_out=meta.get("tokens_out"),
+        tokens_in=usage.get("input_tokens"),
+        tokens_out=usage.get("output_tokens"),
         success=success,
         error=str(meta.get("error", "")),
-        metadata=record_metadata,
+        # 用量另外複製一份寫進執行紀錄（llm_runs.metadata_json）；不放進 record_metadata，
+        # 因為簡報的 input_provenance 與快取用的是同一個物件。
+        metadata={**record_metadata, "usage": usage} if usage else record_metadata,
     )
     info["analysis_id"] = analysis_record_id(record)
     if "input_provenance" in info:
         info["input_provenance"]["analysis_id"] = info["analysis_id"]
-    if brief_cache_path is not None and success:
+    # 被 max_tokens 截斷的簡報不進快取，否則半截內容會被當成完整結果重複使用
+    if brief_cache_path is not None and success and not meta.get("truncated"):
         brief_cache.save(brief_cache_path, text, info)
     return text, info
 
