@@ -6494,6 +6494,7 @@ def page_market_movers() -> None:
         "TWSE MIS 全市場掃描 → 依即時漲跌幅排序。"
         "搜尋結果會保存；切換頁面不會重新掃描。需要最新報價時請再次搜尋。"
     )
+    st.caption("全市場掃描約需 75～90 秒（每 1.7 秒送一批，避免被證交所封鎖）；不會自動更新。")
 
     from bot.intraday_live import extract_llm_mentions
     from bot.intraday_pipeline import load_intraday_by_date
@@ -7285,6 +7286,10 @@ def page_hot_stock_futures() -> None:
         "「區間熱度」為該價帶內排名；「全市場量排名」為全體有量股票的成交量名次。"
         "兩檔% 反映 10 元附近每兩檔約 1% 的刻度適配度。"
     )
+    st.caption(
+        "全市場掃描約需 75～90 秒（每 1.7 秒送一批，避免被證交所封鎖）；結果快取 5 分鐘，不會自動更新。"
+        "更改價格區間、檔數或排除條件會重新掃描。"
+    )
 
     from bot.dashboard.cache_helpers import cached_price_band_heat
     from bot.price_band_heat import DEFAULT_PRICE_HIGH, DEFAULT_PRICE_LOW
@@ -7321,7 +7326,7 @@ def page_hot_stock_futures() -> None:
         cached_price_band_heat.clear()
         st.rerun()
 
-    with st.spinner("掃描全市場 MIS（約 10–20 秒）..."):
+    with st.spinner("掃描全市場 MIS（約 75～90 秒）..."):
         band_payload = cached_price_band_heat(
             price_low,
             price_high,

@@ -125,3 +125,104 @@ def test_price_band_scan_stops_after_consecutive_failures(mock_map, band_map, _s
     again = MagicMock()
     blocked = fetch_price_band_heat(root=tmp_path, batch_size=10, session=again)
     assert again.get.call_count == 0 and "退避中" in blocked.errors[0]
+
+
+class _FakeTime:
+    """假時鐘：sleep 只把時間往前撥並記下來，測試不會真的等。"""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class _TimedSession:
+    """每個請求花 took 秒，並記下送出的時間；fail=True 時批次請求一律失敗。"""
+
+    def __init__(self, clock: _FakeTime, took: float, fail: bool = False) -> None:
+        self.clock, self.took, self.fail, self.sent_at = clock, took, fail, []
+
+    def get(self, _url, **_kwargs):
+        self.sent_at.append(self.clock.now)
+        self.clock.now += self.took
+        if self.fail and len(self.sent_at) > 1:
+            raise OSError("connection reset")
+        return MagicMock(content=b"", json=lambda: {"msgArray": []})
+
+
+def _gaps(sess: _TimedSession) -> list:
+    return [round(b - a, 6) for a, b in zip(sess.sent_at, sess.sent_at[1:])]
+
+
+def test_scan_interval_is_within_the_reported_mis_limit():
+    from bot.market_movers import SCAN_BATCH_INTERVAL_SEC
+
+    assert SCAN_BATCH_INTERVAL_SEC == 1.7
+    assert 3 * SCAN_BATCH_INTERVAL_SEC >= 5                            # 任何 5 秒內最多 3 個請求
+
+
+@patch("bot.market_movers.load_market_map")
+def test_market_movers_sends_one_request_every_interval(mock_map):
+    mock_map.return_value = _many_tickers(50)
+    clock = _FakeTime()
+    sess = _TimedSession(clock, took=0.3)
+    with patch("bot.market_movers.time", clock):
+        result = fetch_market_movers(batch_size=10, session=sess)
+    assert result.batch_count == 5 and len(sess.sent_at) == 6          # 首頁 + 5 批
+    assert _gaps(sess) == [1.7] * 5                                    # 請求花的 0.3 秒算在間隔裡
+    assert [round(s, 6) for s in clock.sleeps] == [1.4] * 5            # 最後一批之後不再等
+
+
+@patch("bot.market_movers.load_market_map")
+def test_market_movers_does_not_wait_after_a_slow_request(mock_map):
+    mock_map.return_value = _many_tickers(30)
+    clock = _FakeTime()
+    sess = _TimedSession(clock, took=2.5)                              # 比間隔還久
+    with patch("bot.market_movers.time", clock):
+        fetch_market_movers(batch_size=10, session=sess)
+    assert clock.sleeps == [] and _gaps(sess) == [2.5] * 3
+
+
+@patch("bot.market_movers.load_market_map")
+def test_market_movers_keeps_the_interval_while_batches_fail(mock_map):
+    mock_map.return_value = _many_tickers(100)
+    clock = _FakeTime()
+    sess = _TimedSession(clock, took=0.0, fail=True)                   # 立刻失敗（例如連線被拒）
+    with patch("bot.market_movers.time", clock):
+        result = fetch_market_movers(batch_size=10, session=sess)
+    assert len(sess.sent_at) == 1 + 3 and "停止掃描" in result.errors[-1]
+    assert _gaps(sess) == [1.7] * 3 and len(clock.sleeps) == 3         # 失敗不會變成連發；停止後不再等
+
+
+@patch("bot.price_band_heat.load_market_map")
+@patch("bot.market_movers.load_market_map")
+def test_price_band_scan_sends_one_request_every_interval(mock_map, band_map):
+    from bot.price_band_heat import fetch_price_band_heat
+
+    mock_map.return_value = band_map.return_value = _many_tickers(50)
+    clock = _FakeTime()
+    sess = _TimedSession(clock, took=0.3)
+    with patch("bot.market_movers.time", clock), patch("bot.price_band_heat.time", clock):
+        result = fetch_price_band_heat(batch_size=10, session=sess)
+    assert result.batch_count == 5 and len(sess.sent_at) == 6
+    assert _gaps(sess) == [1.7] * 5
+
+
+def test_dashboard_keeps_full_market_scans_for_five_minutes():
+    from pathlib import Path
+
+    from bot.dashboard import cache_helpers
+
+    assert cache_helpers.MARKET_SCAN_CACHE_TTL_SEC == 300
+    source = Path(cache_helpers.__file__).read_text(encoding="utf-8")
+    for name in ("cached_price_band_heat", "cached_market_movers"):
+        assert f"@st.cache_data(ttl=MARKET_SCAN_CACHE_TTL_SEC, show_spinner=False)\ndef {name}(" in source
