@@ -41,6 +41,7 @@ CALENDAR_DIR_REL = "data/calendar"
 STATE_FILE = "calendar_state.json"
 DEFAULT_AGE_HOURS = 24
 WINDOW_MONTHS = (-1, 0, 1, 2)        # 上月 / 本月 / 下月 / 兩個月後
+FAILED_RETRY_MINUTES = 30            # 上次有月份抓取失敗時，隔多久才再試
 
 
 # ----------------------------------------------------------------------
@@ -102,15 +103,18 @@ def _fetch_month(
     *,
     root: Optional[Path],
     logger: logging.Logger,
-) -> List[ConferenceEntry]:
-    """抓單一西元年/月 (內部會轉成民國年)。"""
+) -> Optional[List[ConferenceEntry]]:
+    """抓單一西元年/月 (內部會轉成民國年)。
+
+    回傳 None＝這次沒抓到（斷網、非 200、被擋、解析不出來）；空清單＝MOPS 明確回「查無資料」。
+    兩者要分開：沒抓到時不能存成「這個月沒有法說會」。
+    """
     year_roc = year - 1911
     try:
-        entries = fetch_conference_schedule(year_roc, month, logger=logger, root=root)
-    except Exception:
-        logger.exception("MOPS 月份抓取失敗 %d/%d", year, month)
-        return []
-    return entries
+        return fetch_conference_schedule(year_roc, month, logger=logger, root=root, strict=True)
+    except Exception as exc:
+        logger.warning("MOPS 法說會行事曆 %d/%02d 抓取失敗，保留舊快取：%s", year, month, exc)
+        return None
 
 
 def _save_month(
@@ -222,14 +226,21 @@ def update_calendar(
     """重新抓取本月前後 N 個月的法說會行事曆，覆蓋本地快取。
 
     Returns:
-        ``{"YYYY-MM": 抓到的筆數, ...}``
+        ``{"YYYY-MM": 抓到的筆數, ...}``；抓取失敗的月份不在裡面（記在狀態檔的 ``last_failed_months``）。
+
+    抓取失敗的月份不寫月檔（沒有舊快取就維持「檔案不存在」＝資料未取得，不是「沒有法說會」），
+    有任何一個月失敗就不更新 ``last_full_refresh_at``；只有 MOPS 明確回「查無資料」才存空月檔。
     """
     log = logger or get_logger("calendar")
     today = now_tw().date()
     summary: Dict[str, int] = {}
+    failed: List[str] = []
     for delta in months:
         y, m = _shift_month(today, delta)
         entries = _fetch_month(y, m, root=root, logger=log)
+        if entries is None:
+            failed.append(f"{y:04d}-{m:02d}")
+            continue
         if entries:
             _save_month(y, m, entries, root)
         else:
@@ -239,7 +250,13 @@ def update_calendar(
         summary[f"{y:04d}-{m:02d}"] = len(entries)
 
     state = _read_state(root)
-    state["last_full_refresh_at"] = now_tw().isoformat(timespec="seconds")
+    now_text = now_tw().isoformat(timespec="seconds")
+    state["last_attempt_at"] = now_text
+    state["last_failed_months"] = failed
+    if failed:
+        log.warning("法說會行事曆有月份沒抓到，不更新 last_full_refresh_at：%s", "、".join(failed))
+    else:
+        state["last_full_refresh_at"] = now_text
     state["last_summary"] = summary
     _write_state(state, root)
     all_entries = load_calendar(root)
@@ -289,8 +306,52 @@ def ensure_calendar_fresh(
                 return False
         except Exception:
             pass
+    # 上次有月份沒抓到時 last_full_refresh_at 不會前進；隔一段時間再試，
+    # 不要每次呼叫（儀表板每次重繪）都連線。
+    attempt = state.get("last_attempt_at")
+    if attempt and state.get("last_failed_months"):
+        try:
+            last_try = dt.datetime.fromisoformat(str(attempt).replace("Z", "")).replace(tzinfo=None)
+            waited_min = (now_tw().replace(tzinfo=None) - last_try).total_seconds() / 60
+            if 0 <= waited_min < FAILED_RETRY_MINUTES:
+                log.debug("行事曆上次抓取失敗才 %.0f 分鐘，暫不重試", waited_min)
+                return False
+        except Exception:
+            pass
     update_calendar(root=root, logger=log)
     return True
+
+
+def missing_calendar_months(
+    start: dt.date,
+    end: dt.date,
+    root: Optional[Path] = None,
+) -> List[str]:
+    """``start``～``end`` 涵蓋的月份裡，月檔不存在或讀不出來的（YYYY-MM）。
+
+    月檔不存在代表「資料未取得」，和「存了空清單＝這個月沒有法說會」不同；
+    讀取端（儀表板行事曆頁、隔日觀察）用這個分辨兩者。
+    """
+    out: List[str] = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        p = _month_file(y, m, root)
+        restore_file_from_cloud(p, root=root)
+        try:
+            ok = isinstance(json.loads(p.read_text(encoding="utf-8")).get("entries"), list)
+        except Exception:
+            ok = False
+        if not ok:
+            out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def missing_months_note(months: List[str]) -> str:
+    """給使用者看的一句話；沒有缺的月份時回空字串。"""
+    if not months:
+        return ""
+    return f"法說會行事曆 {'、'.join(months)} 的資料未取得（抓取失敗或尚未抓過），不代表這段期間沒有法說會"
 
 
 def load_calendar(
@@ -388,6 +449,8 @@ __all__ = [
     "ensure_calendar_fresh",
     "last_refresh_at",
     "load_calendar",
+    "missing_calendar_months",
+    "missing_months_note",
     "presentation_url_fill_rate",
     "recent_conferences",
     "update_calendar",

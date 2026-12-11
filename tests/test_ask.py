@@ -728,6 +728,29 @@ def test_ask_accepts_only_answers_linked_to_pack_evidence(tmp_path: Path) -> Non
     assert [call.args[0] for call in mocked_call.call_args_list] == [
         "ask_answer",
     ]
+    assert result.truncated is False and result.to_dict()["truncated"] is False
+    assert not any("截斷" in w for w in result.evidence.warnings)
+
+    # 同一份回答但模型輸出停在 max_tokens：照樣回答，但加警告並在結構化結果標示
+    warning = "模型輸出因長度上限被截斷，內容不完整"
+    with patch("bot.ask.gemini_call", return_value=(
+        json.dumps(payload, ensure_ascii=False),
+        {"prompt_id": "ask_answer", "prompt_version": "1.0", "truncated": True, "stop_reason": "max_tokens"},
+    )):
+        cut = AskEngine(root=tmp_path, db=db, client=client).ask("2330 五月營收如何？")
+    assert cut.status == "answered" and cut.answer == payload["answer"]
+    assert cut.truncated is True and cut.to_dict()["truncated"] is True and cut.llm_info["truncated"] is True
+    assert warning in cut.evidence.warnings and warning in cut.to_dict()["evidence"]["warnings"]
+
+    # 半截 JSON 解析不出來（修復那次也被截斷）：不回答，但警告說明是截斷
+    with patch("bot.ask.gemini_call", return_value=(
+        '{"answer": "根據公告，2330 五',
+        {"prompt_id": "ask_answer", "prompt_version": "1.0", "truncated": True, "stop_reason": "max_tokens"},
+    )) as mocked_call:
+        broken = AskEngine(root=tmp_path, db=db, client=client).ask("2330 五月營收如何？")
+    assert [call.args[0] for call in mocked_call.call_args_list] == ["ask_answer", "ask_answer"]
+    assert broken.answer == UNCERTAIN_ANSWER and broken.verification.valid is False
+    assert broken.truncated is True and warning in broken.evidence.warnings
 
 
 def test_ask_repairs_one_invalid_answer_then_stops_at_bound(tmp_path: Path) -> None:

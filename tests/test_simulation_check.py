@@ -10,10 +10,12 @@ from shioaji.constant import OrderState
 from bot.broker import SjBroker
 from bot.config import Settings
 from bot.events.bus import InMemoryEventBus
+from bot.events.types import NotifyRequested
 from bot.models import MarketTick, PositionInfo
 from bot.paper_broker import PaperApi
 from bot.recorder import TradeRecorder
 from bot.simulation_check import _strategy, run_local
+from bot.strategy import ORDER_CANCEL_MAX_ATTEMPTS, ORDER_CANCEL_RETRY_SECONDS
 from bot.strategy_smile import SmileCurveStrategy
 from bot.trade_cost import buy_cash_required
 from bot.utils import now_tw
@@ -230,6 +232,50 @@ def test_stale_cancel_requested_only_once(tmp_path):
         _update_at(strategy, clock, 1121.0)
         _update_at(strategy, clock, 1130.0)
     assert cancel.call_count == 1
+    # 成功送出後，過了重試間隔也不重送。
+    with patch.object(strategy.broker, "cancel_order") as cancel:
+        _update_at(strategy, clock, 1300.0)
+    assert cancel.call_count == 0
+
+
+@pytest.mark.parametrize("failure", [{"return_value": None}, {"side_effect": RuntimeError("broker down")}])
+def test_stale_cancel_failure_retries_with_spacing_then_succeeds_once(tmp_path, failure):
+    """取消送出失敗（回 None 或丟例外）要重試，但不能每次輪詢都送；成功後不再送。"""
+    strategy, api, clock = _timeout_buy(tmp_path)
+    with patch.object(strategy.broker, "cancel_order", **failure) as cancel:
+        _update_at(strategy, clock, 1121.0)
+        assert cancel.call_count == 1
+        _update_at(strategy, clock, 1121.0 + ORDER_CANCEL_RETRY_SECONDS - 1)
+        assert cancel.call_count == 1
+    assert strategy._has_pending("0050")
+    with patch.object(strategy.broker, "cancel_order") as cancel:
+        _update_at(strategy, clock, 1121.0 + ORDER_CANCEL_RETRY_SECONDS)
+        _update_at(strategy, clock, 1121.0 + ORDER_CANCEL_RETRY_SECONDS * 3)
+    assert cancel.call_count == 1
+
+
+def test_stale_cancel_failure_retry_cancels_and_frees_symbol(tmp_path):
+    strategy, api, clock = _timeout_buy(tmp_path)
+    with patch.object(strategy.broker, "cancel_order", return_value=None):
+        _update_at(strategy, clock, 1121.0)
+    _update_at(strategy, clock, 1121.0 + ORDER_CANCEL_RETRY_SECONDS)
+    assert api.trades[0].status.status.value == "Cancelled"
+    assert not strategy._has_pending("0050")
+
+
+def test_stale_cancel_gives_up_after_max_attempts_and_alerts_once(tmp_path, caplog):
+    strategy, api, clock = _timeout_buy(tmp_path)
+    alerts = []
+    strategy._publisher.subscribe(NotifyRequested, alerts.append)
+    with patch.object(strategy.broker, "cancel_order", return_value=None) as cancel, \
+            caplog.at_level("ERROR"):
+        for step in range(ORDER_CANCEL_MAX_ATTEMPTS + 3):
+            _update_at(strategy, clock, 1121.0 + ORDER_CANCEL_RETRY_SECONDS * step)
+    assert cancel.call_count == ORDER_CANCEL_MAX_ATTEMPTS
+    assert len(alerts) == 1 and "0050" in alerts[0].text
+    assert any(r.levelname == "ERROR" and "0050" in r.getMessage() for r in caplog.records)
+    # 出場要保持可用：不拉 Kill Switch。
+    assert not strategy.risk.is_kill_switch_engaged()
 
 
 def test_stale_cancel_disabled_when_timeout_zero(tmp_path):
@@ -287,7 +333,13 @@ def test_smile_unsupported_symbol_raises_at_construction(tmp_path):
         setup(tmp_path, symbols=["00878"])
 
 
-@pytest.mark.parametrize("content", ["{broken", '{"0050": {"reference": 100}}'])
+@pytest.mark.parametrize("content", [
+    "{broken", '{"0050": {"reference": 100}}',
+    "",                                                      # 寫到一半當掉留下的空檔
+    '{"0050": {"reference": 100, "tiers_done": [0], "bottom_dates": [], "lots": [{"entry_price": 98',
+    "[]", "null", '{"0050": "x"}',                          # 合法 JSON 但不是狀態檔的形狀
+    '{"0050": {"reference": 100, "tiers_done": [], "bottom_dates": [], "lots": [{"price": 98}]}}',
+])
 def test_smile_corrupt_state_fails_closed(tmp_path, content):
     strategy, _ = setup(tmp_path)
     path = strategy._smile_state_path
@@ -296,6 +348,35 @@ def test_smile_corrupt_state_fails_closed(tmp_path, content):
     with pytest.raises(RuntimeError) as err:
         _strategy(strategy.settings, strategy.broker, tmp_path)
     assert str(path.resolve()) in str(err.value) and ".bak" in str(err.value)
+
+
+@pytest.mark.parametrize("lost", ["deleted", "emptied"])
+def test_smile_lost_state_with_open_position_refuses_to_start(tmp_path, lost):
+    """狀態檔不見或變成空的、但成交紀錄還有持倉：不能當成沒有部位重新開始買，啟動就要失敗。"""
+    strategy, api = setup(tmp_path)
+    tick(strategy, 100)
+    tick(strategy, 98)
+    assert strategy.positions["0050"].quantity == 10
+    if lost == "deleted":
+        strategy._smile_state_path.rename(strategy._smile_state_path.with_name("smile_state.lost"))
+    else:
+        strategy._smile_state_path.write_text("{}", encoding="utf-8")
+    restored = _strategy(strategy.settings, strategy.broker, tmp_path)
+    with pytest.raises(RuntimeError, match="do not reconcile"):
+        restored._run_startup_safety_and_restore()
+    assert len(api.trades) == 1
+
+
+def test_smile_unresolved_order_from_previous_run_refuses_to_start(tmp_path):
+    """上一次執行留下還沒成交也沒取消的委託：重啟後不知道它會不會成交，不能直接開始交易。"""
+    strategy, api = setup(tmp_path, auto_fill=False)
+    tick(strategy, 100)
+    tick(strategy, 98)
+    assert len(api.trades) == 1 and strategy._has_pending("0050")
+    restored = _strategy(strategy.settings, strategy.broker, tmp_path)
+    with pytest.raises(RuntimeError, match="Unresolved simulation orders"):
+        restored._run_startup_safety_and_restore()
+    assert len(api.trades) == 1
 
 
 def test_smile_state_save_keeps_previous_backup(tmp_path):
@@ -498,6 +579,19 @@ def test_live_kill_switch_file_blocks_simulation_buy(tmp_path):
     tick(strategy, 100)
     tick(strategy, 98)
     assert strategy.risk.is_kill_switch_engaged()
+    assert api.trades == []
+
+
+def test_smile_tick_refuses_to_act_when_connected_api_is_not_simulation(tmp_path):
+    """連線中的 API 不是模擬（或設定被改成非模擬）：微笑策略每個 tick 都先檢查，不產生任何委託。"""
+    strategy, api = setup(tmp_path)
+    tick(strategy, 100)
+    with patch.object(type(api), "simulation", new=False):
+        with pytest.raises(RuntimeError, match="must be connected to simulation"):
+            tick(strategy, 98)
+    strategy.settings.simulation = False
+    with pytest.raises(RuntimeError, match="must be connected to simulation"):
+        tick(strategy, 98)
     assert api.trades == []
 
 

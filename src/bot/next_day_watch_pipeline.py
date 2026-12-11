@@ -43,7 +43,7 @@ from bot.pipeline_shared import (
     prepare_report_payload_for_storage,
     persist_report_evidence,
 )
-from bot.llm_analyzer import GeminiClient, gemini_call
+from bot.llm_analyzer import TRUNCATED_WARNING, GeminiClient, gemini_call
 from bot.market_macro import fetch_macro_snapshot, load_supply_chain, macro_to_dict
 from bot.news_fetcher import fetch_today_news, news_to_compact_text
 from bot.events.pipeline_helpers import PipelineProgress, publish_pipeline_completed
@@ -528,6 +528,14 @@ def _catalyst_text(events: List[Dict[str, Any]]) -> str:
 # ----------------------------------------------------------------------
 
 
+def _model_failure(info: Dict[str, Any]) -> str:
+    """gemini_call 沒有回覆時的原因：被熔斷擋下、呼叫失敗，或回了空字串。"""
+    reason = str(info.get("error") or info.get("validation_error") or "").strip()
+    if info.get("deferred"):
+        return f"模型暫停中，這次沒有送出：{reason or '未知原因'}"
+    return reason or "回覆是空的"
+
+
 def run_next_day_watch(
     *,
     mode: str = "draft",
@@ -637,7 +645,19 @@ def run_next_day_watch(
     # 後續才以 LLM 結果取代。這樣停用／逾時／失敗時不會遺失已驗證事件。
     report.event_focus = _events_to_event_focus(events)
     catalyst_text = _catalyst_text(events)
-    progress.complete("catalysts", success=True, message=f"{len(events)} events")
+    # 目標日那個月的行事曆月檔不存在＝資料未取得（抓取失敗或沒抓過），不能當成「當天沒有法說會」。
+    calendar_gap = ""
+    try:
+        from bot.conference_calendar import missing_calendar_months, missing_months_note
+        calendar_gap = missing_months_note(missing_calendar_months(target, target, root))
+    except Exception:
+        log.debug("檢查行事曆月檔失敗", exc_info=True)
+    if calendar_gap:
+        report.errors.append(f"calendar: {calendar_gap}")
+        catalyst_text += f"\n（注意：{calendar_gap}）"
+        log.warning(calendar_gap)
+    progress.complete("catalysts", success=not calendar_gap,
+                      message=f"{len(events)} events" + ("；法說會行事曆資料未取得" if calendar_gap else ""))
 
     # ---- 4. 候選池 + 強勢度掃描 ----
     log.info("[4/7] 組候選池 + 掃描今日強勢度 ...")
@@ -684,6 +704,7 @@ def run_next_day_watch(
             raw, _info = gemini_call(
                 "next_day_radar",
                 client=client,
+                root=root,
                 metadata={"task": "next_day_radar", "mode": mode, "target": target.isoformat()},
                 target_date=target.isoformat(),
                 mode=mode,
@@ -708,6 +729,15 @@ def run_next_day_watch(
                         len(report.carry_themes), len(report.event_focus),
                         len(report.strong_carry_llm), report.market_tone,
                     )
+                    if _info.get("truncated"):
+                        report.errors.append(f"next_day_radar: {TRUNCATED_WARNING}（已採用可解析的部分）")
+                elif _info.get("truncated"):
+                    report.errors.append(f"next_day_radar: {TRUNCATED_WARNING}，無法解析成 JSON")
+                else:
+                    report.errors.append("next_day_radar: 模型回覆不是可解析的 JSON")
+            else:
+                # 模型被擋或呼叫失敗時不能當成「沒有題材」默默略過
+                report.errors.append(f"next_day_radar: 模型沒有回覆（{_model_failure(_info)}）")
         except Exception as e:
             log.exception("next_day_radar 失敗")
             report.errors.append(f"next_day_radar: {e}")
@@ -878,6 +908,7 @@ def run_next_day_watch(
             raw, info = gemini_call(
                 "next_day_brief",
                 client=client,
+                root=root,
                 metadata={"task": "next_day_brief", "mode": mode, "target": target.isoformat()},
                 target_date=target.isoformat(),
                 mode=mode,
@@ -887,9 +918,15 @@ def run_next_day_watch(
                 catalyst_text=catalyst_text,
             )
             if raw:
+                if info.get("truncated"):
+                    # brief 是純文字，截斷了仍會存檔：內文附警告，並記進 errors。
+                    raw = raw.rstrip() + f"\n\n> ⚠️ {TRUNCATED_WARNING}\n"
+                    report.errors.append(f"next_day_brief: {TRUNCATED_WARNING}")
                 report.brief_md = raw
                 report.brief_prompt_id = info.get("prompt_id", "")
                 report.brief_prompt_version = info.get("prompt_version", "")
+            else:
+                report.errors.append(f"next_day_brief: 模型沒有回覆（{_model_failure(info)}）")
         except Exception as e:
             log.exception("next_day_brief 失敗")
             report.errors.append(f"next_day_brief: {e}")

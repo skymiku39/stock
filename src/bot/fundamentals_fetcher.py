@@ -1408,7 +1408,12 @@ def _parse_quarterly_raw(raw: Dict[str, Any], ticker: str) -> Optional[Dict[str,
     # 營業收入只在「一般業 / 保險業」有意義；金融、證券、金控以淨收益概念呈現，
     # 為避免毛利率/營益率誤導，僅在抓得到 "營業收入" 時計算三率。
     revenue = _financial_number(_pick_key(raw, ["營業收入"], excludes=["外"]))
-    gross = _financial_number(raw.get("營業毛利（毛損）淨額", _pick_key(raw, ["營業毛利"])))
+    if revenue is None and "收入" in raw and "支出" in raw:
+        # 「其他業」（OpenAPI t187ap06_*_mim、MOPS t163sb04 的最後一張表；1409、1718、2207、2905）
+        # 的表頭是「收入」「支出」，沒有毛利與營業利益。只認完整欄名「收入」且同一列有「支出」，
+        # 不用包含比對，才不會抓到「利息收入」「其他收入」或金融、證券業的「淨收益」「收益」。
+        revenue = _financial_number(raw["收入"])
+    gross =_financial_number(raw.get("營業毛利（毛損）淨額", _pick_key(raw, ["營業毛利"])))
     op_income = _financial_number(_pick_key(raw, ["營業利益"]))
     # 本期淨利：排除「繼續營業單位」「綜合損益」「歸屬」等變體
     net_income = _financial_number(

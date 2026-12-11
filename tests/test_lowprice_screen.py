@@ -302,6 +302,62 @@ def test_screen_end_to_end(tmp_path: Path, monkeypatch):
     assert Path(paths["latest"]).exists() and Path(paths[as_of]).exists()
 
 
+@pytest.mark.parametrize("industry, expected", [
+    ("金融保險業", True), ("證券業", True), ("水泥工業", False), ("", False), (None, False)])
+def test_is_financial_industry(industry, expected):
+    assert ls.is_financial_industry(industry) is expected
+
+
+def test_broker_with_general_statement_format_gets_financial_note(tmp_path: Path, monkeypatch):
+    """證券商的資產負債表有「流動資產」欄，quarterly_balance 標成 general；改看產業別加註記。"""
+    days = [(D(2026, 9, 1) + dt.timedelta(days=i)).isoformat() for i in range(61)]
+    symbols = {"1101": "水泥工業", "6005": "金融保險業"}
+    _write_cache(tmp_path, days, {s: (lambda i: 10.0 + i * 0.1) for s in symbols})
+    monkeypatch.setattr("bot.lowprice_universe.cached_sessions",
+                        lambda root: [D.fromisoformat(d) for d in days])
+    as_of = days[-1]
+    db = _db(tmp_path)
+    try:
+        c = db.conn
+        period = ls.latest_known_quarter(D.fromisoformat(as_of))
+        for s, industry in symbols.items():
+            for ym, v in _months(last=ls.latest_known_month(D.fromisoformat(as_of))).items():
+                c.execute("INSERT INTO monthly_revenue (symbol, year_month, revenue, yoy_pct) VALUES (?, ?, ?, 5)",
+                          (s, ym, v))
+            for p, eps in (("2025Q2", 0.5), ("2025Q4", 1.0), ("2026Q2", 0.6)):
+                c.execute("INSERT INTO quarterly_report (symbol, period, eps) VALUES (?, ?, ?)", (s, p, eps))
+            c.execute("INSERT INTO stock_info (symbol, name, listed_date, industry) VALUES (?, ?, '1990-01-01', ?)",
+                      (s, s, industry))
+            for y in (2021, 2022, 2023):
+                c.execute("INSERT INTO ex_rights_events (symbol, ex_date, kind, cash_dividend) VALUES (?, ?, '息', 1)",
+                          (s, f"{y}-07-01"))
+            # 兩檔的報表格式都是 general（資料庫不改）
+            c.execute("INSERT INTO quarterly_balance (symbol, period, market, statement_type, bvps, debt_ratio, "
+                      "total_equity) VALUES (?, ?, 'sii', 'general', 8.0, ?, 1)",
+                      (s, period, 40.0 if s == "1101" else 85.5))
+        c.execute("INSERT INTO trading_attention (market, symbol, name, notice_date, info) "
+                  "VALUES ('twse', '9999', '', ?, 'x')", (as_of,))
+        c.commit()
+        universe = {"as_of": as_of, "generated_at": "x", "params": {"window": 20}, "rows": [
+            {"symbol": s, "name": s, "market": "twse", "close": 16.0, "avg_volume_lots": 1000.0,
+             "min_volume_lots": 800.0, "traded_days": 20} for s in symbols]}
+        config = json.loads((Path(__file__).resolve().parents[1] / "config/lowprice_screen.json")
+                            .read_text(encoding="utf-8"))
+        config["financial"]["dividend_coverage_file"] = None
+        result = ls.screen(tmp_path, db=db, universe=universe, config=config)
+        stored = dict(c.execute("SELECT symbol, statement_type FROM quarterly_balance"))
+    finally:
+        db.close()
+    rows = {r["symbol"]: r for r in result["rows"]}
+    assert rows["6005"]["result"] == rows["1101"]["result"] == "pass"
+    assert rows["6005"]["reference"]["financial_industry"] is True
+    assert rows["6005"]["reference"]["statement_type"] == "general"        # 原欄位照實保留
+    assert rows["1101"]["reference"]["financial_industry"] is False
+    assert stored == {"1101": "general", "6005": "general"}
+    md = ls.render_markdown(result)
+    assert "| 85.50* |" in md and "| 40.00 |" in md and "40.00*" not in md
+
+
 # ---------------------------------------------------------------- #65 名單匯出
 
 def _result(as_of, results):

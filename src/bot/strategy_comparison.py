@@ -29,7 +29,7 @@ from bot.random_entry import (DEFAULT_SEED, flat_metrics, percentile, smile_rand
                               swing_random_baseline)
 from bot.smile_curve_backtest import SmileCurveBacktester
 from bot.smile_execution import SmileExecution
-from bot.stock_db import StockDB, default_db_path
+from bot.swing_backtest import open_readonly_db
 from bot.swing_backtest import SwingBacktester, SwingParams, load_histories
 
 TRAIN = ("2020-01-02", "2023-12-31")
@@ -220,7 +220,7 @@ def evaluate(name: str, axes, run_train: Callable[[dict], object],
 
 def validation_index_mdd(root: Path, symbols: Sequence[str]) -> Optional[float]:
     """驗證段的等權指數最大回撤（讀資料庫）。"""
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         warm, events = load_histories(db, symbols, start=SWING_WARMUP_START, end=VALIDATION[1])
     finally:
@@ -243,7 +243,7 @@ def rejudge(result: dict, index_mdd: Optional[float]) -> dict:
 def run_comparison(root: Path, *, validate: bool = True, runs: int = RANDOM_RUNS,
                    symbols: Optional[Sequence[str]] = None, log=lambda message: None) -> dict:
     symbols = list(symbols or load_universe(root / "config" / "backtest_universe.json"))
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         data = dict(train=load_histories(db, symbols, start=TRAIN[0], end=TRAIN[1]),
                     valid=load_histories(db, symbols, start=VALIDATION[0], end=VALIDATION[1]),

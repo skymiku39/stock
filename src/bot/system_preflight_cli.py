@@ -25,10 +25,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--imports", action="store_true", help="逐一 import 所有 bot 模組")
     parser.add_argument("--json", action="store_true", help="輸出 JSON")
     parser.add_argument("--skip-audit", action="store_true",
-                        help="略過完整資料稽核（正式資料約 5 分鐘）；完整稽核請另跑 stock-data-audit")
+                        help="略過完整資料稽核（正式資料空閒時數分鐘，有其他行程寫入資料庫時可能到 40 分鐘）；"
+                             "完整稽核請另跑 stock-data-audit")
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
+    audit_progress = None
+    if not args.skip_audit:
+        # 先說一聲，之後每個稽核階段開始與結束各印一行，才不會被當成卡住。
+        # 寫到這裡取得的 stderr：--json 的輸出不受影響，下面 --json --imports 的重導也不會吃掉進度。
+        stream = sys.stderr
+        print("完整資料稽核進行中：要逐檔核對 raw hash，空閒時數分鐘，有其他行程寫入資料庫時可能到 40 分鐘；"
+              "每個階段開始與結束會印一行。只想快速檢查請加 --skip-audit。", file=stream, flush=True)
+
+        def audit_progress(line: str) -> None:
+            print(line, file=stream, flush=True)
     # Optional dashboard/market packages can log deprecation notices while
     # being imported.  Keep --json a strict JSON stream for CI and schedulers.
     with contextlib.ExitStack() as stack:
@@ -41,6 +52,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             settings=settings,
             check_imports=args.imports,
             check_audit=not args.skip_audit,
+            audit_progress=audit_progress,
         )
     if args.json:
         print(json.dumps(report_to_dict(report), ensure_ascii=False, indent=2, default=str))

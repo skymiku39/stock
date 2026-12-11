@@ -270,7 +270,7 @@ def execute_task(kind, params, root, progress):
 
     if kind == "movers":
         from bot.market_movers import fetch_market_movers
-        progress("掃描全市場 MIS 報價，首次約需 10–20 秒")
+        progress("掃描全市場 MIS 報價，約需 90～100 秒")
         data = fetch_market_movers(root=root, **params).to_dict()
         if data.get("errors") and not data.get("rows"):
             raise ValueError("；".join(data["errors"]))

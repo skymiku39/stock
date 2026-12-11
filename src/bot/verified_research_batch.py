@@ -13,9 +13,94 @@ from bot.utils import now_tw
 from bot.research_symbols import sec_symbol, supported_ticker
 
 
+# 每批結束後呼叫 on_batch(state)。每日研究用它把進度寫回當天的 status.json；
+# 用模組屬性而不是 main() 的參數，命令列介面與既有呼叫端都不用改。
+on_batch = None
+
+
 def write_json(path, value):
     from bot.runtime_state import atomic_json
     atomic_json(path, value)
+
+
+# 同一份輸入（同一個輸入指紋）當天被驗證拒收滿這個次數後，停到隔天，不再送給模型。
+# 一輪內的立即重試（--max-attempts）也算次數；資料更新（指紋改變）或換日後重新計數。
+REJECTED_OUTPUT_DAILY_LIMIT = 2
+REJECTED_COUNTS_FILE = 'rejected-output-counts.json'
+# 同一份輸入當天「失敗」（整批被模型拒答、輸出在 max_tokens 截斷、執行例外）滿這個次數後，同樣停到隔天。
+# 整批失敗時該批每一檔各計一次。模型被擋（blocked：服務不可用、限流、熔斷）不計入——那不是這份輸入的問題。
+# 次數記在同一個計數檔、同一筆紀錄的 failed_count 欄位（舊檔沒有這個欄位，當成 0）。
+FAILED_OUTPUT_DAILY_LIMIT = 3
+
+
+def load_rejected_counts(out, today):
+    """讀輸出目錄裡當天的拒收次數：{標的: {輸入指紋: {'count': n, 'last_reason': ...}}}。
+
+    檔案不存在或是別天的 → 空的。檔案損毀 → 當成 0 並印警告：最壞只是每檔多送
+    REJECTED_OUTPUT_DAILY_LIMIT 次；反過來當成「已達上限」會讓一個壞檔停掉整天的研究。
+    """
+    path = Path(out) / REJECTED_COUNTS_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if data.get('date') != today:
+            return {}
+        counts = data['counts']
+        for entries in counts.values():
+            for entry in entries.values():
+                for value in (entry['count'], entry.get('failed_count', 0)):
+                    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                        raise ValueError('count is not a non-negative integer')
+        return counts
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f'WARNING: {path} unreadable ({type(exc).__name__}: {exc}); '
+              'rejected-output counts restart from 0', flush=True)
+        return {}
+
+
+def rejected_entry(counts, ticker, fingerprint):
+    return counts.get(ticker, {}).get(fingerprint, {'count': 0})
+
+
+def record_rejection(out, today, counts, ticker, fingerprint, reason):
+    """記一次拒收並立刻寫檔（行程中斷也不會少算）；回傳這份輸入當天累計的次數。"""
+    entry = counts.setdefault(ticker, {}).setdefault(fingerprint, {'count': 0})
+    entry.update(count=entry['count'] + 1, last_reason=reason, last_rejected_at=now_tw().isoformat())
+    try:
+        write_json(Path(out) / REJECTED_COUNTS_FILE,
+                   {'date': today, 'limit': REJECTED_OUTPUT_DAILY_LIMIT, 'counts': counts})
+    except OSError as exc:  # 寫不進去只影響之後的行程；這個行程內仍照記憶體裡的次數
+        print(f'WARNING: cannot write {REJECTED_COUNTS_FILE}: {exc}', flush=True)
+    return entry['count']
+
+
+def record_failure(out, today, counts, ticker, fingerprint, reason):
+    """記一次失敗（拒答、截斷、執行例外）並立刻寫檔；回傳這份輸入當天累計的失敗次數。"""
+    entry = counts.setdefault(ticker, {}).setdefault(fingerprint, {'count': 0})
+    entry.update(failed_count=entry.get('failed_count', 0) + 1, last_failed_reason=reason,
+                 last_failed_at=now_tw().isoformat())
+    try:
+        write_json(Path(out) / REJECTED_COUNTS_FILE,
+                   {'date': today, 'limit': REJECTED_OUTPUT_DAILY_LIMIT, 'counts': counts})
+    except OSError as exc:
+        print(f'WARNING: cannot write {REJECTED_COUNTS_FILE}: {exc}', flush=True)
+    return entry['failed_count']
+
+
+def capped_failure(entry):
+    """失敗已達上限的結果：沿用 failed，另外標 capped，呼叫端據此不重送、不當成失敗重試。"""
+    reason = str(entry.get('last_failed_reason') or 'failed')
+    count = entry.get('failed_count', 0)
+    return {'status': 'failed', 'capped': True, 'failed_today': count,
+            'reason': f"{reason}；當天已失敗 {count} 次，停到隔天"}
+
+
+def capped_result(entry):
+    """已達上限的結果：沿用 rejected_output，另外標 capped，呼叫端據此不重送、不當成失敗重試。"""
+    reason = str(entry.get('last_reason') or 'rejected output')
+    return {'status': 'rejected_output', 'capped': True, 'rejected_today': entry['count'],
+            'reason': f"{reason}；當天已拒收 {entry['count']} 次，停到隔天"}
 
 
 def backlog(run):
@@ -252,6 +337,8 @@ def _main(argv=None):
     cache = root / 'data/verified_research_cache' / now_tw().date().isoformat()
     pending = []
     prepared = []
+    today = now_tw().date().isoformat()
+    rejected_counts = load_rejected_counts(out, today)
     from bot.research_analysis import analyze
     for ticker in tickers:
         item = {'ticker': ticker, 'sources': inputs[ticker]}
@@ -276,8 +363,20 @@ def _main(argv=None):
                 state['results'][ticker] = {'status': 'completed', 'reused': True,
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
-                pending.append(item)
-                state['results'][ticker] = {'status': 'pending'}
+                entry = rejected_entry(rejected_counts, ticker, item['analysis']['input_fingerprint'])
+                if entry['count'] >= REJECTED_OUTPUT_DAILY_LIMIT:
+                    state['results'][ticker] = capped_result(entry)
+                    print(f"Skip {ticker}: output rejected {entry['count']} times today for the same input "
+                          f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
+                          flush=True)
+                elif entry.get('failed_count', 0) >= FAILED_OUTPUT_DAILY_LIMIT:
+                    state['results'][ticker] = capped_failure(entry)
+                    print(f"Skip {ticker}: model call failed {entry['failed_count']} times today for the same input "
+                          f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
+                          flush=True)
+                else:
+                    pending.append(item)
+                    state['results'][ticker] = {'status': 'pending'}
         if saved.exists() and state['results'][ticker]['status'] != 'completed':
             archived = out / 'attempts' / attempt_id / 'reports' / saved.name
             archived.parent.mkdir(parents=True, exist_ok=True)
@@ -316,7 +415,7 @@ def _main(argv=None):
                 metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
                     'input_source_document_id': receipt.document_id}, **variables)
             write_json(out / ('response-' + attempt_id + '-' + batch_id + '.json'), {'raw': raw, 'info': info})
-            if info.get('deferred') or info.get('error_kind') in {'quota', 'authentication', 'provider'}:
+            if info.get('deferred') or info.get('error_kind') in {'quota', 'billing', 'authentication', 'provider'}:
                 for item in pending[offset:]:
                     state['results'][item['ticker']] = {'status': 'blocked', 'reason': str(info.get('error', 'model paused')),
                         'input_fingerprint': item['analysis']['input_fingerprint'], 'next_retry_at': info.get('next_retry_at')}
@@ -324,6 +423,11 @@ def _main(argv=None):
                 state['updated_at'] = now_tw().isoformat()
                 write_json(out / 'status.json', state)
                 break
+            # 拒答與截斷只影響這一批：標成失敗（下一輪重試），其餘批次照常進行。
+            if info.get('error_kind') == 'content':
+                raise ValueError(str(info.get('error') or 'model refused this batch'))
+            if info.get('truncated'):
+                raise ValueError('model output truncated at max_tokens; batch not parsed')
             parsed = extract_json(raw or '')
             reports = parsed.get('reports', []) if isinstance(parsed, dict) else []
             revalidate(root, batch)
@@ -341,17 +445,45 @@ def _main(argv=None):
                     write_json(cache / (item['ticker'] + '.json'), report)
                     state['results'][item['ticker']] = {'status': 'completed', 'evidence_count': len(item['sources'])}
                 except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
-                    state['results'][item['ticker']] = {'status': 'rejected_output', 'reason': str(exc)}
+                    fingerprint = item['analysis']['input_fingerprint']
+                    count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+                    if count >= REJECTED_OUTPUT_DAILY_LIMIT:
+                        # 這次就用完當天的次數：直接標成已達上限，這一輪不再為它立即重試。
+                        state['results'][item['ticker']] = capped_result(
+                            rejected_entry(rejected_counts, item['ticker'], fingerprint))
+                        print(f"{item['ticker']}: output rejected {count} times today for the same input "
+                              f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data",
+                              flush=True)
+                    else:
+                        state['results'][item['ticker']] = {'status': 'rejected_output', 'reason': str(exc),
+                                                            'rejected_today': count}
         except Exception as exc:
+            # 拒答、截斷、執行例外：這一批每一檔各計一次；滿 FAILED_OUTPUT_DAILY_LIMIT 次就停到隔天。
             for item in batch:
-                state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc)}
+                fingerprint = item['analysis']['input_fingerprint']
+                count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+                if count >= FAILED_OUTPUT_DAILY_LIMIT:
+                    state['results'][item['ticker']] = capped_failure(
+                        rejected_entry(rejected_counts, item['ticker'], fingerprint))
+                    print(f"{item['ticker']}: model call failed {count} times today for the same input "
+                          f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data", flush=True)
+                else:
+                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc),
+                                                        'failed_today': count}
         state['updated_at'] = now_tw().isoformat()
         write_json(out / 'status.json', state)
+        if on_batch is not None:
+            try:
+                on_batch(state)
+            except Exception as exc:  # 進度回報失敗不能中斷研究
+                print(f'progress hook failed: {exc}', flush=True)
         print(f'Batch {batch_id}: ' + str({i['ticker']: state['results'][i['ticker']]['status'] for i in batch}), flush=True)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
     summary = summarize(root, out, state)
-    if any(r['status'] in {'failed', 'rejected_output', 'verification_failed'} for r in state['results'].values()):
+    # 已達當天拒收或失敗上限的標的不算「可立即重試的失敗」：回 2 會讓 main() 與排程器馬上再跑一次。
+    if any(r['status'] in {'failed', 'rejected_output', 'verification_failed'} and not r.get('capped')
+           for r in state['results'].values()):
         return 2
     return 0 if summary['complete'] else 3
 

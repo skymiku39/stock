@@ -87,7 +87,75 @@ def _hours_since(value: str, now: dt.datetime) -> Optional[float]:
     return (now - then).total_seconds() / 3600
 
 
-def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
+# 排程工作多久沒有成功要警告：max(最少天數, 排程間隔的倍數)。
+# 只在平日跑的工作（每日一次的時段工作、有時間窗或只在盤中跑的）另用較寬的天數：
+# 排程器不判斷休市日，但長假時電腦常整段關機，最長連假約 9 天，不能一開機就誤報。
+STALE_SUCCESS_MIN_DAYS = 3
+STALE_SUCCESS_INTERVAL_MULTIPLE = 3
+STALE_SUCCESS_WEEKDAY_JOB_DAYS = 10
+
+
+def _job_definitions(root: Path, settings: Any) -> Optional[Dict[str, tuple]]:
+    """排程器照目前設定會建立的工作：{名稱: (間隔分鐘, 是否只在平日跑)}。設定不完整時回 None。
+
+    狀態檔沒有記錄間隔與是否啟用，所以直接用排程器的工作定義（只組清單，不啟動任何東西）。
+    """
+    if settings is None:
+        return None
+    try:
+        from types import SimpleNamespace
+
+        from bot.scheduler import Scheduler
+        jobs = Scheduler._build_jobs(SimpleNamespace(settings=settings, project_root=Path(root)))
+    except Exception:  # 測試用的精簡設定、或設定缺欄位：改用保守的固定門檻
+        return None
+    return {j.name: (int(j.interval_min),
+                     bool(j.run_once_per_day or j.window_start is not None or j.market_hours_only))
+            for j in jobs}
+
+
+def stale_success_hours(interval_min: int, weekday_only: bool) -> float:
+    """這個工作超過幾小時沒有成功就算太久。"""
+    floor_days = STALE_SUCCESS_WEEKDAY_JOB_DAYS if weekday_only else STALE_SUCCESS_MIN_DAYS
+    return max(floor_days * 24.0, interval_min / 60.0 * STALE_SUCCESS_INTERVAL_MULTIPLE)
+
+
+def _stale_jobs(status: Dict[str, Any], definitions: Optional[Dict[str, tuple]], now: dt.datetime,
+                skip: set) -> List[str]:
+    """啟用中的工作裡，太久沒有成功（或啟用後從未成功）的；skip 是已經列為問題或視為停用的。"""
+    jobs = status.get("jobs") or {}
+    config = status.get("config") if isinstance(status.get("config"), dict) else {}
+    running_for = _hours_since(config.get("started_at") or "", now)  # 舊版排程器沒有這一欄
+    if definitions is None:  # 不知道哪些啟用、間隔多少：只看狀態檔裡最近還有動靜的，門檻用最寬的
+        definitions = {}
+        for name, job in jobs.items():
+            idle = _hours_since(job.get("finished_at") or job.get("started_at") or "", now)
+            if idle is not None and idle <= RETIRED_JOB_DAYS * 24:
+                definitions[name] = (0, True)
+        running_for = None
+    out = []
+    for name, (interval_min, weekday_only) in sorted(definitions.items()):
+        if name in skip:
+            continue
+        job = jobs.get(name) if isinstance(jobs.get(name), dict) else {}
+        limit = stale_success_hours(interval_min, weekday_only)
+        last = str(job.get("last_success_at") or "")
+        if not last and job.get("state") == "succeeded":  # 舊紀錄沒有 last_success_at
+            last = str(job.get("finished_at") or "")
+            if not last:
+                continue
+        if last:
+            age = _hours_since(last, now)
+            if age is not None and age > limit:
+                out.append(f"{name}：已 {age / 24:.0f} 天沒有成功（最後成功 {last}；"
+                           f"超過 {limit / 24:.0f} 天就提醒）")
+        elif running_for is not None and running_for > limit:
+            out.append(f"{name}：啟用後沒有成功過（排程器自 {config.get('started_at')} 起執行；"
+                       f"超過 {limit / 24:.0f} 天就提醒）")
+    return out
+
+
+def _scheduler(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
     status = read_json(root / "data/scheduler_status.json")
     if not status:
         return [_check("排程器", FAIL, "找不到 data/scheduler_status.json")]
@@ -95,20 +163,41 @@ def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
     out = [_check("排程器心跳", OK if age is not None and age * 60 <= 10 else FAIL,
                   f"最後心跳 {status.get('heartbeat_at', '未知')}")]
     problems, retired = [], []
+    reported = set()
     for name, job in sorted((status.get("jobs") or {}).items()):
         state = job.get("state", "")
         if state in {"succeeded", "running", "busy", "dry_run"}:
             continue
+        reported.add(name)
         # 狀態檔會留著已從設定停用的工作；兩週沒有任何動靜的視為已停用，不當成問題。
         idle = _hours_since(job.get("finished_at") or job.get("started_at") or "", now)
         if idle is not None and idle > RETIRED_JOB_DAYS * 24:
             retired.append(name)
             continue
+        reason = str(job.get("error") or "").strip()
         problems.append(f"{name}：{state}（最後成功 {job.get('last_success_at') or '無紀錄'}；"
-                        f"下次重試 {job.get('next_retry_at') or '未排定'}）")
+                        f"下次重試 {job.get('next_retry_at') or '未排定'}"
+                        + (f"；原因 {reason[:160]}" if reason else "") + "）")
+    # 狀態是 running／busy／succeeded 的工作也要看最後成功時間：研究曾經兩個月沒有成功，
+    # 但每次檢查時剛好在執行中，所以一直顯示正常。上面已經列出的（訊息裡有最後成功時間）不重複。
+    problems += _stale_jobs(status, _job_definitions(root, settings), now, reported)
     out.append(_check("排程工作", WARN if problems else OK,
                       ("；".join(problems) if problems else "執行中的工作上次都成功")
                       + (f"（{RETIRED_JOB_DAYS} 天以上沒有執行、視為已停用：{'、'.join(retired)}）" if retired else "")))
+    # 排程器的設定與工作清單只在啟動時讀一次；之後改了 .env 或排程器程式，要重啟才生效。
+    # 只有 .env 與排程器程序自己載入的模組有變才警告；其他程式（文件、測試不算在內）由各工作
+    # 另開的程序載入，下一輪就是新的，只列為資訊。
+    from bot.runtime_state import scheduler_code_changes, scheduler_restart_reasons
+    reasons = scheduler_restart_reasons(root, status)
+    if reasons:
+        out.append(_check("排程器需要重啟", WARN, "；".join(reasons) + "。重啟排程器後才會生效"))
+    other = scheduler_code_changes(root, status)["other"]
+    if other:
+        names = [n[len("src/bot/"):] if n.startswith("src/bot/") else n for n in other]
+        out.append(_check("排程器啟動後的程式變更", INFO,
+                          f"{len(names)} 個排程器沒有載入的檔案有變更（{'、'.join(names[:5])}"
+                          f"{' 等' if len(names) > 5 else ''}）；各工作另開程序執行，下一輪就會用到，不需要重啟排程器",
+                          changed=names))
     return out
 
 
@@ -138,11 +227,37 @@ def _news(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
         age = _hours_since(rss.get("collected_at", ""), now)
         # 來源分好幾輪才抓完一遍；正常率只看已經輪到的來源。
         bad = age is None or age > 3 or (seen and good / seen < 0.7)
+        # 不正常的來源列出名稱、原因與從哪天開始；少數來源長期被拒（403、406）不算警告，但要看得到。
+        states = rss.get("feeds") if isinstance(rss.get("feeds"), dict) else {}
+        since = rss.get("failing_since") if isinstance(rss.get("failing_since"), dict) else {}
+        failed = [str(n) for n in rss.get("feeds_failed") or []]
+        notes = []
+        for feed in failed[:8]:
+            reason = str(states.get(feed) or "")[:40]
+            start = str(since.get(feed) or "")
+            tail = "，".join(x for x in (reason, f"自 {start} 起" if start else "") if x)
+            notes.append(f"{feed}（{tail}）" if tail else feed)
         out.append(_check("RSS 存檔", WARN if bad else OK,
                           f"已輪到的 {seen} 個來源中 {good} 個正常（共 {total} 個），累積 {rss.get('total_items', 0)} 則，"
-                          f"上次收集 {rss.get('collected_at', '未知')}",
-                          failed=rss.get("feeds_failed", [])))
+                          f"上次收集 {rss.get('collected_at', '未知')}"
+                          + (f"；不正常：{'、'.join(notes)}{' 等' if len(failed) > 8 else ''}" if notes else ""),
+                          failed=failed))
     return out
+
+
+REVENUE_DUE_DAY = 12     # 月營收的申報期限是次月 10 日；多留兩天緩衝，次月 12 日起才算「應該已經有」
+
+
+def latest_due_revenue_month(today: dt.date) -> str:
+    """今天為止申報期限（含緩衝）已過的最新月營收月份（YYYY-MM）。
+
+    12 月 12 日起是 11 月，12 月 11 日以前是 10 月。新鮮度檢查、FinMind 交叉核對的「尚未到期」
+    與每日收集的「月營收更正重抓」共用這一條規則。
+    """
+    month = today.replace(day=1)
+    for _ in range(1 if today.day >= REVENUE_DUE_DAY else 2):
+        month = (month - dt.timedelta(days=1)).replace(day=1)
+    return month.strftime("%Y-%m")
 
 
 def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) -> List[Dict[str, Any]]:
@@ -171,10 +286,7 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
                           + (f"；落後：{sample}{' 等' if len(behind) > 8 else ''}" if behind else ""),
                           behind=behind))
     out.append(_dated(str(valuation)[:10], expected, "本益比／殖利率", 3, 6))
-    month = now.date().replace(day=1)
-    for _ in range(1 if now.day >= 12 else 2):       # 月營收在次月 10 日前公布
-        month = (month - dt.timedelta(days=1)).replace(day=1)
-    want = month.strftime("%Y-%m")
+    want = latest_due_revenue_month(now.date())
     got = str(revenue).replace("/", "-")[:7]
     out.append(_check("月營收", OK if got >= want else WARN if got else FAIL,
                       f"最新 {got or '無'}（預期至少 {want}）"))
@@ -434,7 +546,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         extended = []
     expected = expected_market_date(now)
     steps: List[Callable[[], Any]] = [
-        lambda: _scheduler(root, now),
+        lambda: _scheduler(root, now, settings),
         lambda: _collection(root, now),
         lambda: _news(root, now),
         lambda: _prices(root, now, core, extended),

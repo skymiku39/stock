@@ -183,6 +183,37 @@ def _fit(lines: list, limit: int = FIELD_LIMIT) -> str:
     return "\n".join(out) or "-"
 
 
+def _fit_fields(name: str, lines: list, limit: int = FIELD_LIMIT) -> list:
+    """一個欄位放不下就接著開「（續）」欄位，不丟掉後面的行（模型重點帶連結時很容易超過上限）。"""
+    chunks: list = []
+    current: list = []
+    used = 0
+    for line in lines:
+        line = _clip(line, limit)
+        if current and used + len(line) + 1 > limit:
+            chunks.append(current)
+            current, used = [], 0
+        current.append(line)
+        used += len(line) + 1
+    if current:
+        chunks.append(current)
+    return [{"name": name if i == 0 else f"{name}（續）", "value": "\n".join(chunk), "inline": False}
+            for i, chunk in enumerate(chunks)]
+
+
+WARNINGS_SHOWN = 3
+
+
+def _warning_lines(brief: dict) -> list:
+    """卡片與長文的警告區：前 WARNINGS_SHOWN 則；行情缺漏那則排在最後，被截掉時另外補上。"""
+    from bot.overnight_brief import MISSING_QUOTES_PREFIX
+
+    warnings = [str(w) for w in brief.get("warnings") or []]
+    shown = warnings[:WARNINGS_SHOWN]
+    shown += [w for w in warnings[WARNINGS_SHOWN:] if w.startswith(MISSING_QUOTES_PREFIX)]
+    return [f"• {_clip(w, 200)}" for w in shown]
+
+
 def embed_color(brief: dict) -> int:
     rows = _rows(brief)
     ref = rows.get("^SOX") or rows.get("^IXIC") or rows.get("^GSPC")
@@ -215,13 +246,12 @@ def build_embed(brief: dict, *, image_name: str = "") -> dict:
     if market_ok(brief) and _num(usdtwd):
         add("💱 美元兌新台幣", [f"**{usdtwd:.3f}**"], True)
     if has_summary:
-        add("📝 模型整理的重點", _point_lines(brief, links=True))
+        fields.extend(_fit_fields("📝 模型整理的重點", _point_lines(brief, links=True)))
     else:
         note = str(s.get("note") or "模型摘要尚未產生")
         add("📰 焦點新聞（規則篩選，還沒經過模型整理）", _news_lines(brief, links=True))
         add("⚠️ 模型摘要沒有產生", [_clip(note, 300)])
-    warnings = [str(w) for w in brief.get("warnings") or []]
-    add("⚠️ 注意", [f"• {_clip(w, 200)}" for w in warnings[:3]])
+    add("⚠️ 注意", _warning_lines(brief))
     news = brief.get("news") or {}
     footer = (f"視窗內美國新聞 {news.get('items_in_window', 0)} 則、候選 {len(news.get('candidates') or [])} 則｜"
               f"{DISCLAIMER}")
@@ -247,8 +277,7 @@ def summary_followup_embed(brief: dict) -> dict:
         desc.append(f"👀 {s['outlook']}")
     return {"title": f"美股隔夜重點｜{date_label(brief)}｜模型摘要補送",
             "description": _clip("\n".join(desc), DESC_LIMIT), "color": embed_color(brief),
-            "fields": [{"name": "📝 模型整理的重點",
-                        "value": _fit(_point_lines(brief, links=True)), "inline": False}],
+            "fields": _fit_fields("📝 模型整理的重點", _point_lines(brief, links=True)),
             "footer": {"text": DISCLAIMER}}
 
 
@@ -280,7 +309,7 @@ def detail_text(brief: dict, *, limit: int = 3800, followup: bool = False) -> st
         block("📰 焦點新聞（規則篩選，還沒經過模型整理）", _news_lines(brief, links=False))
         block("⚠️ 模型摘要沒有產生", [_clip(str(s.get("note") or "模型摘要尚未產生"), 300)])
     if not followup:
-        block("⚠️ 注意", [f"• {_clip(str(w), 200)}" for w in (brief.get("warnings") or [])[:3]])
+        block("⚠️ 注意", _warning_lines(brief))
     return _clip("\n".join(lines), limit)
 
 

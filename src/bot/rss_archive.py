@@ -101,14 +101,21 @@ def collect_rss_archive(
     from bot import web_search
 
     log = get_logger("rss-archive")
-    feeds = list(web_search.RSS_FEEDS if feeds is None else feeds)
+    # 停用的來源（Feed.enabled=False）不抓，也不計入來源數與失敗數；舊存檔裡它們的失敗紀錄會在下面清掉。
+    feeds = [f for f in (web_search.RSS_FEEDS if feeds is None else feeds) if getattr(f, "enabled", True)]
     loader = loader or web_search._load_feed
     now = now_tw()
     date = now.date().isoformat()
     path = archive_path(root, date)
     previous = read_json(path)
     if previous.get("date") != date:
-        previous = {}
+        # 換日：各來源「從哪一天開始失敗」接續前一天的紀錄，長期被拒的來源才看得出來。
+        yesterday = read_json(archive_path(root, (now.date() - dt.timedelta(days=1)).isoformat()))
+        carried = yesterday.get("failing_since")
+        previous = {"failing_since": carried} if isinstance(carried, dict) else {}
+    carried = previous.get("failing_since")
+    failing_since: Dict[str, str] = ({str(k): str(v) for k, v in carried.items()}
+                                     if isinstance(carried, dict) else {})
     items: Dict[str, Dict[str, Any]] = {i["url"]: i for i in previous.get("items", []) if i.get("url")}
     feed_status: Dict[str, str] = dict(previous.get("feeds", {}))
     cursor = int(previous.get("cursor", 0)) % max(1, len(feeds))
@@ -155,11 +162,16 @@ def collect_rss_archive(
     known = {f.name for f in feeds}
     feed_status = {k: v for k, v in feed_status.items() if k in known}
     failed = sorted(k for k, v in feed_status.items() if v != "ok")
+    for name in failed:
+        failing_since.setdefault(name, date)
+    # 今天還沒輪到的來源保留前一天的紀錄；輪到且正常的才清掉。
+    failing_since = {k: v for k, v in failing_since.items() if k in known and feed_status.get(k, "") != "ok"}
     summary = {
         "status": "ok" if ordered else "failed", "date": date,
         "collected_at": now_tw().isoformat(timespec="seconds"),
         "feeds_total": len(feeds), "feeds_seen": len(feed_status), "feeds_visited": visited,
         "feeds_ok": len(feed_status) - len(failed), "feeds_failed": failed,
+        "failing_since": failing_since,
         "new_items": added, "total_items": len(ordered),
         "today_items": sum(1 for i in ordered if (i.get("published_at") or "").startswith(date)),
         "tagged_items": sum(1 for i in ordered if i.get("related_tickers")),

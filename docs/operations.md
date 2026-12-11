@@ -17,8 +17,58 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
 
 `data/scheduler_status.json` 的 `heartbeat_at` 只表示排程器存活。檢查實際成果請看
 `jobs.<任務>.state`、`exit_code`、`started_at`、`finished_at`、`last_success_at` 與 `log_path`。
-狀態分為 `running`、`succeeded`、`failed`、`timed_out`、`interrupted`、`dry_run`；
+狀態分為 `running`、`succeeded`、`failed`、`timed_out`、`interrupted`、`dry_run`，以及
+`research`／`collection`／`daily_inputs` 專用的 `busy`、`blocked`、`partial`；
 啟動時若發現上次仍為 running，會標記 interrupted。dry-run 不更新真正的成功時間。
+
+結束碼與重試（`jobs.<任務>.error` 會寫原因，同一行也寫在該次的工作日誌結尾）：
+
+- `0` 成功，連續失敗次數歸零。
+- `4` busy：另一個行程持有同一個鎖（`error` 會寫是哪個鎖、排程器看到誰正在跑）。不算失敗，60 秒後再試。
+  `research` 執行期間每小時的 `collection` 都會是 busy，屬正常。
+- `3` blocked／partial：模型被擋或當天還沒做完。不算失敗、不歸零；`research` 依
+  `data/daily_research/<日期>/status.json` 的 `next_retry_epoch` 等待，沒有就等一個正常間隔。
+- `124` 逾時；其他非零為失敗，`error` 會附上工作日誌最後一行輸出（通常是例外訊息）。
+  失敗後每 `SCHEDULER_FAILURE_RETRY_SECONDS`（預設 300 秒）重試，最多
+  `SCHEDULER_FAILURE_MAX_RETRIES`（預設 2）次，之後回到正常間隔；一天一次的工作在時段內每 5 分鐘重試。
+
+**哪些變更要重啟排程器才生效：** 每個工作都另開程序，所以工作本身的程式與它讀的 `.env`
+（例如 `LLM_PROVIDER`）下一輪就是新的；模型恢復探測也會跟著 `.env` 換提供者。但排程器自己的
+**工作清單、是否啟用、間隔、時間窗、逾時與重試設定**只在啟動時讀一次，`scheduler.py`、`config.py`
+的修改也一樣。狀態檔的 `config.env_changed_since_start` 與資料新鮮度檢查的「排程器需要重啟」
+（系統匣也會顯示）會標示這種情況。
+
+「排程器需要重啟」只在兩種情況警告：`.env` 的修改時間晚於排程器啟動時間（只看時間，不讀內容），
+或排程器程序**自己已經載入**的 `bot.*` 模組檔案內容有變。排程器會把實際載入的模組與載入當下的指紋寫在
+狀態檔的 `runtime.loaded`（延遲載入的模組也會補上）；舊版排程器沒有這一欄時，改用固定的六個檔案
+（`scheduler.py`、`config.py`、`job_process.py`、`runtime_state.py`、`model_recovery.py`、`watch_control.py`）。
+其他變更不警告：文件與測試不在比對範圍；排程器沒有載入的程式、`scripts/*.ps1`、`prompts/*.yaml` 有變時，
+新鮮度檢查只多一行資訊「排程器啟動後的程式變更」（各工作另開程序，下一輪就會用到）。
+
+### 看門狗（`bot.scheduler_watchdog`）
+
+工作排程器每 2 分鐘執行一次，檢查排程器與本機的 Codex app-server，必要時重啟；結果寫在
+`data/watchdog_status.json`，重啟紀錄在 `log/watchdog-events.jsonl`。只看不動手：
+
+```powershell
+.venv\Scripts\python.exe -m bot.scheduler_watchdog --root C:\skymiku\stock --observe-only
+```
+
+- **Codex 只在 `LLM_PROVIDER=codex_app_server` 時檢查。** 看門狗每次執行都重新讀 `.env`；提供者是
+  `claude`、`gemini_gateway`、`gemini` 時，`services.model.status` 是 `skipped`、`reason` 寫「未使用，略過」，
+  不探測、不啟動也不重啟 Codex，Codex 沒在跑也不會讓整體狀態變成 `degraded`。`.env` 讀不出設定時照舊檢查 Codex。
+- **`unidentified`（無法辨識）不是「程序不存在」。** 手動在一般權限的終端機執行時，常讀不到排程器程序的
+  命令列（`observation.unreadable_processes` 是讀不到的同名程序數）。這時如果該服務的排程工作仍在執行中，
+  或狀態檔記錄的 pid 就是其中一個讀不到的程序，狀態是 `unidentified`：不建議啟動、不重啟、不動用重啟額度，
+  `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
+  整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
+  結束碼只有 `ok`、`maintenance` 是 0。
+
+**不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
+工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
+`ModuleNotFoundError` 結束）。開發一律在 git worktree 進行；要更新主工作目錄時，先確認
+`scheduler_status.json` 沒有 `running` 的工作（盯盤除外）。排程器會在每個工作開始與結束時記下
+git HEAD，途中改變時在日誌與 `jobs.<任務>.code_changed_during_run`、`error` 標示。
 
 ## 零、研究系統整合體檢（唯讀）
 
@@ -42,11 +92,17 @@ exact-only 與「我不確定」閘門。即時筆數請以當次 `stock-data-au
 勿沿用其他文件中的歷史 4／43 快照。
 
 若 Windows 上已有舊版 Dashboard 正在執行、導致 `uv run` 無法更新 `.venv\Scripts`
-入口檔，使用等價的模組入口：
+入口檔，使用等價的模組入口（`python -m bot.system_preflight` 也會轉到同一個入口）：
 
 ```powershell
 uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --json
 ```
+
+不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash）：正式資料空閒時數分鐘，有其他行程寫入
+資料庫時可能到 40 分鐘（2026-12-10 實測）。稽核期間每個階段開始與結束各往 stderr 印一行
+（`[稽核] <階段>：開始`、`[稽核] <階段>：完成（N 秒）`），可以看出進行到哪裡、哪一段慢；
+`stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
+同步設定時加 `--skip-audit`（約半分鐘）。
 
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
@@ -127,6 +183,8 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 - `pending`：還沒輪到，下一輪會抓。
 - `behind`：抓過但來源日仍較舊（停牌、下市），同一個目標日不重抓。
 - `failed`：同一個目標日已失敗的標的與原因；每檔最多試三次。
+- `retired`：最新日 K 比目標日舊 90 天以上的標的（下市、長期停牌），不會每天重抓，也不算失敗；
+  恢復交易時由 `history_fetch` 補回。
 
 海外持股（例如 `NVDA US`）沒有 TWSE／TPEx 來源，不在擴充名單內，籌碼也不抓。
 
@@ -144,8 +202,60 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 新納入的標的先只有近一個月日 K；較早的歷史由 `history_fetch` 佇列補：佇列跑完後每天會把
 擴充名單併入一次，並依「月份由近到遠、同一個月內逐檔」的順序回補。
 
+只想補資料、不想動用模型時：
+
+```powershell
+.venv\Scripts\python.exe -m bot.daily_research --root C:\skymiku\stock --collect-only
+```
+
+注意：排程器是常駐程序，`collection` 這類**新增的工作**要重啟排程器後才會出現；
+既有工作的程式改動則在下一次執行時就生效，因為每次都是另開程序。
+
+**模型輸出被拒收的每日上限**：模型的輸出沒通過驗證（`rejected_output`，例如
+`observation is not an exact source field`）時，同一檔、同一份輸入（同一個輸入指紋）一天最多送模型
+2 次（`verified_research_batch.REJECTED_OUTPUT_DAILY_LIMIT`）；一輪內的立即重試（`--max-attempts`，預設 2）
+也算次數，所以第一輪用完 2 次後當天就停，隔天或資料更新（輸入指紋改變）後重新計數。
+
+- 次數記在輸出目錄的 `rejected-output-counts.json`（每日研究是
+  `data\daily_research\<日期>\verified\rejected-output-counts.json`），鍵是日期＋標的＋輸入指紋。
+  檔案損毀時當成 0 次並在工作日誌印 `WARNING ... rejected-output counts restart from 0`。
+- 已達上限的標的在 `status.json` 的 `results` 仍是 `rejected_output`，另有 `capped: true`、
+  `rejected_today` 與原因「…；當天已拒收 N 次，停到隔天」；每日研究的 `status.json` 另列在
+  `rejected_capped`，`summary.txt` 與通知摘要多一行「N 檔當天拒收已達上限」。它們仍算在「待完成」裡
+  （沒有產出），當天的結果維持 partial。
+- 每次略過在工作日誌留一行 `Skip <代號>: output rejected N times today ...`。
+- 剩下沒完成的都已達上限時，這一輪不建立模型連線、不呼叫模型，結束碼是 `3`（partial，不算失敗、
+  不觸發 300 秒的失敗重試）。排程器仍照正常間隔（預設 30 分鐘）再跑 `research`，才接得到之後更新的資料，
+  但那些標的不會再送模型。
+- 確定要在當天重送（例如改了提示詞）時，刪掉該輸出目錄的 `rejected-output-counts.json` 再跑
+  （拒收與下面的失敗次數會一起歸零）。
+
+**模型呼叫失敗的每日上限**：整批被模型拒答、輸出在 `max_tokens` 被截斷、或執行例外（`failed`）時，
+同一檔、同一份輸入一天最多失敗 3 次（`verified_research_batch.FAILED_OUTPUT_DAILY_LIMIT`），之後停到隔天
+或資料更新。做法與拒收上限相同，差別只有：
+
+- 失敗通常是整批（最多 8 檔）一起發生，該批每一檔各計一次。一輪內的立即重試也算，所以第一輪用掉 2 次、
+  下一輪第 3 次失敗後停住。
+- 次數記在同一個 `rejected-output-counts.json`、同一筆紀錄的 `failed_count`（另有 `last_failed_reason`、
+  `last_failed_at`）；沒有這個欄位的舊檔照樣讀得進來，當成 0 次。
+- 已達上限的標的在 `results` 仍是 `failed`，另有 `capped: true`、`failed_today` 與原因
+  「…；當天已失敗 N 次，停到隔天」；每日研究的 `status.json` 列在 `failed_capped`，`summary.txt` 與通知摘要
+  多一行「N 檔當天失敗（拒答、截斷或執行例外）已達上限」。略過時工作日誌留一行
+  `Skip <代號>: model call failed N times today ...`。
+- 剩下沒完成的都已達上限（拒收或失敗）時，同樣不建立模型連線、不呼叫模型，結束碼 `3`。
+- **模型被擋（`blocked`：服務不可用、限流、餘額或帳單問題、熔斷）不計入**，那不是這份輸入的問題；
+  沒設定模型（`model unavailable`）也不計入。
+
+`research` 工作的逾時是 `SCHEDULER_RESEARCH_TIMEOUT_SECONDS`（預設 14400 秒＝4 小時；完整一輪四百多檔、
+五十幾批，加上收集會超過 2 小時）。這個設定只管 `research`，其他工作仍用 `SCHEDULER_JOB_TIMEOUT_SECONDS`。
+`.env` 若已經寫了舊值 `7200`，要自己改掉，預設值才會生效。
+重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
+`--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
+
 **RSS 存檔**寫在 `data/news/rss_<日期>.json`，依網址去重、累積當天看過的項目；
-每個來源的狀態在同一個檔案的 `feeds`。手動執行：
+每個來源的狀態在同一個檔案的 `feeds`。停用的來源（`web_search.DISABLED_RSS_FEEDS`，2026-12-11 起是
+Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feeds_total`、`feeds_failed` 與新鮮度檢查；
+設定仍保留，恢復方式見 [data-sources.md](data-sources.md) 的「停用的 RSS 來源」。手動執行：
 
 ```powershell
 .venv\Scripts\python.exe -m bot.rss_archive --root C:\skymiku\stock
@@ -160,6 +270,19 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 結束碼 0 全部正常、1 有警告、2 有落後。每輪 `daily_inputs` 也會把結果寫到
 `data/freshness_status.json`，並附在當天的 `summary.txt`。假日無法從資料判斷，
 所以落後一個工作日只算警告。
+
+「排程工作」一項除了列出上次沒成功的工作，也會看每個啟用中的工作多久沒有成功
+（工作清單與間隔取自排程器照目前 `.env` 會建立的工作）：超過門檻就警告，訊息寫出工作名與最後成功時間。
+為什麼：研究曾經兩個月沒有成功，但檢查時工作剛好在執行中，所以一直顯示正常。
+
+- 每天都跑的工作（`research`、`daily_inputs`、`collection`、`company`、`fmp_fundamentals` 等）：
+  超過 max(3 天, 間隔的 3 倍) 沒有成功。
+- 只在平日跑的工作（每日一次的時段工作、有時間窗或只在盤中跑的）：門檻放寬到 10 天。
+  長假時電腦常整段關機（最長連假約 9 天），不能一開機就誤報。
+- 啟用後從來沒有成功過：排程器連續執行超過同一個門檻才警告。舊版排程器的狀態檔沒有啟動時間，這時不判斷，
+  重啟排程器後才有。
+- 已經因為上次沒成功而列出的工作不重複列；14 天以上沒有執行、視為已停用的工作照舊只列名稱。
+- 電腦關機超過門檻後剛開機，在各工作重新成功一次之前會看到這個警告，屬正常。
 
 **日 K 交叉核對**用交易所的全市場單日行情（另一個端點）核對資料庫同一天的日 K，
 開高低收必須完全相同；每輪 `daily_inputs` 會對目標日自動執行，也可以手動指定日期：
@@ -199,7 +322,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
 
 **通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
-隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次。
+隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次；08:00 那次整個沒跑時，08:50 那次會發第一則（見「〇・七、美股隔夜重點」）。
 每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
 結果在 `data\daily_research\<日期>
 otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
@@ -225,7 +348,10 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 第三個指令重新下載那一季，補上期限後才申報的公司（既有列仍不覆寫）。查詢函式：`snapshot(db, 代號清單, 季別)`
 回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
-三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
+三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。標 * 的條件是報表格式為金融業
+（`quarterly_balance.statement_type`），或 `stock_info.industry` 屬金融保險／證券：證券商的資產負債表有
+「流動資產」欄、格式被判成一般業（2855、6005、6024、5864、6015、6016、6020、6021、6023、6026），所以另外
+看產業別；資料庫的 `statement_type` 不改，篩選結果的 `reference.financial_industry` 記這個判斷。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
@@ -262,6 +388,24 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，
 寫回前要確認雲端備份是新的。
+
+**月營收更正重抓**（每日收集的一步，`daily-inputs.json` 的 `revenue_refresh`）：公司事後更正舊月份的營收時，
+每日流程（OpenAPI 只有最新一個月）不會更新。每月 12 日起（申報期限 10 日加兩天緩衝，和新鮮度檢查的月營收
+規則同一個常數 `data_freshness.REVENUE_DUE_DAY`）第一次執行時，重新下載前兩個月的 MOPS 全市場彙總檔
+（上市、上櫃各一個，共 4 個請求，不用舊快取），只覆寫資料庫已有而且營收、累計營收、年增、月增、累計年增
+任一欄不同的列；資料庫沒有的公司不新增。同一個申報期做完就不再連線，標記檔
+`data/daily_research/revenue-refresh.json`（`cycle`、`done`、`changes`：每筆覆寫的代號、月份、舊值、新值）；
+某個月某個市場失敗時 `status` 是 `failed`，不影響收集的 `complete`，下一輪只重試沒做完的。覆寫筆數與前 10 筆
+寫在日誌（`revenue_refresh`）和當天的 `summary.txt`。新鮮度檢查沒有這一步的項目。要重做同一期就刪掉標記檔；
+更早的月份（超過前兩個月）用上面的回補指令加 `--refresh`（不加 `--keep-existing`）。
+
+**「其他業」季營收補值**：2026-12-11 起季報解析才認「其他業」表的「收入」欄，1409、1718、2207、2905 已入庫的
+季別營收是空的。用回補指令重寫這四檔的季報（不加 `--keep-existing` 才會覆寫既有列；已登錄的歷史頁直接重用，
+不必加 `--refresh`；同期間的月營收也會用歷史檔重寫一次）：
+
+```powershell
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols 1409,1718,2207,2905 --start 2019-01 --end 2026-09 --quarterly-end 2026Q3 --allow-missing --output work\mim-revenue-backfill\result.json
+```
 
 **低價股篩選報告**（#64）把價格、流動性、股權集中度、財務四組門檻套在 `data/lowprice_universe/latest.json`
 上，只讀資料庫，輸出 `data/lowprice_screen/latest.md`、`latest.json` 與當日檔。門檻在
@@ -309,27 +453,67 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 規則與參數已凍結（2026-12-09），重跑只是重現，不能改參數。
 
 **前瞻追蹤**把 #19 選定的兩組參數凍結，只用 2026-11-01 之後的行情記帳（詳見
-`src/bot/forward_tracker.py` 開頭的說明）。之後陸續加入選股策略 C2、大跌分批加碼，以及低價股策略
-（`lowprice`、`lowprice_lt`，名單與價格來自全市場日報快取，每次重算約多 10 秒）。資料日前進時自動重算，結果在
+`src/bot/forward_tracker.py` 開頭的說明）。之後陸續加入選股策略 C2、大跌分批加碼、低價股策略
+（`lowprice`、`lowprice_lt`，名單與價格來自全市場日報快取，每次重算約多 10 秒），以及營收年增率規則（`revgrowth`，見下）。資料日前進時自動重算，結果在
 `data/forward_tracking/latest.md`；手動重算：
 
 ```powershell
 .venv\Scripts\python.exe -m bot.forward_tracker --root C:\skymiku\stock --force
 ```
 
-只想補資料、不想動用模型時：
+**營收年增率規則**（#89，`bot.revenue_rule`）是前瞻追蹤裡的 `revgrowth`：最近一期已公告的月營收年增率在名單內排名前 40% 且為正才進場，
+名單凍結在 `config/revenue_rule_universe.json`（不含 ETF 與 2330）。只讀資料庫、只跑回測，報告在 `docs/reports/revenue-rule.md`。
+規則與參數已凍結（2026-12-10），重跑只是重現：
 
 ```powershell
-.venv\Scripts\python.exe -m bot.daily_research --root C:\skymiku\stock --collect-only
+.venv\Scripts\python.exe -m bot.revenue_rule --root C:\skymiku\stock --output docs\reports\revenue-rule.md --json work\revenue-rule\result.json
 ```
 
-注意：排程器是常駐程序，`collection` 這類**新增的工作**要重啟排程器後才會出現；
-既有工作的程式改動則在下一次執行時就生效，因為每次都是另開程序。
-重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
-`--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
+**個股大跌分類**（#90，`bot.crash_classify`）把個股大跌分成「大盤一起跌」與「個股自己跌」，統計之後 5／10／20／60 日的報酬。
+只做研究：唯讀開啟資料庫，不改任何策略、不下單。輸出 `work/crash-classification/results.json` 與 `tables.md`，
+整理後的報告在 `docs/reports/crash-classification.md`：
 
-`extended` 另外有 `retired`：最新日 K 比目標日舊 90 天以上的標的（下市、長期停牌），
-不會每天重抓，也不算失敗；恢復交易時由 `history_fetch` 補回。
+```powershell
+.venv\Scripts\python.exe -m bot.crash_classify --root C:\skymiku\stock
+```
+
+**現價查詢**（`bot.quotes`）是各處查現價共用的一層：依用途分三級（`live` 5 秒、`watch` 60 秒、`browse` 5 分鐘內不重查），
+所有行程共用 `data/quotes/cache.json`，對證交所 MIS 自我節流（一次最多 50 檔、兩次請求至少隔 2 秒，失敗退避 30～600 秒）。
+後備順序是 MIS → 富果（有 `FUGLE_API_KEY` 才用）→ 資料庫最近一個交易日的收盤價。每筆報價帶來源、報價時間、年齡與品質：
+`live`（盤中、夠新）、`indicative`（試撮時段，不是成交價）、`delayed`（盤中但超過 5 分鐘）、`close`（收盤後或後備的收盤價）、`none`。
+儀表板「今日當沖即時追蹤」的「報價狀態」欄就是這個品質（試撮／過期／收盤價／無報價／中間價）。只讀公開資料，不登入券商。
+設計緣由見 [quote-strategy.md](quote-strategy.md)。手動查：
+
+```powershell
+.venv\Scripts\python.exe -m bot.quotes --root C:\skymiku\stock 2330 1514
+.venv\Scripts\python.exe -m bot.quotes --root C:\skymiku\stock --tier live --check 2330
+```
+
+`--odd-lot` 查盤中零股的報價，`--no-fallback` 只用 MIS，`--check` 同時查富果並列出兩個來源的價差。
+
+**全市場掃描**（儀表板「盤中強弱排行」、「熱門個股期貨」頁下方的約 10 元成交熱度、`stock-watch-snapshot`）不經過上面那一層，
+自己分批打 MIS：一批 45 檔，但每個請求送出前要和現價查詢排同一列跨行程的時槽（兩個請求至少隔 2 秒；
+社群回報的上限是 5 秒 3 次），掃描自己另有 1.7 秒的下限。約 1,990 檔一次掃描約 90～100 秒；
+兩個掃描同時跑、或掃描中別處也在查價時，大家輪流送，合計速率不變，只是各自變慢。
+掃描等自己的間隔時不佔時槽，別的查價會排在它前面（最多等一個時槽）。節流檔讀寫失敗時掃描只靠自己的間隔，
+日誌會有一則「MIS 跨行程節流沒辦法登記」的警告。連續 3 批失敗就停，並和現價查詢共用退避；
+掃描途中別的行程登記了退避也會停，結果標成不完整。盯盤（`smile_watch`）自己的報價請求還不在這一列裡。
+儀表板不會自動重掃：排行要按「搜尋市場」；成交熱度快取的是整份掃描結果（5 分鐘），
+改價格區間、檔數、排除 DR 只是重新篩選同一份結果，不會重掃，頁面上有上次掃描時間，要新的報價按「重新掃描」。
+`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN`（預設 0＝停用）最少 5 分鐘：設成 1～4 時排程器一律用 5
+（`config.WATCH_SNAPSHOT_MIN_INTERVAL_MIN`），並在啟動時的排程器日誌記一次警告。
+
+儀表板「台股行事曆」頁開啟與重新整理時只讀本機快取（`data\calendar\`），不連網，頁面上的「各來源上次更新時間」
+列出法說會、上市／上櫃除權息、全球科技事件、國際展覽各自的更新時間；沒有本機資料的來源標成「尚未取得」
+（資料未取得，不代表沒有事件）。要最新資料按「連網更新資料」，按一次更新一次（MOPS、證交所、櫃買與多個科技活動網頁）。
+排程器每天的行事曆更新、「LLM 法說分析」頁的 24 小時檢查（失敗後 30 分鐘才重試）都不受影響。
+
+隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送完整的一則（早上全部頻道都失敗時也會補；當天之後每次執行都只補還沒送到的頻道）。
+本機通知停用時記 `skipped`，不算送出。
+08:00 那次整個沒跑（電腦當時沒開，當天的 `runs` 沒有 `morning`）而且當天還沒有任何頻道送出過時，08:50 那次會發第一則完整的通知。
+每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則；
+只有一個頻道失敗時，之後同一級的執行只對那個頻道補送，最多 3 次。
+結果在 `data\daily_research\<日期>\notify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 `log\`（搜尋「已送出」「沒送出的頻道」）。
 
 ---
 
@@ -354,6 +538,9 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
   盯盤行程本身不登入券商；日誌出現「券商查詢子行程…」就是這一步的結果。
 - 每 20 秒輪詢公開資訊觀測站的報價（成交價優先，這一輪沒有成交價時用委買委賣中間價）；
   手動執行時 13:30 自動結束。假日沒有當日報價，不會有任何判斷。
+  中間價的買賣價差超過 2 檔（冷門股常見）時不拿來判斷，改向富果要一次成交價；富果沒設定（沒有 `FUGLE_API_KEY`）、
+  查詢失敗或沒有當日成交價時，這一輪這一檔不判斷，日誌會記「只有委買委賣中間價…買賣價差 N 檔…這一輪不判斷」，
+  其他檔照常。試算撮合的報價同樣不觸發提醒。`--once` 手動檢查不套用這兩個判斷。
 - 訊號：`take_profit`（回到標準價且整個部位有淨利，或達 `SMILE_TAKE_PROFIT_PCT`）、
   `breakeven`（部位轉為淨利）、`stop_loss`（達 `SMILE_SYMBOL_STOP_LOSS_PCT`，可用
   `--stop-loss-pct` 覆寫）、`stop_near`（距停損價 3% 以內）、`add_buy`（跌幅已達階梯且張數低於
@@ -481,7 +668,9 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 ```
 
-- `--slot morning` 是 08:00 版，當天第一次會跳一則本機通知；`--slot preopen` 是開盤前更新，不通知。加 `--no-notify` 可以完全不通知。
+- `--slot morning` 是 08:00 版，當天第一次會跳一則本機通知；`--slot preopen` 是開盤前更新，不發新的通知，只補送（早上沒送到的頻道、晚到的模型摘要）。加 `--no-notify` 可以完全不通知。
+- 例外：`morning` 當天整個沒跑（08:00～08:49 電腦沒開，`runs` 裡沒有 `morning`）、而且當天還沒有任何頻道送出過時，`preopen` 那次會當成第一則來發，內容與 `morning` 發的相同（本機、Telegram、Discord 都送）。`morning` 只要跑過，不論有沒有送成功（包含加了 `--no-notify`），`preopen` 就只走上面的補送，不會多發一則。
+- 部分行情抓不到（某個指數或個股來源沒有回應）時，`warnings` 會多一條「美股行情缺少：<名稱>…」（超過 4 個只列前 4 個加總數），缺的名稱另記在 `market.missing`。這條排在其他警告之後：本機通知的「注意」只顯示第一則警告，Telegram 長文與 Discord 卡片的「注意」區顯示前 3 則，這條被擠到第 4 則之後時會另外補上。全部指數都抓不到時是「行情取得失敗」，不會再列這條。
 - 輸出在 `data/overnight_brief/<日期>.json` 與 `latest.json`。同一天重跑會覆寫內容，`runs` 保留每次產生的時間。
 - 看的地方：系統匣視窗的「美股隔夜」卡片（行情與提醒），儀表板「美股隔夜重點」頁（完整行情、候選新聞與連結）。
 - 新聞範圍：前一個平日 21:00 到產生當下，只取美國來源、排除官媒。來源是每日 RSS 存檔，所以**前提是電腦整晚開著**；連續兩小時以上沒有收到任何新項目時，檔案的 `warnings` 會寫出是哪一段。
@@ -612,11 +801,11 @@ log/
 | `全出場: 2330 2 張 (市價 IOC)` | 收盤清倉 |
 | `[虛擬買入] 2330 600.00 x 1` | watch/report 模式產生 `would-buy` 訊號 |
 | `[虛擬賣出] 2330 610.00 x 1` | watch/report 模式產生 `would-sell` 訊號 |
-
-> **持倉用詞**：策略 log 用「部位」；券商 API 用「庫存」；`PositionInfo` 稱「持倉」；投組分析用「持股」。對照見 [glossary.md](glossary.md)。
 | `嘗試重連 (1/10)` | 行情斷線，開始重連 |
 | `重連成功!` | 重連成功 |
 | `已達重連上限` | 重連失敗，需人工處理 |
+
+> **持倉用詞**：策略 log 用「部位」；券商 API 用「庫存」；`PositionInfo` 稱「持倉」；投組分析用「持股」。對照見 [glossary.md](glossary.md)。
 
 ### 過濾特定 log
 
@@ -673,17 +862,19 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 **排查步驟**:
 1. 確認 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID` 正確
 2. 確認 Bot 沒有被停用
-3. Telegram 通知失敗不影響交易，可忽略
+3. Telegram 通知失敗不影響交易，可忽略。程式已處理的情況：超過 4096 字會截短；HTML 解析失敗
+   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、或 5xx 時重試一次
 4. 用測試指令確認：`uv run python -m bot.notifier --test "測試訊息"`（不會印 token）
 5. 美股隔夜重點（早上那次，`--slot morning`，沒加 `--no-notify`）會同時發本機通知與 Telegram；
-   兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發。
+   兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發新的，只補送早上沒送到的頻道。
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
 
 ### 4.4.1 Discord 私訊通知
 
 盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
-失敗只記 `Discord 發送失敗：HTTP …`，不影響本機通知、Telegram 與盯盤。日誌不記 token。
+失敗只記 `Discord 發送失敗：HTTP …`（連線例外記 `Discord 發送例外：<例外類別>`），不影響本機通知、Telegram 與盯盤。日誌不記 token。
+被限流且等待 5 秒內、或 5xx 時重試一次。
 
 設定（只需做一次）：
 1. 到 Discord Developer Portal（`https://discord.com/developers/applications`）按 New Application，取個名字。
@@ -723,10 +914,20 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 `LLM_PROVIDER=claude` 時，研究、簡報、問答與美股隔夜重點的模型摘要都改走 Claude API（Anthropic 官方 SDK，`bot/claude_client.py`）。
 
-- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數會記在該次的 metadata。
+- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。預設只有 token 數；要看估計金額，照下一點設定價格。
+- **估計金額（選用）**：在 `.env` 填每百萬 token 的美元價格，`LLM_PRICE_INPUT_PER_MTOK`（輸入）、`LLM_PRICE_OUTPUT_PER_MTOK`（輸出）、`LLM_PRICE_CACHE_WRITE_PER_MTOK`（快取寫入）、`LLM_PRICE_CACHE_READ_PER_MTOK`（快取讀取）。程式沒有內建任何價格：依你用的模型到供應商的定價頁查，換模型或供應商調價後要自己更新。設定後，`summary.txt` 的「模型用量」一行、每日研究通知、`status.json` 的 `llm_usage.estimated_cost_usd`，以及儀表板側欄「診斷資訊」的今日 LLM 統計，都會多出「估計約 US$X.XX」；四項都留空時和以前一樣只顯示 token，不會出現金額或警告。限制：
+  - 這是估計，不是帳單。實際花費以 Claude Console 的 Usage 為準。
+  - 輸入價與輸出價都要填才會估。當天有快取 token 而對應的快取價沒填時，整天不估（不會拿輸入價代替）；沒有快取 token 時快取價可以不填。
+  - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。
+  - 只有一組價格。當天換過模型、或拒答後援改由另一個模型回答時，那些呼叫也用同一組價格算，金額會有誤差。
+  - 價格只在顯示時套用，沒有存進執行紀錄：改了價格後，重新產生的當天摘要會用新價格；`status.json` 裡已寫入的數字不會回頭重算。
+  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；批次折扣、長輸入加價等計費規則也沒有納入。
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
-- 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫。
+- 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。
+- **餘額或帳單問題不做提早恢復**：健康檢查不計費、看不到餘額，通過了也不代表能用。這一類（HTTP 402、`billing_error`，或 400／403 且訊息提到 credit balance／billing；錯誤以 `billing:` 開頭、`error_kind` 是 `billing`）熔斷 60 分鐘（`model_availability.BILLING_BLOCK_SECONDS`），期間排程器不探測，滿 60 分鐘才再實際呼叫一次。`data/llm_availability.json` 的 `reason` 以「餘額或帳單問題，需要人工處理」開頭，新鮮度檢查的「模型服務」與美股隔夜重點的未產生原因都會顯示。儲值或修好付款方式後，最慢 60 分鐘內自動恢復。限流（429）、過載（529）、金鑰無效（401）的行為不變。
+- **輸出被截斷**（`stop_reason=max_tokens`）不算呼叫失敗，但內容不完整：研究批次整批不採用（計入上面的失敗上限）、簡報不進快取；問答在結果加警告「模型輸出因長度上限被截斷，內容不完整」並標 `truncated: true`；盤中檢視與隔日觀察的 brief 在文末附同一則警告（隔日觀察另記進 `errors`，盤中檢視記在 JSON 的 `warnings`）；隔日觀察的 radar 解析不出 JSON 時，錯誤會寫明是截斷。
+- 執行紀錄 `llm_runs.started_at` 是用結束時間減掉耗時回推的（2026-12-11 起的新紀錄；之前的紀錄 `started_at` 等於 `finished_at`）。
 - 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
 - 日誌與狀態檔不記金鑰。
 
@@ -736,7 +937,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 3. 實際送一則（會計費，幾美分以內）：`uv run python -m bot.claude_client --test "用一句話自我介紹"`。
 4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
 
-常見失敗：`authentication`＝金鑰無效；`quota: HTTP 400 … credit balance is too low`＝餘額用完；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
+常見失敗：`authentication`＝金鑰無效；`billing: HTTP 400 … credit balance is too low`＝餘額用完（要到 Console 儲值，60 分鐘後才會再試）；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
 
 ### 4.5 程式當掉（未正常出場）
 
@@ -762,6 +963,41 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 2. 備份 `data/simulation/data/smile_state.json`。
 3. 把該代號的 `"disabled"` 改成 `false`；若要從目前價格重新起算，同時把 `"reference"` 改成 `0`。
 4. 重啟後確認 log 不再出現該檔的停用提示。
+
+### 4.8 風控狀態檔讀不出來（自動拉 Kill Switch）
+
+風控狀態每天一個檔：正式 `data/risk_state_<日期>.json`，模擬 `data/simulation/data/risk_state_<日期>.json`。
+策略啟動（或儀表板載入風控狀態）時遇到下面兩種情況會拉起 Kill Switch，只擋新進場，出場照常：
+
+| 情況 | Log（ERROR） | 旗標檔 `.kill_switch` 內的 `reason` | 不知道的事 |
+|------|------|------|------|
+| 今日狀態檔存在但讀不出來 | `讀取風控狀態失敗（<路徑>），已拉起 Kill Switch` | `risk_state_unreadable` | 今天已下幾單、已實現損益多少 |
+| 今日還沒有狀態檔，而最近一個前一日狀態檔存在但讀不出來 | `讀取前一日風控狀態失敗（<路徑>），隔夜持倉成本不明，已拉起 Kill Switch` | `prior_risk_state_unreadable` | 隔夜持倉的取得成本與股數 |
+
+前一日狀態檔不存在（前一天沒交易）是正常情況，不會拉 Kill Switch。
+
+怎麼確認：
+1. 看 Kill Switch 旗標檔（同目錄的 `.kill_switch`）的 `reason`，以及 `log/` 當天的上述 ERROR。
+2. 讀不出來的原檔會另存一份 `risk_state_<日期>.json.corrupt`（同目錄），打開看壞在哪裡。
+
+怎麼解除：
+1. 停止策略程式。
+2. 對照券商端：今日狀態檔壞掉時，確認今天的委託筆數與已實現損益沒有超過每日上限；前一日狀態檔壞掉時，確認有沒有隔夜持倉。
+3. 前一日狀態檔壞掉、而且有隔夜持倉：先把該檔修成合法 JSON，`position_costs`（各檔含手續費的取得成本）與
+   `position_shares`（各檔股數）的代號要一致。沒修就解除的話，隔夜持倉成本不會帶入今天。
+4. 從儀表板或系統匣解除 Kill Switch。不要只刪旗標檔：解除會順便寫出今日狀態檔，之後才不會再被同一個壞檔擋住。
+5. 重新啟動策略程式（執行中的程式不會自己解除）。解除今日狀態檔損毀後，當日下單次數與已實現損益從 0 起算。
+
+### 4.9 逾時取消委託失敗
+
+微笑策略的未成交限價單超過 `SMILE_ORDER_TIMEOUT_SECONDS`（預設 120 秒，0 停用）會送取消。取消請求成功送出後不重送；
+送出失敗（券商回錯或連線例外）才重試，每次至少隔 15 秒，最多 3 次（含第一次）。
+
+**症狀**：Log 出現 ERROR `逾時取消委託連續 3 次失敗，不再重試: <代號> <買賣別>`，並發一則同內容的 Telegram 通知（有設定時）。
+
+這時那張委託還掛著，該檔當天不會再送買單或賣單（含停損）。不會拉 Kill Switch，其他代號照常。處理：
+1. 到券商端手動取消那張委託；有需要就手動出場。
+2. 券商端取消後，程式下一次輪詢（約 3 秒）看到委託已取消就會放行該檔，不用重啟。
 
 ## 五、定期維護
 

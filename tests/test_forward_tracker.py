@@ -122,3 +122,60 @@ def test_lowprice_sections_use_cache_note_and_long_term_book(tmp_path, monkeypat
 
 def test_lowprice_sections_are_skipped_without_cache(tmp_path):
     assert forward._lowprice_results(tmp_path, "2026-11-17") == {}
+
+
+def test_missing_optional_sections_are_named_with_the_reason(tmp_path, monkeypatch):
+    """沒有全市場日報快取、沒有營收規則的名單快照：兩個區段略過，報告寫明是哪一個、為什麼。"""
+    monkeypatch.setattr(forward, "now_tw", lambda: dt.datetime(2026, 11, 17, 16, tzinfo=TZ))
+    root = _project(tmp_path, ["1101", "1102", "1103"], dt.date(2026, 11, 16))
+    result = forward.run_forward(root)
+    assert set(result["strategies"]) == {"smile", "swing", "c2", "crash", "crash_aggr"}
+    assert set(result["sections_skipped"]) == {"lowprice", "revgrowth"}
+    assert "market_daily" in result["sections_skipped"]["lowprice"]
+    assert "revenue_rule_universe.json" in result["sections_skipped"]["revgrowth"]
+    text = forward.render(result)
+    assert "這次沒有算的區段" in text
+    assert "低價股策略：全市場日報快取" in text and "營收年增率規則（#89）：名單快照" in text
+    assert forward.main(["--root", str(root)]) == 0          # 略過不是失敗
+
+
+def test_failing_optional_section_does_not_stop_the_other_strategies(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(forward, "now_tw", lambda: dt.datetime(2026, 11, 17, 16, tzinfo=TZ))
+    root = _project(tmp_path, ["1101", "1102", "1103"], dt.date(2026, 11, 16))
+
+    def broken(root, end):
+        raise ValueError("cache file is not JSON")
+
+    monkeypatch.setattr(forward, "_lowprice_results", broken)
+    result = forward.run_forward(root)
+    assert set(result["strategies"]) == {"smile", "swing", "c2", "crash", "crash_aggr"}
+    assert result["sections_skipped"]["lowprice"].startswith("計算失敗")
+    assert "ValueError: cache file is not JSON" in result["sections_skipped"]["lowprice"]
+    assert forward.main(["--root", str(root)]) == 1          # 有區段算失敗：報告照寫，回傳碼不是 0
+    assert "低價股策略：計算失敗" in capsys.readouterr().out
+    assert "計算失敗" in (root / forward.OUTPUT_REL / "latest.md").read_text(encoding="utf-8")
+
+
+def test_run_forward_opens_the_database_read_only(tmp_path, monkeypatch):
+    """只讀資料庫：不存在時報錯而不是建一個空的；存在時不能寫入。"""
+    import sqlite3
+
+    import pytest
+
+    from bot.swing_backtest import open_readonly_db
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/backtest_universe.json").write_text(
+        json.dumps({"symbols": [{"symbol": "1101"}]}), encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="找不到資料庫"):
+        forward.run_forward(tmp_path)
+    assert not (tmp_path / "data").exists()
+
+    root = _project(tmp_path, ["1101", "1102", "1103"], dt.date(2026, 11, 16))
+    db = open_readonly_db(root)
+    try:
+        assert len(db.get_price_history("1101", start="2026-11-02", end="2026-11-16")) == 11
+        with pytest.raises(sqlite3.OperationalError):
+            db.conn.execute("DELETE FROM price_history")
+    finally:
+        db.close()

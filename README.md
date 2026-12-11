@@ -250,6 +250,7 @@ LLM_SELL_GATE_ENABLED=true
 `⚡ 執行與紀錄 → 🛡 風控中心` 一頁看完：
 
 - 🟢/🔴 Kill Switch 狀態 + 拉閘/解除按鈕
+- 持倉安全快檢（監控標的 vs 券商庫存）：按「向券商查詢庫存並對帳」才登入券商讀庫存（唯讀、只登入一次）；開頁與重新整理不會自動查，只顯示上次結果與查詢時間
 - 已用資金 / 剩餘可用 / 在倉檔數 / 今日進場次數 (含進度條)
 - 已實現損益 / 未實現損益 / 距離熔斷剩餘空間
 - 12 道閘門的當前設定值表 (連結到對應 ENV 名稱)
@@ -481,6 +482,17 @@ uv run stock-gemini-test
 
 `stock-gemini-test` 會讀取 `.env`、建立 Gemini client、送出一段短 prompt，
 並回報模型、延遲與 token metadata；成功後再執行下方自動化研究管線。
+
+**其他模型提供者**：`.env` 的 `LLM_PROVIDER` 決定研究、簡報與問答用哪一個模型，預設 `gemini`。
+
+| `LLM_PROVIDER` | 說明 | 檢查指令 |
+|----------------|------|----------|
+| `gemini` | Google AI Studio 的 API key（上面那一段） | `uv run stock-gemini-test` |
+| `codex_app_server` | 本機的 Codex App Server（`CODEX_APP_SERVER_*`） | — |
+| `gemini_gateway` | NAS 上的 Gemini 網頁閘道，走訂閱額度（`GEMINI_GATEWAY_*`） | `uv run python -m bot.gemini_gateway` |
+| `claude` | Claude API，**計費**（`ANTHROPIC_API_KEY`、`CLAUDE_API_*`） | `uv run python -m bot.claude_client` |
+
+後兩者的設定步驟與常見失敗見 [docs/operations.md](docs/operations.md) 的 4.4.2 與 4.4.3。
 
 ### 🤖 全自動 LLM 個股研究 (新)
 
@@ -860,7 +872,7 @@ uv run stock-oddlot-test --no-sell            # 只測買進
 
 ```
 🔍 研究與分析  → 功能總覽 / 今日當沖戰情室 / 今日當沖即時追蹤 / 明日當沖關注 / K 線看板 / 盤中強弱排行 / 個股總覽 / 目前持股分析 / 個股深入分析 / 自動化管線
-📡 監控與訊號  → 美股 / 跨市場 / 熱門個股期貨 / 跟單訊號 / 主動 ETF 追蹤 / LLM 法說分析 / 台股行事曆
+📡 監控與訊號  → 美股 / 跨市場 / 美股隔夜重點 / 熱門個股期貨 / 跟單訊號 / 主動 ETF 追蹤 / LLM 法說分析 / 台股行事曆
 ⚡ 執行與紀錄  → 啟動 / 監控 / 模擬交易 / 風控中心 / 交易可行性檢查 / 交易紀錄 / 報表分析
 ⚙️  系統與診斷  → 組態設定 / 資料庫雲端 / Prompt 管理 / LLM 呼叫紀錄 / 記憶與證據 / 日誌 / 通知 / 文件
 ```
@@ -896,6 +908,8 @@ src/bot/
   etf_consensus.py         # 共識持股 / 加碼 / 抬轎候選計算
   mops_scraper.py          # MOPS 法說會 / 重大訊息爬蟲
   llm_analyzer.py          # Gemini LLM 法說會語意解析 + 邏輯反查
+  gemini_gateway.py        # LLM_PROVIDER=gemini_gateway：NAS 上的 Gemini 網頁閘道
+  claude_client.py         # LLM_PROVIDER=claude：Claude API（計費）
   prompt_registry.py       # Prompt YAML 載入 / 渲染 / 儲存
   llm_log.py               # 所有 LLM 呼叫的 JSONL 紀錄
   etf_holdings_fetcher.py  # ETF 持股自動抓取 (HTTP + LLM 抽取)
@@ -926,6 +940,12 @@ src/bot/
   process_runner.py        # 儀表板的 stock-bot 子行程管理 (啟動/停止/tail log)
   stock_db.py              # 集中管理冷/溫資料的 SQLite 資料庫 + DAO (含 price_history) (Cache-Aside)
   cloud_sync.py            # Google Sheets 雙向同步 (push / pull / 智能 sync，含 price_history)
+  quotes.py                # 統一的現價查詢層 (分級快取 + MIS 節流 + 後備來源 + 報價品質標記)
+  odd_lot.py               # 盤中零股每日行情收集 (odd_lot_daily)
+  balance_sheet.py         # 季報資產負債表與現金流量收集 (quarterly_balance)
+  research_notify.py       # 每日研究跑完後的進度摘要通知 (Telegram / Discord)
+  revenue_rule.py          # 營收年增率規則的回測與前瞻追蹤資料 (只讀資料庫)
+  crash_classify.py        # 個股大跌分類研究：大盤一起跌 vs 個股自己跌 (只讀資料庫)
 prompts/                   # 見 prompts/README.md（含 planned / archive）
 prompts/archive/           # 已封存、不被 PromptRegistry 載入的設計稿
 data/

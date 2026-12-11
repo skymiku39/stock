@@ -1148,6 +1148,7 @@ def run_all(
             attempt_shioaji=attempt_shioaji,
             mis_seconds=mis_seconds,
             cloud_live=cloud_live,
+            temporary_data=temp_root is not None,
         )
     finally:
         if temp_root is not None:
@@ -1161,8 +1162,17 @@ def _run_all_checks(
     attempt_shioaji: bool,
     mis_seconds: int,
     cloud_live: bool,
+    temporary_data: bool = False,
 ) -> List[CheckResult]:
     results: List[CheckResult] = []
+
+    def stored(check: Callable[[Path], CheckResult]) -> CheckResult:
+        """只讀資料庫的檢查：暫存目錄一定是空的，「還沒有資料」不能算失敗（否則預設用法永遠回報失敗）。"""
+        result = check(root)
+        if temporary_data and not result.ok and result.error == "還沒有資料":
+            result.error = ""
+            result.note = "未指定 --root：暫存目錄沒有資料，這一項沒有檢查（加 --root 才會讀正式資料庫）"
+        return result
 
     public_checks: List[Callable[[], CheckResult]] = [
         lambda: check_company_info(root),
@@ -1176,10 +1186,10 @@ def _run_all_checks(
         lambda: check_mops_material(root),
         lambda: check_chips(root),
         lambda: check_distribution(root),
-        lambda: check_shareholding(root),
-        lambda: check_trading_alerts(root),
-        lambda: check_balance_sheet(root),
-        lambda: check_odd_lot(root),
+        lambda: stored(check_shareholding),
+        lambda: stored(check_trading_alerts),
+        lambda: stored(check_balance_sheet),
+        lambda: stored(check_odd_lot),
         lambda: check_news(root),
         lambda: check_web_search(root),
         lambda: check_rss_feeds(root),

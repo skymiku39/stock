@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bot import watch_control
+from bot.quotes import MID_MAX_SPREAD_TICKS, tick_size
 from bot.smile_curve import SmileCurveEngine, SmileLot
 from bot.trade_cost import buy_cash_required
 from bot.utils import configure_utf8_stdio, get_logger, now_tw
@@ -37,6 +38,9 @@ SIGNAL_LABELS = {
     "add_buy": "跌幅已達加碼階梯",
 }
 USABLE_PRICE_BASIS = ("last_trade", "previous_trade", "bid_ask_mid")
+# 委買委賣中間價的買賣價差超過這麼多檔，就不拿它觸發提醒，改問富果的成交價。
+# 冷門股價差很寬時，中間價離真正成交得到的價格很遠，會誤觸停損或提醒。門檻和報價層（bot.quotes）一致。
+MAX_MID_SPREAD_TICKS = MID_MAX_SPREAD_TICKS
 PRIMARY_SOURCE = "primary"
 FUGLE_SOURCE = "fugle"
 OPEN_GAP_SIGNAL = "open_gap"
@@ -523,7 +527,31 @@ def _usable_price(quote: Optional[dict], today: str) -> Optional[float]:
     if (not quote or quote.get("price") is None or quote.get("quote_date") != today
             or quote.get("price_basis") not in USABLE_PRICE_BASIS):
         return None
+    if quote.get("mis_trial"):
+        # MIS 標成試算撮合（ts=1）：價格是試算價、委買委賣是試算的掛單，都不是成交，不能拿來觸發提醒。
+        # 09:00 剛過還拿到開盤前的快照、延後開盤時會遇到；之後由富果的當日成交價接手，沒有就略過這一輪。
+        return None
+    if wide_mid_spread(quote) is not None:
+        # 不是成交價，而且買賣價差太寬：一樣交給富果的當日成交價，沒有就略過這一輪。
+        return None
     return float(quote["price"])
+
+
+def wide_mid_spread(quote: Optional[dict]) -> Optional[float]:
+    """報價是委買委賣中間價而且價差超過 MAX_MID_SPREAD_TICKS 檔時，回傳價差（幾檔）；其餘回 None。
+
+    算法和報價層的 spread_ticks 相同（(委賣 − 委買) ÷ 該價位的升降單位）。成交價、試算價不歸這裡管；
+    中間價但缺委買或委賣、算不出價差時不擋（沿用原本的行為）。
+    """
+    if not quote or quote.get("price_basis") != "bid_ask_mid":
+        return None
+    bid, ask, price = quote.get("best_bid"), quote.get("best_ask"), quote.get("price")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (bid, ask, price)):
+        return None
+    if not ask >= bid > 0 or price <= 0:
+        return None
+    ticks = round((ask - bid) / tick_size(float(price)), 1)
+    return ticks if ticks > MAX_MID_SPREAD_TICKS else None
 
 
 def build_fugle_client(settings):
@@ -540,15 +568,28 @@ def resolve_price(symbol: str, quote: Optional[dict], today: dt.date, once: bool
     """回傳 (價格, 來源, 說明)；主來源優先，只有它拿不到當日報價才查富果備援。
 
     富果出錯（額度、網路、金鑰）一律只記警告並回 None，不影響盯盤迴圈。
+    主來源是價差太寬的委買委賣中間價時（見 wide_mid_spread）不用它，向富果要一次成交價；
+    富果沒設定、失敗或沒有當日成交價就回 None（這一輪這一檔不觸發提醒）並記一筆說明。
     """
+    wide = None
     if not once:
         price = _usable_price(quote, today.isoformat())
+        if (price is None and quote and quote.get("price") is not None
+                and quote.get("quote_date") == today.isoformat() and not quote.get("mis_trial")):
+            wide = wide_mid_spread(quote)
     else:
         price = float(quote["price"]) if quote and quote.get("price") is not None else None
     if price is not None:
         return price, PRIMARY_SOURCE, ""
-    if fugle is None:
+
+    def skipped(why: str) -> None:
+        if wide is not None and logger:
+            logger.info("%s 只有委買委賣中間價 %s、買賣價差 %s 檔（超過 %s 檔），不拿來觸發提醒；%s，這一輪不判斷",
+                        symbol, quote.get("price"), f"{wide:g}", MAX_MID_SPREAD_TICKS, why)
         return None
+
+    if fugle is None:
+        return skipped("富果沒有設定")
     from bot.free_sources.base import SourceError
     from bot.free_sources.fugle import describe_quote
     from bot.free_sources.quota import QuotaExceeded
@@ -557,9 +598,13 @@ def resolve_price(symbol: str, quote: Optional[dict], today: dt.date, once: bool
     except (SourceError, QuotaExceeded) as exc:
         if logger:
             logger.warning("%s 富果備援查詢失敗：%s", symbol, exc)
-        return None
+        return skipped("富果查詢失敗")
+    except Exception as exc:  # noqa: BLE001 - 備援回了看不懂的東西也不能讓盯盤迴圈停下來、卡住其他檔
+        if logger:
+            logger.warning("%s 富果備援查詢失敗：%s", symbol, type(exc).__name__)
+        return skipped("富果查詢失敗")
     if got is None:
-        return None
+        return skipped("富果沒有當日成交價")
     return got["price"], FUGLE_SOURCE, got["note"]
 
 

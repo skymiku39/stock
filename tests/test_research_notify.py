@@ -84,3 +84,50 @@ def test_cli_notifies_after_a_run_unless_disabled(tmp_path: Path, monkeypatch):
     assert daily.main(["--root", str(tmp_path)]) == 3 and calls == ["partial"]
     assert daily.main(["--root", str(tmp_path), "--no-notify"]) == 3 and calls == ["partial"]
     assert daily.main(["--root", str(tmp_path), "--collect-only"]) == 3 and calls == ["partial"]
+
+
+def test_failed_channel_is_retried_alone_and_at_most_three_times(tmp_path: Path):
+    tg, dc = Chan(ok=False), Chan()
+    state = _state(completed=3)
+    assert rn.notify(tmp_path, state, telegram=tg, discord=dc)["results"] == {"telegram": "failed", "discord": "ok"}
+    for attempt in range(1, rn.MAX_RETRIES + 1):                      # 之後每一輪只補 Telegram
+        record = rn.notify(tmp_path, _state(completed=3 + attempt), telegram=tg, discord=dc)
+        assert record["retries"] == attempt and record["results"] == {"telegram": "failed", "discord": "ok"}
+    assert rn.notify(tmp_path, state, telegram=tg, discord=dc) is None  # 補送次數用完就不再試
+    assert len(tg.sent) == 1 + rn.MAX_RETRIES and len(dc.sent) == 1     # Discord 沒有被重送
+
+
+def test_retry_success_stops_further_retries_and_worse_state_is_not_sent(tmp_path: Path):
+    dc = Chan()
+    rn.notify(tmp_path, _state(completed=3), telegram=Chan(boom=True), discord=dc)
+    tg = Chan()
+    assert rn.notify(tmp_path, _state(model_blocked=True), telegram=tg, discord=dc) is None  # 變差：不補送
+    record = rn.notify(tmp_path, _state(completed=4), telegram=tg, discord=dc)
+    assert record["results"] == {"telegram": "ok", "discord": "ok"} and "完成 4 / 10 檔" in tg.sent[0]
+    assert _saved(tmp_path)["results"]["telegram"] == "ok"
+    assert rn.notify(tmp_path, _state(completed=5), telegram=tg, discord=dc) is None
+    assert len(tg.sent) == 1 and len(dc.sent) == 1
+
+
+def test_corrupt_notify_record_does_not_block_sending(tmp_path: Path):
+    path = tmp_path / "data/daily_research/2026-12-10/notify.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("[1, 2]", encoding="utf-8")
+    tg = Chan()
+    assert rn.notify(tmp_path, _state(completed=3), telegram=tg, discord=Chan())["kind"] == "partial"
+    assert len(tg.sent) == 1
+
+
+def test_text_lists_symbols_stopped_by_the_daily_rejection_limit():
+    text = rn.summary_text(_state(completed=8, pending=["A", "B"], rejected_capped=["A"]))
+    assert rn.kind_of(_state(completed=8, rejected_capped=["A"])) == "partial"
+    assert "其中 1 檔當天拒收已達上限，停到隔天：A" in text
+    assert "拒收已達上限" not in rn.summary_text(_state(completed=8, pending=["A"]))
+
+
+def test_text_lists_symbols_stopped_by_the_daily_failure_limit():
+    text = rn.summary_text(_state(completed=8, pending=["A", "B"], failed_capped=["B"]))
+    assert rn.kind_of(_state(completed=8, failed_capped=["B"])) == "partial"
+    assert "其中 1 檔當天失敗（拒答、截斷或執行例外）已達上限，停到隔天：B" in text
+    assert "拒收已達上限" not in text
+    assert "已達上限" not in rn.summary_text(_state(completed=8, pending=["A"]))

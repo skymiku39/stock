@@ -133,8 +133,9 @@ def _backfill_yfinance_if_sparse(
         try:
             old = _coerce_df(pd.read_csv(cache_path, dtype={"date": str}))
             df = _coerce_df(pd.concat([old, df], ignore_index=True))
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - 舊快取壞掉不能擋住備援，但要留紀錄：下面會用新資料覆蓋它
+            logger.warning("%s 既有的日 K 快取讀不出來，改用 yfinance 的資料覆蓋：%s: %s",
+                           ticker, type(exc).__name__, exc)
     df = df.drop_duplicates(subset=["date"], keep="last").sort_values("date")
     df.to_csv(cache_path, index=False, encoding="utf-8")
     source_document_id, source_url, retrieved_at = capture_normalized_kline_rows(
