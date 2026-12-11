@@ -91,3 +91,72 @@ def test_trial_quote_is_not_a_price_and_falls_back_to_fugle():
     assert resolve_price("1514", {**trial, "mis_trial": False}, TODAY, False, None) == (60.0, "primary", "")
     # 富果自己也標成試撮時一樣不用
     assert resolve_price("1514", trial, TODAY, False, FakeFugle(fq(isTrial=True))) is None
+
+
+def mid(bid, ask):
+    return {"price": round((bid + ask) / 2, 4), "quote_date": "2026-11-24", "price_basis": "bid_ask_mid",
+            "best_bid": bid, "best_ask": ask}
+
+
+class Log:
+    def __init__(self):
+        self.infos, self.warnings = [], []
+
+    def info(self, msg, *args):
+        self.infos.append(msg % args)
+
+    def warning(self, msg, *args):
+        self.warnings.append(msg % args)
+
+
+def test_wide_spread_mid_price_is_not_used_and_fugle_trade_price_takes_over():
+    from bot.smile_watch import MAX_MID_SPREAD_TICKS, wide_mid_spread
+
+    assert MAX_MID_SPREAD_TICKS == 2
+    wide = mid(70.0, 80.0)                                   # 冷門股：中間價 75，離哪一邊都差 50 檔
+    assert wide_mid_spread(wide) == 100.0
+    f = FakeFugle(fq())
+    assert resolve_price("1514", wide, TODAY, False, f)[:2] == (76.4, "fugle") and f.calls == ["1514"]
+
+
+def test_tight_spread_mid_price_is_still_used_without_calling_fugle():
+    for quote in (mid(76.0, 76.1), mid(76.0, 76.2)):         # 1 檔、剛好 2 檔（50～100 元一檔 0.1）
+        f = FakeFugle(fq())
+        assert wide_mid_spread_of(quote) is None
+        assert resolve_price("1514", quote, TODAY, False, f) == (quote["price"], "primary", "")
+        assert f.calls == []
+    assert wide_mid_spread_of(mid(76.0, 76.3)) == 3.0         # 超過 2 檔才擋
+    # 成交價不看價差
+    trade = {**mid(70.0, 80.0), "price": 76.0, "price_basis": "last_trade"}
+    assert resolve_price("1514", trade, TODAY, False, FakeFugle(fq())) == (76.0, "primary", "")
+
+
+def wide_mid_spread_of(quote):
+    from bot.smile_watch import wide_mid_spread
+    return wide_mid_spread(quote)
+
+
+def test_wide_spread_mid_price_skips_the_round_with_a_note_when_fugle_cannot_help():
+    wide = mid(70.0, 80.0)
+    cases = [
+        (None, "富果沒有設定"),
+        (FakeFugle(exc=SourceError("fugle", None, "x", "network")), "富果查詢失敗"),
+        (FakeFugle(exc=QuotaExceeded("fugle", "day", 3000)), "富果查詢失敗"),
+        (FakeFugle(exc=ValueError("unexpected payload")), "富果查詢失敗"),   # 沒預期到的錯也不能丟出去
+        (FakeFugle(fq(lastTrade=None)), "富果沒有當日成交價"),
+        (FakeFugle(fq(isTrial=True)), "富果沒有當日成交價"),
+    ]
+    for fugle, why in cases:
+        log = Log()
+        assert resolve_price("1514", wide, TODAY, False, fugle, log) is None
+        assert len(log.infos) == 1 and "買賣價差 100 檔" in log.infos[0] and why in log.infos[0]
+    # 不是價差的問題（沒有報價、試算價）就不記這一筆
+    for quote in (None, PRIMARY_BAD, {**wide, "mis_trial": True}):
+        log = Log()
+        assert resolve_price("1514", quote, TODAY, False, None, log) is None and log.infos == []
+
+
+def test_once_mode_keeps_using_whatever_price_it_got():
+    f = FakeFugle(fq())
+    assert resolve_price("1514", mid(70.0, 80.0), TODAY, True, f) == (75.0, "primary", "")
+    assert f.calls == []

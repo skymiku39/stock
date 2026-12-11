@@ -35,8 +35,11 @@ MAX_FAILED_BATCHES_IN_A_ROW = 3
 # 全市場掃描時，兩次送出請求之間至少隔這麼多秒（進站的首頁請求也算一次）。
 # 社群回報的 MIS 上限是「5 秒 3 個請求，超過會被封」（twstock README；不是官方數字），
 # 1.7 秒一個剛好在上限內。原本只隔 0.12～0.15 秒，被封會連帶讓盯盤查不到價。
-# 約 1,990 檔、45 個批次，一次掃描約 75～90 秒。背景見 docs/quote-strategy.md。
+# 這是掃描自己的下限；有 root 時每個請求還要向報價層排跨行程的時槽（SharedMisThrottle，2 秒一個），
+# 所以約 1,990 檔、45 個批次，一次掃描約 90～100 秒（別的行程也在查價時更久）。背景見 docs/quote-strategy.md。
 SCAN_BATCH_INTERVAL_SEC = 1.7
+
+MIS_BACKOFF_STARTED_MSG = "MIS 進入退避（別的行程剛登記連續失敗）"
 
 
 def wait_for_send_slot(last_sent_at: float, interval_sec: float) -> float:
@@ -49,6 +52,55 @@ def wait_for_send_slot(last_sent_at: float, interval_sec: float) -> float:
         if left > 0:
             time.sleep(left)
     return time.monotonic()
+
+
+def _throttle_service(root: Path, logger: logging.Logger):
+    from bot.quotes import QuoteService
+    # sleep 每次呼叫才取 time.sleep：測試會換掉這個模組的 time
+    return QuoteService(Path(root), logger=logger, sleep=lambda seconds: time.sleep(seconds))
+
+
+class SharedMisThrottle:
+    """全市場掃描送出每個 MIS 請求之前，先向報價層（bot.quotes）排同一列跨行程的時槽。
+
+    SCAN_BATCH_INTERVAL_SEC 只管單一次掃描；兩個掃描同時跑、或掃描中別的行程也在查價時，
+    要靠這一層才能讓所有行程對 MIS 的合計速率受同一個限制（兩個請求至少隔 bot.quotes.MIN_INTERVAL 秒）。
+
+    報價層的時槽沒有優先權（先登記先送），所以掃描不預先佔位：等滿自己的批次間隔、真的要送了才來登記。
+    這樣每兩批之間的那個時槽，別的行程（持倉、觀察名單的查價）只要在掃描等間隔的時候來排，就排在掃描前面，
+    最多等一個時槽；掃描則往後順延。
+
+    沒有 root、或節流檔讀寫失敗時，退回只靠掃描自己的間隔（記一次警告），不讓掃描失敗。
+    """
+
+    def __init__(self, root: Optional[Path], logger: logging.Logger) -> None:
+        self._logger = logger
+        self._service = None
+        self._warned = False
+        if root is None:
+            return
+        try:
+            self._service = _throttle_service(Path(root), logger)
+        except Exception as exc:  # noqa: BLE001 - 節流只是保護，建不起來不能讓掃描壞掉
+            self._fallback(type(exc).__name__)
+
+    def _fallback(self, reason: str) -> None:
+        if not self._warned:
+            self._warned = True
+            self._logger.warning("MIS 跨行程節流沒辦法登記（%s），這次掃描只靠自己的批次間隔", reason)
+
+    def wait(self) -> bool:
+        """等到輪到自己。回傳 False＝MIS 正在退避（別的行程剛登記失敗），這個請求不要送。"""
+        if self._service is None:
+            return True
+        try:
+            if not self._service.claim_mis_slot():
+                return False
+            if not self._service.last_claim_registered:
+                self._fallback("節流檔的鎖或寫入失敗")
+        except Exception as exc:  # noqa: BLE001
+            self._fallback(type(exc).__name__)
+        return True
 
 
 def mis_backoff_left(root: Optional[Path]) -> float:
@@ -303,6 +355,11 @@ def fetch_market_movers(
         return result
 
     sess = session or _session()
+    throttle = SharedMisThrottle(root, log)
+    if not throttle.wait():
+        result.errors.append(MIS_BACKOFF_STARTED_MSG + "，這次不掃描")
+        result.duration_sec = round(time.time() - t0, 2)
+        return result
     sent_at = time.monotonic()
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
@@ -321,7 +378,14 @@ def fetch_market_movers(
     failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
-        sent_at = wait_for_send_slot(sent_at, batch_pause_sec)
+        wait_for_send_slot(sent_at, batch_pause_sec)
+        if not throttle.wait():
+            msg = (f"{MIS_BACKOFF_STARTED_MSG}，停止掃描"
+                   f"（還有 {len(batches) - idx} 個批次沒有查），結果不完整")
+            log.warning(msg)
+            result.errors.append(msg)
+            break
+        sent_at = time.monotonic()
         try:
             resp = sess.get(
                 MIS_API_URL,
@@ -398,6 +462,7 @@ __all__ = [
     "MarketMoversResult",
     "MoverRow",
     "SCAN_BATCH_INTERVAL_SEC",
+    "SharedMisThrottle",
     "fetch_market_movers",
     "filter_current_mis_rows",
     "list_scan_tickers",
