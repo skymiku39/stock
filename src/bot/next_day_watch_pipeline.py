@@ -645,7 +645,19 @@ def run_next_day_watch(
     # 後續才以 LLM 結果取代。這樣停用／逾時／失敗時不會遺失已驗證事件。
     report.event_focus = _events_to_event_focus(events)
     catalyst_text = _catalyst_text(events)
-    progress.complete("catalysts", success=True, message=f"{len(events)} events")
+    # 目標日那個月的行事曆月檔不存在＝資料未取得（抓取失敗或沒抓過），不能當成「當天沒有法說會」。
+    calendar_gap = ""
+    try:
+        from bot.conference_calendar import missing_calendar_months, missing_months_note
+        calendar_gap = missing_months_note(missing_calendar_months(target, target, root))
+    except Exception:
+        log.debug("檢查行事曆月檔失敗", exc_info=True)
+    if calendar_gap:
+        report.errors.append(f"calendar: {calendar_gap}")
+        catalyst_text += f"\n（注意：{calendar_gap}）"
+        log.warning(calendar_gap)
+    progress.complete("catalysts", success=not calendar_gap,
+                      message=f"{len(events)} events" + ("；法說會行事曆資料未取得" if calendar_gap else ""))
 
     # ---- 4. 候選池 + 強勢度掃描 ----
     log.info("[4/7] 組候選池 + 掃描今日強勢度 ...")

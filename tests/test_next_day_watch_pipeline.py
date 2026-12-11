@@ -305,6 +305,10 @@ def test_paused_model_is_recorded_as_error_and_rule_based_report_is_still_writte
         return None, {"error": "model quota unavailable", "deferred": True, "error_kind": "quota"}
 
     monkeypatch.setattr(pipeline, "gemini_call", paused)
+    # 目標日那個月的行事曆月檔存在（存的是空清單＝確實沒有法說會）
+    month_file = tmp_path / "data" / "calendar" / "conferences_2026-06.json"
+    month_file.parent.mkdir(parents=True)
+    month_file.write_text('{"entries": []}', encoding="utf-8")
     report = pipeline.run_next_day_watch(
         project_root=tmp_path,
         settings=SimpleNamespace(gemini_api_key="key", gemini_model="model"),
@@ -320,3 +324,20 @@ def test_paused_model_is_recorded_as_error_and_rule_based_report_is_still_writte
     assert report.brief_md == "" and [r.ticker for r in report.rankings] == ["2330"]
     out = tmp_path / "data" / "next_day_watch" / report.target_date
     assert (out / "report.json").exists() and not (out / "next_day_brief.md").exists()
+
+    # 月檔不存在＝行事曆資料未取得：要記成錯誤並寫進給模型的事件說明，不能當成「當天沒有法說會」
+    month_file.unlink()
+    prompts: list = []
+
+    def capture(prompt_id: str, **kwargs):
+        prompts.append(str(kwargs))
+        return None, {"error": "model quota unavailable", "deferred": True, "error_kind": "quota"}
+
+    monkeypatch.setattr(pipeline, "gemini_call", capture)
+    report = pipeline.run_next_day_watch(
+        project_root=tmp_path,
+        settings=SimpleNamespace(gemini_api_key="key", gemini_model="model"),
+        force_refresh_technicals=False,
+    )
+    assert report.errors[0].startswith("calendar: ") and "2026-06 的資料未取得" in report.errors[0]
+    assert "2026-06 的資料未取得" in prompts[0]

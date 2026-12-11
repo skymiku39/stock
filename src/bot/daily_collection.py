@@ -299,8 +299,16 @@ def collect_balance_sheet(root):
     return collect_latest(root)
 
 
+def collect_revenue_refresh(root):
+    """月營收更正重抓：每月申報期限過後（12 日起）第一次執行時，重抓前兩個月的全市場月營收彙總檔，
+    覆寫資料庫裡被公司事後更正的舊月份。同一期做完就不再連線（標記檔 data/daily_research/revenue-refresh.json）。"""
+    from bot.financial_history import refresh_revenue_corrections
+    return refresh_revenue_corrections(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet")
+# revenue_refresh 實際上一個申報期只連線一次（自己有標記檔），放在這裡是共用「失敗下一輪再試」的寫法。
+ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet", "revenue_refresh")
 
 
 def collect_daily_inputs(root, settings, *, force=False):
@@ -475,6 +483,14 @@ def _write_daily_summary(root, state):
     if exr:
         lines += ["", "除權息事件：" + (f"今年 {exr.get('stored_this_year', 0)} 筆，最後一筆 {exr.get('latest_ex_date')}"
                                     if exr.get("status") == "ok" else f"未完成，{exr.get('error', 'unknown')}")]
+    refresh = inputs.get("revenue_refresh") or {}
+    if refresh.get("status") == "failed" or (refresh.get("overwritten") and not refresh.get("skipped")):
+        months = "、".join(refresh.get("months") or [])
+        if refresh.get("status") == "failed":
+            lines += ["", f"月營收更正重抓（{months}）：未完成，{refresh.get('error', 'unknown')}"]
+        else:
+            lines += ["", f"月營收更正重抓（{months}）：覆寫 {refresh['overwritten']} 列被更正的舊月份"
+                          + ("：" + "；".join(refresh["sample"]) if refresh.get("sample") else "")]
     forward = read_json(Path(root) / "data/forward_tracking/latest.json")
     if forward.get("strategies"):
         lines += ["", f"前瞻追蹤（凍結參數，{forward.get('forward_start')}～{forward.get('as_of')}，"
