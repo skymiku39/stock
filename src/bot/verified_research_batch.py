@@ -18,6 +18,33 @@ def write_json(path, value):
     atomic_json(path, value)
 
 
+def model_view(batch):
+    """Payload sent to the model. Only evidence_id and row are kept per source:
+    the model copies values from row, and validate_report matches on evidence_id.
+    Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json."""
+    view = []
+    for item in batch:
+        clean = {k: v for k, v in item.items() if k != 'sources'}
+        clean['sources'] = [{'evidence_id': s['evidence_id'], 'row': s['row']} for s in item['sources']]
+        view.append(clean)
+    return view
+
+
+def dedupe_sec_issuers(foreign, inputs, exclusions):
+    """Research one input per SEC issuer: 'TSM' and 'TSM US' share a symbol."""
+    kept = {}
+    for ticker in foreign:
+        symbol = sec_symbol(ticker)
+        if symbol is None or not inputs.get(ticker):
+            continue
+        if symbol in kept:
+            inputs[ticker] = []
+            exclusions.append({'ticker': ticker, 'duplicate_of': kept[symbol],
+                               'reason': f'same SEC issuer as {kept[symbol]}; researched once'})
+        else:
+            kept[symbol] = ticker
+
+
 def backlog(run):
     batch = run.get('auto_research_batch', {})
     selected = set(batch.get('selected_tickers', [])) - set(batch.get('no_result_tickers', []))
@@ -217,6 +244,7 @@ def _main(argv=None):
         foreign_inputs, foreign_exclusions = collect_foreign(root, foreign, refresh=args.refresh_sources)
         inputs.update(foreign_inputs)
         exclusions.extend(foreign_exclusions)
+        dedupe_sec_issuers(foreign, inputs, exclusions)
     if args.require_collected_today:
         from datetime import datetime
         with SourceRegistry(root) as registry:
@@ -307,7 +335,7 @@ def _main(argv=None):
         batch_id = str(offset // args.batch_size + 1).zfill(3)
         try:
             revalidate(root, batch)
-            variables = {'inputs_json': json.dumps(batch, ensure_ascii=False, allow_nan=False)}
+            variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
             with SourceRegistry(root) as registry:
                 receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
                     source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')

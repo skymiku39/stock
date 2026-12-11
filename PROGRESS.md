@@ -129,6 +129,13 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-11 `verified_research_batch` 送進模型的輸入瘦身（`src/bot/verified_research_batch.py` 的 `model_view`、`dedupe_sec_issuers`）**：
+  - 起因：12/10 Claude Opus 批次研究花掉 US$66.33（Console 確認），輸入約六成是 SEC 包裝欄位（ID、sha256、url、cutoff）重複 159 次，且 `TSLA`/`TSLA US` 等同一家公司各研究一次。
+  - 決策：送進模型的每筆 source 只留 `evidence_id` 與 `row`；完整記錄仍存在 `inputs.json`，驗證用的也是完整版。同一 SEC 代號只研究第一個，其餘標記為排除（`duplicate_of`）。為什麼：模型只需要從 `row` 逐字抄值，包裝欄位對摘要沒有用；驗證依 `evidence_id` 比對，不需要包裝欄位。
+  - 稽核：`verify_saved` 原本要求送出的快照包含完整 item，改為比對 `model_view([item])`，否則稽核會失敗。
+  - 效果（用 12/11 兩筆真實輸入量測）：小檔 5.8 萬 → 4.2 萬字（-27%），大檔 24.9 萬 → 10.0 萬字（-60%）；去重另外省掉重複代號的整檔呼叫。
+  - 還沒做：`row` 內仍有 `accn`、`CIK`、`taxonomy`、`frame` 等欄位，以及約 4 萬字的 `analysis` 區塊，未動。
+  - 測試：全套 2241 通過（`uv run --offline --no-sync pytest -q`）。
 - **2026-12-10 #69 資產負債表與現金流量（分支 `feat/69-balance-sheet`，疊在 #70 上，已推送；開 PR 待使用者確認）**：
   - 來源：公開資訊觀測站全市場彙總 `ajax_t163sb05`（資產負債表）、`ajax_t163sb20`（現金流量表），一季一個市場各一份。新表 `quarterly_balance`（鍵：代號、季別；本機表），新模組 `bot.balance_sheet`；`quarterly_report` 沒有動。
   - 決策：另開一張表，不加欄位到 `quarterly_report`。為什麼：`quarterly_report` 會同步到雲端、由既有流程覆寫，新資料要「不覆寫、可重算」，分開才不會互相影響。

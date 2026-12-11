@@ -4,7 +4,32 @@ import json
 import pytest
 
 from bot.source_registry import SourceRegistry, resolve_source_document_path
-from bot.verified_research_batch import backlog, collect, matching_rows, revalidate, validate_report
+from bot.verified_research_batch import (
+    backlog, collect, dedupe_sec_issuers, matching_rows, model_view, revalidate, validate_report,
+)
+
+
+def test_model_view_keeps_only_evidence_and_row_and_leaves_stored_input_intact():
+    item = {'ticker': 'TSM', 'analysis': {'input_fingerprint': 'abc'},
+            'sources': [{'evidence_id': 'e1', 'row': {'val': 100, 'concept': 'Assets'},
+                         'source_document_id': 'doc', 'sha256': 'f' * 64, 'url': 'https://x',
+                         'retrieved_at': '2026-12-11T00:00:00+08:00', 'identity': 'CIK1'}]}
+    view = model_view([item])
+    assert view[0]['sources'] == [{'evidence_id': 'e1', 'row': {'val': 100, 'concept': 'Assets'}}]
+    assert view[0]['analysis'] == item['analysis'] and view[0]['ticker'] == 'TSM'
+    # The full source record is still there for validation and the audit trail.
+    assert item['sources'][0]['sha256'] == 'f' * 64
+
+
+def test_same_sec_issuer_is_researched_once():
+    inputs = {'TSM': [{'evidence_id': 'a'}], 'TSM US': [{'evidence_id': 'b'}],
+              '6787 JP': [{'evidence_id': 'c'}], 'TTWO': [{'evidence_id': 'd'}]}
+    exclusions = []
+    dedupe_sec_issuers(['TSM', 'TSM US', '6787 JP', 'TTWO'], inputs, exclusions)
+    assert inputs['TSM'] == [{'evidence_id': 'a'}] and inputs['TSM US'] == []
+    assert inputs['6787 JP'] and inputs['TTWO']
+    assert exclusions == [{'ticker': 'TSM US', 'duplicate_of': 'TSM',
+                           'reason': 'same SEC issuer as TSM; researched once'}]
 
 
 def test_backlog_is_exact_and_deduplicated():
