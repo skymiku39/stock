@@ -185,10 +185,19 @@ def _scheduler(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[
                       ("；".join(problems) if problems else "執行中的工作上次都成功")
                       + (f"（{RETIRED_JOB_DAYS} 天以上沒有執行、視為已停用：{'、'.join(retired)}）" if retired else "")))
     # 排程器的設定與工作清單只在啟動時讀一次；之後改了 .env 或排程器程式，要重啟才生效。
-    from bot.runtime_state import scheduler_restart_reasons
+    # 只有 .env 與排程器程序自己載入的模組有變才警告；其他程式（文件、測試不算在內）由各工作
+    # 另開的程序載入，下一輪就是新的，只列為資訊。
+    from bot.runtime_state import scheduler_code_changes, scheduler_restart_reasons
     reasons = scheduler_restart_reasons(root, status)
     if reasons:
         out.append(_check("排程器需要重啟", WARN, "；".join(reasons) + "。重啟排程器後才會生效"))
+    other = scheduler_code_changes(root, status)["other"]
+    if other:
+        names = [n[len("src/bot/"):] if n.startswith("src/bot/") else n for n in other]
+        out.append(_check("排程器啟動後的程式變更", INFO,
+                          f"{len(names)} 個排程器沒有載入的檔案有變更（{'、'.join(names[:5])}"
+                          f"{' 等' if len(names) > 5 else ''}）；各工作另開程序執行，下一輪就會用到，不需要重啟排程器",
+                          changed=names))
     return out
 
 

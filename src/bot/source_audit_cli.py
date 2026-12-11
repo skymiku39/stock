@@ -20,7 +20,8 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from bot.stock_db import SourceDocumentRow, default_db_path
 from bot.canonical_audit import audit_canonical_database
@@ -51,6 +52,43 @@ _TRACKED_TABLES = (
     "memory_evidence",
     "memory_proposals",
 )
+
+
+class _Stages:
+    """稽核階段的進度輸出：每個階段開始與結束各一行（含耗時）。emit 是 None 時不輸出。
+
+    完整稽核在正式資料上要數分鐘，有其他行程寫入資料庫時到過 40 分鐘；沒有進度就分不出是慢還是卡住。
+    只影響 emit 收到的文字，不影響報告內容。
+    """
+
+    def __init__(self, emit: Optional[Callable[[str], None]] = None):
+        self._emit = emit
+        self._name = ""
+        self._started = 0.0
+
+    def start(self, name: str) -> None:
+        """結束上一個階段並開始下一個。"""
+        self.done()
+        self._name, self._started = name, time.monotonic()
+        self._say(f"[稽核] {name}：開始")
+
+    def done(self) -> None:
+        if self._name:
+            self._say(f"[稽核] {self._name}：完成（{time.monotonic() - self._started:.1f} 秒）")
+            self._name = ""
+
+    def _say(self, line: str) -> None:
+        if self._emit is None:
+            return
+        try:
+            self._emit(line)
+        except Exception:  # 進度輸出失敗不能讓稽核中斷
+            pass
+
+
+def stderr_progress(line: str) -> None:
+    """給命令列入口用的進度輸出：寫到 stderr，stdout 的報告（含 --json）不受影響。"""
+    print(line, file=sys.stderr, flush=True)
 
 
 def _file_summary(path: Path) -> Dict[str, Any]:
@@ -160,7 +198,9 @@ def _llm_provenance_report(conn: sqlite3.Connection, tables: set[str]) -> Dict[s
     return result
 
 
-def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
+def _db_report(db_path: Path, *, root: Optional[Path] = None,
+               stages: Optional[_Stages] = None) -> Dict[str, Any]:
+    stages = stages or _Stages()
     replay_root = Path(root or db_path.parent.parent).resolve()
     replay_checks: Dict[tuple[str, str], bool] = {}
 
@@ -189,6 +229,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
 
     conn = _open_readonly(db_path)
     try:
+        stages.start("資料庫：資料表筆數與來源健康")
         table_names = {
             str(row[0])
             for row in conn.execute(
@@ -238,6 +279,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
             "orphan_counts": {},
             "fts": {},
         }
+        stages.start("資料庫：SQLite integrity_check")
         try:
             sqlite_check = [
                 str(row[0])
@@ -252,6 +294,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                 "status": "failed",
                 "details": [str(exc)],
             }
+        stages.start("資料庫：關聯與全文索引一致性")
         if "sync_conflicts" in table_names:
             integrity["sync_conflicts"] = {
                 "total": int(conn.execute(
@@ -377,6 +420,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                 "index_count": index_count,
                 "consistent": index_count is None or index_count == base_count,
             }
+        stages.start("資料庫：模型分析的證據連結")
         llm_without_evidence = 0
         llm_analysis_gap_ids = {"without_evidence": [], "unresolved_evidence": []}
         llm_legacy_unresolved = 0
@@ -430,6 +474,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                     else:
                         llm_with_unresolved_evidence += 1
                         llm_analysis_gap_ids["unresolved_evidence"].append(str(row["id"]))
+        stages.start("資料庫：來源文件 manifest 與可重播檢查")
         documents = []
         document_manifest = []
         source_runs_without_documents = 0
@@ -536,6 +581,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                             str(key) for key in details.keys()
                         ) if isinstance(details, dict) else [],
                     })
+        stages.start("資料庫：每日報告與研究文件的來源連結")
         llm_runs_without_evidence = llm_provenance["without_evidence"]
         llm_runs_legacy_unresolved = llm_provenance["legacy_without_evidence"]
         conflicted_claims = 0
@@ -744,6 +790,16 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                         "run_ids": run_ids[:10],
                         "reasons": sorted(set(reasons)),
                     })
+        stages.start("資料庫：模型證據複核計畫")
+        evidence_review = review_plan(conn)
+        stages.start("資料庫：canonical 語意稽核")
+        canonical_report = audit_canonical_database(db_path)
+        stages.start("資料庫：研究文件稽核")
+        research_report = audit_research_database(
+            db_path,
+            root=root or db_path.parent.parent,
+        )
+        stages.done()
         return {
             "exists": True,
             "path": str(db_path),
@@ -782,7 +838,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
                 "counts": llm_provenance["counts"], "by_task": llm_provenance["by_task"],
                 "findings": llm_provenance["findings"],
             },
-            "llm_evidence_review": review_plan(conn),
+            "llm_evidence_review": evidence_review,
             "llm_daily_reports_with_unresolved_evidence": daily_reports_with_unresolved_evidence,
             "llm_daily_report_unresolved_evidence_items": daily_report_unresolved_evidence_items,
             "llm_daily_reports_without_evidence": daily_reports_without_evidence,
@@ -791,25 +847,30 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None) -> Dict[str, Any]:
             "research_invalid_source_links": research_invalid_source_links,
             "research_source_link_findings": research_source_link_findings,
             "conflicted_claims": conflicted_claims,
-            "canonical": audit_canonical_database(db_path),
-            "research": audit_research_database(
-                db_path,
-                root=root or db_path.parent.parent,
-            ),
+            "canonical": canonical_report,
+            "research": research_report,
         }
     finally:
         conn.close()
 
 
-def audit_project(root: Path, *, include_archived: bool = False) -> Dict[str, Any]:
-    """建立不抓外網、不改業務資料的專案 provenance 報告。"""
+def audit_project(root: Path, *, include_archived: bool = False,
+                  progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """建立不抓外網、不改業務資料的專案 provenance 報告。
+
+    progress：每個稽核階段開始與結束時各收到一行文字（階段名、耗時）；不給就不輸出。
+    """
+    stages = _Stages(progress)
     root = Path(root).resolve()
     data_dir = root / "data"
     raw_dir = data_dir / "raw"
     # 先列 raw 再讀資料庫：收集程序是先寫 raw、再登錄 manifest。資料庫報告要跑好幾分鐘，
     # 反過來做的話，這段期間新寫入且已登錄的檔案會被誤報為未登錄（2026-11-17 有 6 個）。
+    stages.start("列出 raw 檔案")
     raw_files = set(_relative_files(root, raw_dir))
-    db_report = _db_report(default_db_path(root), root=root)
+    stages.done()
+    db_report = _db_report(default_db_path(root), root=root, stages=stages)
+    stages.start("比對未登錄的 raw 檔案與歷史封存")
     registered = set(db_report.get("registered_content_paths") or [])
     unregistered_raw = sorted(raw_files - registered)
     historical_archive = {}
@@ -817,6 +878,7 @@ def audit_project(root: Path, *, include_archived: bool = False) -> Dict[str, An
         from bot.historical_archive import partition_audit
         historical_archive, unregistered_raw = partition_audit(root, db_report, unregistered_raw)
 
+    stages.start(f"逐檔核對 raw hash（{len(db_report.get('document_manifest') or [])} 筆 manifest）")
     raw_archive = {
         "checked": 0,
         "missing": [],
@@ -846,6 +908,7 @@ def audit_project(root: Path, *, include_archived: bool = False) -> Dict[str, An
         if digest != expected:
             raw_archive["mismatched"].append(relative)
 
+    stages.start("彙整缺口與檔案統計")
     tables = db_report.get("tables") or {}
     gaps: List[Dict[str, Any]] = []
     canonical = db_report.get("canonical") or {}
@@ -1084,7 +1147,7 @@ def audit_project(root: Path, *, include_archived: bool = False) -> Dict[str, An
             "message": f"有 {len(running_ingestion)} 個 ingestion run 尚未完成。",
         })
 
-    return {
+    report = {
         "command": "stock-data-audit",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "root": str(root),
@@ -1119,6 +1182,8 @@ def audit_project(root: Path, *, include_archived: bool = False) -> Dict[str, An
         "gap_count": len(gaps),
         "gaps": gaps,
     }
+    stages.done()
+    return report
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1137,7 +1202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="有任何 provenance 缺口時回傳 exit code 2",
     )
     args = parser.parse_args(argv)
-    report = audit_project(args.root, include_archived=args.include_archived)
+    report = audit_project(args.root, include_archived=args.include_archived, progress=stderr_progress)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:

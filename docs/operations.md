@@ -38,6 +38,32 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
 的修改也一樣。狀態檔的 `config.env_changed_since_start` 與資料新鮮度檢查的「排程器需要重啟」
 （系統匣也會顯示）會標示這種情況。
 
+「排程器需要重啟」只在兩種情況警告：`.env` 的修改時間晚於排程器啟動時間（只看時間，不讀內容），
+或排程器程序**自己已經載入**的 `bot.*` 模組檔案內容有變。排程器會把實際載入的模組與載入當下的指紋寫在
+狀態檔的 `runtime.loaded`（延遲載入的模組也會補上）；舊版排程器沒有這一欄時，改用固定的六個檔案
+（`scheduler.py`、`config.py`、`job_process.py`、`runtime_state.py`、`model_recovery.py`、`watch_control.py`）。
+其他變更不警告：文件與測試不在比對範圍；排程器沒有載入的程式、`scripts/*.ps1`、`prompts/*.yaml` 有變時，
+新鮮度檢查只多一行資訊「排程器啟動後的程式變更」（各工作另開程序，下一輪就會用到）。
+
+### 看門狗（`bot.scheduler_watchdog`）
+
+工作排程器每 2 分鐘執行一次，檢查排程器與本機的 Codex app-server，必要時重啟；結果寫在
+`data/watchdog_status.json`，重啟紀錄在 `log/watchdog-events.jsonl`。只看不動手：
+
+```powershell
+.venv\Scripts\python.exe -m bot.scheduler_watchdog --root C:\skymiku\stock --observe-only
+```
+
+- **Codex 只在 `LLM_PROVIDER=codex_app_server` 時檢查。** 看門狗每次執行都重新讀 `.env`；提供者是
+  `claude`、`gemini_gateway`、`gemini` 時，`services.model.status` 是 `skipped`、`reason` 寫「未使用，略過」，
+  不探測、不啟動也不重啟 Codex，Codex 沒在跑也不會讓整體狀態變成 `degraded`。`.env` 讀不出設定時照舊檢查 Codex。
+- **`unidentified`（無法辨識）不是「程序不存在」。** 手動在一般權限的終端機執行時，常讀不到排程器程序的
+  命令列（`observation.unreadable_processes` 是讀不到的同名程序數）。這時如果該服務的排程工作仍在執行中，
+  或狀態檔記錄的 pid 就是其中一個讀不到的程序，狀態是 `unidentified`：不建議啟動、不重啟、不動用重啟額度，
+  `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
+  整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
+  結束碼只有 `ok`、`maintenance` 是 0。
+
 **不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
 工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
 `ModuleNotFoundError` 結束）。開發一律在 git worktree 進行；要更新主工作目錄時，先確認
@@ -72,9 +98,11 @@ exact-only 與「我不確定」閘門。即時筆數請以當次 `stock-data-au
 uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --json
 ```
 
-不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash），正式資料要好幾分鐘，期間只在
-一開始往 stderr 印一行提示、之後沒有輸出，不是卡住。只想快速確認記憶、模型與同步設定時加
-`--skip-audit`（約半分鐘）。
+不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash）：正式資料空閒時數分鐘，有其他行程寫入
+資料庫時可能到 40 分鐘（2026-12-10 實測）。稽核期間每個階段開始與結束各往 stderr 印一行
+（`[稽核] <階段>：開始`、`[稽核] <階段>：完成（N 秒）`），可以看出進行到哪裡、哪一段慢；
+`stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
+同步設定時加 `--skip-audit`（約半分鐘）。
 
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
@@ -225,7 +253,9 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 `--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
 
 **RSS 存檔**寫在 `data/news/rss_<日期>.json`，依網址去重、累積當天看過的項目；
-每個來源的狀態在同一個檔案的 `feeds`。手動執行：
+每個來源的狀態在同一個檔案的 `feeds`。停用的來源（`web_search.DISABLED_RSS_FEEDS`，2026-12-11 起是
+Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feeds_total`、`feeds_failed` 與新鮮度檢查；
+設定仍保留，恢復方式見 [data-sources.md](data-sources.md) 的「停用的 RSS 來源」。手動執行：
 
 ```powershell
 .venv\Scripts\python.exe -m bot.rss_archive --root C:\skymiku\stock
@@ -465,7 +495,8 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 自己分批打 MIS：一批 45 檔、兩次請求至少隔 1.7 秒（社群回報的上限是 5 秒 3 次），約 1,990 檔一次掃描約 75～90 秒。
 連續 3 批失敗就停，並和現價查詢共用退避。儀表板不會自動重掃：排行要按「搜尋市場」，成交熱度的結果快取 5 分鐘
 （改價格區間、檔數或按「重掃成交熱度」會重新掃一次）。兩個掃描不要同時跑，間隔不跨行程；
-`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN`（預設 0＝停用）要開的話請設 5 分鐘以上。
+`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN`（預設 0＝停用）最少 5 分鐘：設成 1～4 時排程器一律用 5
+（`config.WATCH_SNAPSHOT_MIN_INTERVAL_MIN`），並在啟動時的排程器日誌記一次警告。
 
 隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送完整的一則（早上全部頻道都失敗時也會補；當天之後每次執行都只補還沒送到的頻道）。
 本機通知停用時記 `skipped`，不算送出。

@@ -240,6 +240,169 @@ def test_freshness_reports_scheduler_needing_restart(tmp_path):
     assert "boom" in checks["排程工作"]["detail"]
 
 
+def test_only_env_and_modules_the_scheduler_loaded_ask_for_a_restart(tmp_path):
+    """排程器沒載入的程式變了（工作另開程序會用到新的）只列資訊；文件、測試的變更不會出現。"""
+    from bot import data_freshness as fresh
+    from bot.runtime_state import scheduler_code_changes
+    tz = dt.timezone(dt.timedelta(hours=8))
+    now = dt.datetime(2026, 12, 11, 12, tzinfo=tz)
+    for name in ("scheduler.py", "config.py", "daily_research.py", "smile_watch.py"):
+        _write(tmp_path / "src/bot" / name, "v1\n")
+    _write(tmp_path / "docs/operations.md", "v1\n")
+    _write(tmp_path / "tests/test_x.py", "v1\n")
+    import hashlib
+    v1 = hashlib.sha256((tmp_path / "src/bot/config.py").read_bytes()).hexdigest()
+    files = {f"src/bot/{n}": v1 for n in ("scheduler.py", "config.py", "daily_research.py", "smile_watch.py")}
+    status = {"state": "running", "pid": 1, "heartbeat_at": now.isoformat(),
+              "runtime": {"files": files, "loaded": {"src/bot/scheduler.py": v1, "src/bot/config.py": v1}},
+              "jobs": {}}
+    _write(tmp_path / "data/scheduler_status.json", status)
+
+    def checks():
+        return {c["name"]: c for c in fresh._scheduler(tmp_path, now)}
+
+    assert "排程器需要重啟" not in checks() and "排程器啟動後的程式變更" not in checks()
+
+    # 一個 commit 只動到文件、測試與排程器沒載入的模組：不警告，只列資訊。
+    _write(tmp_path / "docs/operations.md", "v2\n")
+    _write(tmp_path / "tests/test_x.py", "v2\n")
+    _write(tmp_path / "src/bot/daily_research.py", "v2\n")
+    assert scheduler_restart_reasons(tmp_path, status) == []
+    assert scheduler_code_changes(tmp_path, status) == {"loaded": [], "other": ["src/bot/daily_research.py"]}
+    after = checks()
+    assert "排程器需要重啟" not in after
+    assert after["排程器啟動後的程式變更"]["status"] == fresh.INFO
+    assert "daily_research.py" in after["排程器啟動後的程式變更"]["detail"]
+
+    # 排程器自己載入的模組變了才警告。
+    _write(tmp_path / "src/bot/config.py", "v2\n")
+    after = checks()
+    assert after["排程器需要重啟"]["status"] == fresh.WARN
+    assert "config.py" in after["排程器需要重啟"]["detail"]
+    assert "daily_research.py" not in after["排程器需要重啟"]["detail"]
+
+    # 延遲載入的模組以載入當下的指紋為準：載入的已經是新版就不必重啟。
+    v2 = hashlib.sha256((tmp_path / "src/bot/config.py").read_bytes()).hexdigest()
+    status["runtime"]["loaded"]["src/bot/config.py"] = v2
+    assert scheduler_restart_reasons(tmp_path, status) == []
+
+
+def test_scheduler_status_records_the_modules_it_actually_loaded(tmp_path, monkeypatch):
+    import hashlib
+    from bot.runtime_state import loaded_bot_modules
+    repo = Path(__file__).resolve().parents[1]
+    loaded = loaded_bot_modules(repo)
+    if loaded:   # 測試執行的程式就在這個 repo 底下時才比對得到
+        assert loaded["src/bot/scheduler.py"] == hashlib.sha256(
+            (repo / "src/bot/scheduler.py").read_bytes()).hexdigest()
+        assert all(name.startswith("src/bot/") and name.endswith(".py") for name in loaded)
+    assert loaded_bot_modules(tmp_path) == {}                       # 程式不在這個 root 底下
+    # 已經記過的模組沿用當時的指紋，不會被之後的檔案內容蓋掉。
+    assert loaded_bot_modules(repo, {"src/bot/scheduler.py": "at-load"}).get("src/bot/scheduler.py") == "at-load"
+
+    seen = []
+    monkeypatch.setattr("bot.scheduler.loaded_bot_modules",
+                        lambda root, known=None: seen.append(known) or {"src/bot/scheduler.py": "abc"})
+    sch = _scheduler(tmp_path)
+    sch._write_status("running")
+    assert "loaded" not in _status(sch).get("runtime", {})          # 還沒 run()：沒有啟動時的指紋可比
+    sch.runtime_identity = {"git_head": None, "files": {"src/bot/scheduler.py": "abc"}}
+    sch._write_status("running")
+    sch._write_status("running")
+    runtime = _status(sch)["runtime"]
+    assert runtime["loaded"] == {"src/bot/scheduler.py": "abc"} and runtime["files"] == {"src/bot/scheduler.py": "abc"}
+    assert seen == [None, {"src/bot/scheduler.py": "abc"}]
+
+
+def test_watch_snapshot_interval_has_a_five_minute_floor(tmp_path):
+    import logging
+    from types import SimpleNamespace
+    from bot import data_freshness as fresh
+    from bot.config import WATCH_SNAPSHOT_MIN_INTERVAL_MIN, effective_watch_snapshot_interval_min
+
+    assert WATCH_SNAPSHOT_MIN_INTERVAL_MIN == 5
+    assert [effective_watch_snapshot_interval_min(v) for v in (-1, 0, 1, 2, 5, 30)] == [0, 0, 5, 5, 5, 30]
+
+    def interval(configured):
+        sch = _scheduler(tmp_path, scheduler_watch_snapshot_interval_min=configured)
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        sch.logger.addHandler(handler)
+        try:
+            jobs = sch._build_jobs()
+        finally:
+            sch.logger.removeHandler(handler)
+        job = next((j for j in jobs if j.name == "watch_snapshot"), None)
+        warnings = [r.getMessage() for r in records if r.levelno == logging.WARNING and "WATCH_SNAPSHOT" in r.getMessage()]
+        return (job.interval_min if job else None), warnings
+
+    assert interval(0) == (None, [])
+    assert interval(10) == (10, [])
+    value, warnings = interval(1)
+    assert value == 5 and len(warnings) == 1 and "5 分鐘" in warnings[0]
+    # 資料新鮮度借用工作定義時沒有 logger，也要拿到同樣的下限而不出錯。
+    settings = Settings(_env_file=None, symbols=["2330"], scheduler_watch_snapshot_interval_min=2)  # type: ignore[call-arg]
+    assert fresh._job_definitions(tmp_path, settings)["watch_snapshot"][0] == 5
+
+
+def test_full_audit_reports_each_stage_without_changing_the_report(tmp_path, capsys):
+    from bot.source_audit_cli import audit_project
+    from bot.stock_db import StockDB
+
+    StockDB(tmp_path / "data" / "stock.db")
+    raw = tmp_path / "data" / "raw" / "fixture" / "orphan.json"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("{}", encoding="utf-8")
+
+    quiet = audit_project(tmp_path)
+    assert capsys.readouterr().err == ""                             # 不給 progress 就不輸出
+    lines = []
+    loud = audit_project(tmp_path, progress=lines.append)
+    assert {k: v for k, v in loud.items() if k != "generated_at"} == \
+        {k: v for k, v in quiet.items() if k != "generated_at"}
+    started = [l.split("：開始")[0] for l in lines if l.endswith("：開始")]
+    finished = [l.split("：完成（")[0] for l in lines if "：完成（" in l]
+    assert started == finished and len(started) >= 8                 # 每個階段都有開始與結束
+    assert len(lines) == 2 * len(started)
+    assert all(l.startswith("[稽核] ") for l in lines)
+    assert all(l.endswith(" 秒）") for l in lines if "：完成（" in l)  # 結束行帶耗時
+    assert any("integrity_check" in name for name in started)
+    assert any("raw hash" in name for name in started)
+
+    def broken(line):
+        raise OSError("stderr closed")
+
+    assert audit_project(tmp_path, progress=broken)["gap_count"] == quiet["gap_count"]
+
+
+def test_system_preflight_passes_audit_progress_to_stderr(monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+    from bot import system_preflight
+    from bot.system_preflight_cli import main
+
+    seen = {}
+
+    def fake_audit(root, **kwargs):
+        seen.update(kwargs)
+        kwargs["progress"]("[稽核] 假階段：開始")
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(system_preflight, "audit_project", fake_audit)
+    monkeypatch.setattr(system_preflight, "_memory_checks", lambda root: [])
+    monkeypatch.setattr(system_preflight, "_service_checks", lambda settings, root: [])
+    monkeypatch.setattr("bot.system_preflight_cli.Settings", lambda *a, **k: SimpleNamespace())
+    assert main(["--root", str(tmp_path), "--json"]) == 2            # 稽核失敗的結束碼不變
+    captured = capsys.readouterr()
+    assert "[稽核] 假階段：開始" in captured.err and "[稽核]" not in captured.out
+    assert json.loads(captured.out)["status"] == "blocked"
+    assert callable(seen["progress"])
+    # --json --imports 會把 stderr 導走，進度仍要看得到。
+    monkeypatch.setattr(system_preflight, "_import_checks", lambda: [])
+    main(["--root", str(tmp_path), "--json", "--imports"])
+    assert "[稽核] 假階段：開始" in capsys.readouterr().err
+
+
 def test_powershell_scripts_with_chinese_text_have_utf8_bom():
     # Windows PowerShell 5.1 把沒有 BOM 的檔案當成系統字碼頁（cp950）讀，中文字串會讓整支腳本剖析失敗。
     scripts = Path(__file__).resolve().parents[1] / "scripts"

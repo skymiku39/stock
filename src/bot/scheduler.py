@@ -32,12 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from bot.config import Settings
+from bot.config import (
+    WATCH_SNAPSHOT_MIN_INTERVAL_MIN,
+    Settings,
+    effective_watch_snapshot_interval_min,
+)
 from bot.events import SchedulerJobCompleted, SchedulerStarted
 from bot.events.protocols import EventPublisher
 from bot.events.wiring import publish_if_bus
 from bot.job_process import run_with_deadline
-from bot.runtime_state import read_json, code_identity, git_head
+from bot.runtime_state import read_json, code_identity, git_head, loaded_bot_modules
 from bot.utils import get_logger, now_tw
 
 # 台股交易時段 (含盤前/盤後緩衝)，用於 market_hours_only 判斷。
@@ -256,6 +260,12 @@ class Scheduler:
                 "run_once": run_once if run_once is not None else previous.get("run_once", False),
                 "runtime": getattr(self, 'runtime_identity', previous.get('runtime', {})),
             }
+            if getattr(self, 'runtime_identity', None) is not None:
+                # 這個程序實際載入的 bot.* 模組（含之後才延遲載入的）與載入時的指紋：
+                # 新鮮度檢查用它判斷程式變更要不要重啟排程器，沒載入的模組變了不必重啟。
+                self._loaded_modules = loaded_bot_modules(
+                    self.project_root, getattr(self, '_loaded_modules', None))
+                payload["runtime"] = {**payload["runtime"], "loaded": self._loaded_modules}
             if getattr(self, "_started_epoch", None) is not None:
                 payload["config"] = {
                     "started_epoch": self._started_epoch,
@@ -523,12 +533,23 @@ class Scheduler:
                 market_hours_only=False,
                 extra_args=["--root", str(self.project_root)],
             ))
-        if getattr(s, "scheduler_watch_snapshot_interval_min", 0) > 0:
+        snapshot_configured = getattr(s, "scheduler_watch_snapshot_interval_min", 0)
+        snapshot_interval = effective_watch_snapshot_interval_min(snapshot_configured)
+        if snapshot_interval > 0:
+            if snapshot_interval != snapshot_configured:
+                # 工作清單只在啟動時組一次，所以這行警告每次啟動只會出現一次。
+                # 資料新鮮度檢查借用這個函式組清單時沒有 logger，不重複警告。
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        "SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN=%s 小於下限，改用 %d 分鐘"
+                        "（一次全市場掃描要 75～90 秒，間隔太短會變成不間斷地掃）",
+                        snapshot_configured, WATCH_SNAPSHOT_MIN_INTERVAL_MIN)
             jobs.append(Job(
                 name="watch_snapshot",
                 console_script="stock-watch-snapshot",
                 module="bot.watch_snapshot",
-                interval_min=s.scheduler_watch_snapshot_interval_min,
+                interval_min=snapshot_interval,
                 market_hours_only=True,
             ))
         smile_watch_config = Path(self.project_root) / "config" / "smile_watch.json"

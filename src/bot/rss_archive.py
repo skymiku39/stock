@@ -101,7 +101,8 @@ def collect_rss_archive(
     from bot import web_search
 
     log = get_logger("rss-archive")
-    feeds = list(web_search.RSS_FEEDS if feeds is None else feeds)
+    # 停用的來源（Feed.enabled=False）不抓，也不計入來源數與失敗數；舊存檔裡它們的失敗紀錄會在下面清掉。
+    feeds = [f for f in (web_search.RSS_FEEDS if feeds is None else feeds) if getattr(f, "enabled", True)]
     loader = loader or web_search._load_feed
     now = now_tw()
     date = now.date().isoformat()

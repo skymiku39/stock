@@ -49,6 +49,7 @@ def test_failed_account_probe_is_not_treated_as_responsive(tmp_path, monkeypatch
     from bot import scheduler_watchdog as watchdog, codex_app_server
 
     monkeypatch.setattr(watchdog.time, 'time', lambda: 1000)
+    monkeypatch.setattr(watchdog, 'configured_provider', lambda root: 'codex_app_server')
     monkeypatch.setattr(watchdog, 'driver', lambda *a: {
         'model': {'alive': True, 'created_epoch': 1, 'heartbeat_epoch': 990},
         'scheduler': {'alive': True, 'created_epoch': 1, 'heartbeat_epoch': 990},
@@ -59,6 +60,90 @@ def test_failed_account_probe_is_not_treated_as_responsive(tmp_path, monkeypatch
     assert state['services']['model']['status'] == 'suspect'
     assert state['services']['model']['action'] == 'none'
     assert state['services']['scheduler']['status'] == 'healthy'
+
+
+def _fake_driver(observations, calls):
+    def driver(root, action, service=None, observed=None):
+        calls.append((action, service))
+        return observations if action == 'inspect' else {}
+    return driver
+
+
+def test_codex_service_is_skipped_when_provider_is_not_codex(tmp_path, monkeypatch):
+    """LLM_PROVIDER 不是 codex 時：不探測、不啟動 Codex，Codex 不在也不算降級。每次執行都重讀 .env。"""
+    from bot import scheduler_watchdog as watchdog, codex_app_server
+
+    monkeypatch.delenv('LLM_PROVIDER', raising=False)
+    monkeypatch.setattr(watchdog.time, 'time', lambda: 1000)
+    calls, probes = [], []
+    healthy = {'alive': True, 'created_epoch': 1, 'heartbeat_epoch': 990}
+    monkeypatch.setattr(watchdog, 'driver', _fake_driver({'model': {'alive': False}, 'scheduler': healthy}, calls))
+
+    class Client:
+        def __init__(self, **kw):
+            probes.append(kw)
+
+        def health(self, **kw):
+            return {'reachable': True}
+
+    monkeypatch.setattr(codex_app_server, 'CodexAppServerClient', Client)
+    env = tmp_path / '.env'
+    env.write_text('LLM_PROVIDER=claude\n', encoding='utf-8')
+    state = watchdog.run(tmp_path)
+    model = state['services']['model']
+    assert state['status'] == 'ok'
+    assert model['status'] == 'skipped' and model['action'] == 'none'
+    assert '未使用，略過' in model['reason'] and 'claude' in model['reason']
+    assert calls == [('inspect', None)] and not probes          # 沒有啟動 Codex，也沒有探測
+    assert not (tmp_path / 'log/watchdog-events.jsonl').exists()
+
+    # 改回 codex：下一次執行就照原本的方式檢查並啟動。
+    env.write_text('LLM_PROVIDER=codex_app_server\n', encoding='utf-8')
+    state = watchdog.run(tmp_path)
+    assert state['status'] == 'degraded'
+    assert state['services']['model']['action'] == 'start'
+    assert ('start', 'model') in calls
+
+
+def test_unknown_provider_keeps_the_original_codex_check(tmp_path, monkeypatch):
+    from bot import scheduler_watchdog as watchdog
+
+    monkeypatch.setattr(watchdog.time, 'time', lambda: 1000)
+    monkeypatch.setattr(watchdog, 'configured_provider', lambda root: None)   # .env 讀不出設定
+    monkeypatch.setattr(watchdog, 'driver', _fake_driver(
+        {'model': {'alive': False}, 'scheduler': {'alive': True, 'created_epoch': 1, 'heartbeat_epoch': 990}}, []))
+    assert watchdog.run(tmp_path, observe_only=True)['services']['model']['action'] == 'start'
+
+
+def test_unreadable_command_line_is_unidentified_not_absent(tmp_path, monkeypatch):
+    """讀不到命令列時不能當成程序不存在：不建議啟動、不重啟、不動用重啟額度。"""
+    from bot import scheduler_watchdog as watchdog
+
+    observation = {'alive': False, 'unidentified': True, 'unreadable_processes': 6}
+    prior = {'restart_history': [900], 'stale_checks': 1}
+    state = decide(observation, prior, 1000)
+    assert state['status'] == 'unidentified' and state['action'] == 'none'
+    assert '無法辨識' in state['reason']
+    assert state['restart_history'] == [900] and 'last_start_request' not in state
+    assert decide({'alive': False}, prior, 1000)['action'] == 'start'           # 確定不存在才啟動
+
+    monkeypatch.setattr(watchdog.time, 'time', lambda: 1000)
+    monkeypatch.setattr(watchdog, 'configured_provider', lambda root: 'claude')
+    calls = []
+    monkeypatch.setattr(watchdog, 'driver', _fake_driver({'model': observation, 'scheduler': observation}, calls))
+    state = watchdog.run(tmp_path)
+    assert state['status'] == 'unidentified'
+    assert state['services']['scheduler']['status'] == 'unidentified'
+    assert calls == [('inspect', None)]
+
+
+def test_service_control_script_reports_unreadable_processes_as_unidentified():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / 'scripts/stock_service_control.ps1').read_text(encoding='utf-8-sig')
+    assert 'IsNullOrEmpty($_.CommandLine)' in text
+    assert 'unidentified=$unidentified' in text
+    assert "if ($observations[$Service].unidentified) { throw" in text
 
 
 def test_file_lock_and_atomic_state(tmp_path):
