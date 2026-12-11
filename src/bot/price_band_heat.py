@@ -18,8 +18,10 @@ from bot.market_movers import (
     MIS_API_URL,
     MIS_INDEX_URL,
     MAX_FAILED_BATCHES_IN_A_ROW,
+    MIS_BACKOFF_STARTED_MSG,
     SCAN_BATCH_INTERVAL_SEC,
     MoverRow,
+    SharedMisThrottle,
     _ex_ch_for_batch,
     _parse_mis_response,
     _parse_mis_items,
@@ -81,6 +83,29 @@ class PriceBandHeatResult:
         }
 
 
+@dataclass
+class MarketScanResult:
+    """一次全市場掃描的整份結果（只留當日報價）。儀表板快取的是這個，篩選與排名在本地做。"""
+
+    asof: str
+    source_date: str = ""
+    exclude_etf: bool = True
+    scanned: int = 0
+    batch_count: int = 0
+    duration_sec: float = 0.0
+    stale_count: int = 0
+    rows: List[MoverRow] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MarketScanResult":
+        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__ and k != "rows"}
+        return cls(**known, rows=[MoverRow(**row) for row in data.get("rows") or []])
+
+
 def _tick2_pct(price: float) -> float:
     tick = 0.05 if price >= 10 else 0.01
     return round(tick / price * 100 * 2, 2) if price > 0 else 0.0
@@ -113,6 +138,9 @@ def _scan_all_quotes(
         return {}, len(tickers), 0, [
             f"MIS 最近連續失敗，退避中（還有 {backoff_left:.0f} 秒），這次不掃描"]
 
+    throttle = SharedMisThrottle(root, logger)      # 和報價層排同一列跨行程的時槽，見 bot.market_movers
+    if not throttle.wait():
+        return {}, len(tickers), 0, [MIS_BACKOFF_STARTED_MSG + "，這次不掃描"]
     sent_at = time.monotonic()
     try:
         sess.get(MIS_INDEX_URL, timeout=10)
@@ -124,7 +152,14 @@ def _scan_all_quotes(
     failed_in_a_row = 0
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
-        sent_at = wait_for_send_slot(sent_at, batch_pause_sec)
+        wait_for_send_slot(sent_at, batch_pause_sec)
+        if not throttle.wait():
+            msg = (f"{MIS_BACKOFF_STARTED_MSG}，停止掃描"
+                   f"（還有 {len(batches) - idx} 個批次沒有查），結果不完整")
+            logger.warning(msg)
+            errors.append(msg)
+            break
+        sent_at = time.monotonic()
         try:
             resp = sess.get(
                 MIS_API_URL,
@@ -190,38 +225,105 @@ def fetch_price_band_heat(
     """掃描全市場，篩選價格區間並依成交量排名。"""
     log = logger or get_logger("price-band-heat")
     t0 = time.time()
-    low = min(price_low, price_high)
-    high = max(price_low, price_high)
-    watch_set = set(watch_symbols or DEFAULT_WATCH_SYMBOLS)
-
-    fetched_at = now_tw()
-    result = PriceBandHeatResult(
-        asof=fetched_at.isoformat(timespec="seconds"),
-        price_low=low,
-        price_high=high,
-        source_date=fetched_at.date().isoformat(),
-    )
-    sess = session or _session()
-    merged, scanned, batch_count, errors = _scan_all_quotes(
+    scan = scan_market_quotes(
         root=root,
         exclude_etf=exclude_etf,
         batch_size=batch_size,
         batch_pause_sec=batch_pause_sec,
-        sess=sess,
+        session=session,
         logger=log,
     )
-    result.scanned = scanned
-    result.batch_count = batch_count
-    result.errors.extend(errors)
-    merged, result.stale_count = filter_current_mis_rows(merged, fetched_at.date())
-    if result.stale_count:
-        result.errors.append(
-            f"已忽略 {result.stale_count} 筆非 {result.source_date} 的 MIS 報價"
+    result = rank_price_band(
+        scan,
+        price_low=price_low,
+        price_high=price_high,
+        limit=limit,
+        exclude_dr=exclude_dr,
+        watch_symbols=watch_symbols,
+    )
+    result.duration_sec = round(time.time() - t0, 2)
+    log.info(
+        "price band %.1f-%.1f: scanned=%d band=%d -> top %d (%.1fs)",
+        result.price_low,
+        result.price_high,
+        result.scanned,
+        result.band_count,
+        len(result.rows),
+        result.duration_sec,
+    )
+    return result
+
+
+def scan_market_quotes(
+    *,
+    root: Optional[Path] = None,
+    exclude_etf: bool = True,
+    batch_size: int = 45,
+    batch_pause_sec: float = SCAN_BATCH_INTERVAL_SEC,
+    session: Optional[requests.Session] = None,
+    logger: Optional[logging.Logger] = None,
+) -> MarketScanResult:
+    """掃描全市場一次，回傳整份當日報價（不篩選、不排名）。
+
+    會改變送出的請求的參數只有這裡的幾個（root＝代號清單與節流檔、exclude_etf＝要不要掃 ETF）；
+    價格區間、檔數、排除 DR、監控清單都是對這份結果做的本地運算，見 rank_price_band。
+    """
+    log = logger or get_logger("price-band-heat")
+    t0 = time.time()
+    fetched_at = now_tw()
+    scan = MarketScanResult(
+        asof=fetched_at.isoformat(timespec="seconds"),
+        source_date=fetched_at.date().isoformat(),
+        exclude_etf=exclude_etf,
+    )
+    merged, scan.scanned, scan.batch_count, errors = _scan_all_quotes(
+        root=root,
+        exclude_etf=exclude_etf,
+        batch_size=batch_size,
+        batch_pause_sec=batch_pause_sec,
+        sess=session or _session(),
+        logger=log,
+    )
+    scan.errors.extend(errors)
+    merged, scan.stale_count = filter_current_mis_rows(merged, fetched_at.date())
+    if scan.stale_count:
+        scan.errors.append(
+            f"已忽略 {scan.stale_count} 筆非 {scan.source_date} 的 MIS 報價"
         )
-    result.quoted = sum(1 for r in merged.values() if r.price is not None)
+    scan.rows = list(merged.values())
+    scan.duration_sec = round(time.time() - t0, 2)
+    return scan
+
+
+def rank_price_band(
+    scan: MarketScanResult,
+    *,
+    price_low: float = DEFAULT_PRICE_LOW,
+    price_high: float = DEFAULT_PRICE_HIGH,
+    limit: int = 50,
+    exclude_dr: bool = True,
+    watch_symbols: Optional[List[str]] = None,
+) -> PriceBandHeatResult:
+    """對一份全市場掃描結果篩選價格區間並依成交量排名。只做本地運算，不連網。"""
+    low = min(price_low, price_high)
+    high = max(price_low, price_high)
+    watch_set = set(watch_symbols or DEFAULT_WATCH_SYMBOLS)
+    exclude_etf = scan.exclude_etf
+    result = PriceBandHeatResult(
+        asof=scan.asof,
+        price_low=low,
+        price_high=high,
+        scanned=scan.scanned,
+        batch_count=scan.batch_count,
+        duration_sec=scan.duration_sec,
+        source_date=scan.source_date,
+        stale_count=scan.stale_count,
+        errors=list(scan.errors),
+    )
+    result.quoted = sum(1 for r in scan.rows if r.price is not None)
 
     by_volume = sorted(
-        [r for r in merged.values() if r.volume > 0 and r.price is not None],
+        [r for r in scan.rows if r.volume > 0 and r.price is not None],
         key=lambda r: r.volume,
         reverse=True,
     )
@@ -230,7 +332,7 @@ def fetch_price_band_heat(
     }
 
     band_rows: List[PriceBandHeatRow] = []
-    for row in merged.values():
+    for row in scan.rows:
         if row.price is None or not (low <= row.price <= high):
             continue
         if exclude_etf and is_etf(row.ticker):
@@ -257,16 +359,6 @@ def fetch_price_band_heat(
 
     result.band_count = len(band_rows)
     result.rows = band_rows[: max(1, limit)]
-    result.duration_sec = round(time.time() - t0, 2)
-    log.info(
-        "price band %.1f-%.1f: scanned=%d band=%d -> top %d (%.1fs)",
-        low,
-        high,
-        result.scanned,
-        result.band_count,
-        len(result.rows),
-        result.duration_sec,
-    )
     return result
 
 
@@ -274,7 +366,10 @@ __all__ = [
     "DEFAULT_PRICE_HIGH",
     "DEFAULT_PRICE_LOW",
     "DEFAULT_WATCH_SYMBOLS",
+    "MarketScanResult",
     "PriceBandHeatResult",
     "PriceBandHeatRow",
     "fetch_price_band_heat",
+    "rank_price_band",
+    "scan_market_quotes",
 ]

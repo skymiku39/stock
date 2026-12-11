@@ -620,8 +620,12 @@ def run_system_preflight(
     settings: Optional[Any] = None,
     check_imports: bool = False,
     check_audit: bool = True,
+    audit_progress: Optional[Any] = None,
 ) -> SystemPreflightReport:
-    """執行整合檢查；預設不碰網路、不呼叫 LLM、不寫入 DB。"""
+    """執行整合檢查；預設不碰網路、不呼叫 LLM、不寫入 DB。
+
+    audit_progress：完整資料稽核每個階段開始與結束時各收到一行文字；不給就不輸出。
+    """
     project_root = Path(root).resolve()
     if settings is None:
         settings = Settings(_env_file=str(project_root / ".env"))  # type: ignore[call-arg]
@@ -632,12 +636,16 @@ def run_system_preflight(
     if not check_audit:
         result.checks.append(SystemCheck(
             "本地資料稽核", "info",
-            "本次略過（--skip-audit）；完整稽核要逐檔核對 raw hash，正式資料約 5 分鐘",
+            "本次略過（--skip-audit）；完整稽核要逐檔核對 raw hash，正式資料空閒時數分鐘、"
+            "有其他行程寫入資料庫時可能到 40 分鐘",
             "需要時另跑 stock-data-audit",
         ))
     else:
         try:
-            audit = audit_project(project_root)
+            if audit_progress is None:  # 測試會把 audit_project 換成只收 root 的假函式
+                audit = audit_project(project_root)
+            else:
+                audit = audit_project(project_root, progress=audit_progress)
             result.checks.extend(_audit_checks(project_root, audit))
         except Exception as exc:  # noqa: BLE001 - the check must explain its boundary
             result.checks.append(SystemCheck(

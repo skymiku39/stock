@@ -8,6 +8,19 @@ from urllib.parse import urlparse
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+# 觀察快照（watch_snapshot）一次全市場掃描要 75～90 秒；間隔設成 1～2 分鐘會變成幾乎不間斷地掃。
+# SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN 大於 0 但小於這個值時，排程器一律用這個值。
+WATCH_SNAPSHOT_MIN_INTERVAL_MIN = 5
+
+
+def effective_watch_snapshot_interval_min(configured: int) -> int:
+    """觀察快照實際使用的間隔（分鐘）：<=0 停用（回 0），其餘最少 WATCH_SNAPSHOT_MIN_INTERVAL_MIN。"""
+    try:
+        value = int(configured)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if value <= 0 else max(value, WATCH_SNAPSHOT_MIN_INTERVAL_MIN)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -371,6 +384,19 @@ class Settings(BaseSettings):
     # 主模型因安全分類拒答時，由 API 在同一次呼叫內改用後援模型
     claude_api_refusal_fallback: bool = True
 
+    # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
+    # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。
+    llm_price_input_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_output_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_cache_write_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_cache_read_per_mtok: Optional[float] = Field(default=None, ge=0)
+
+    @field_validator("llm_price_input_per_mtok", "llm_price_output_per_mtok",
+                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok", mode="before")
+    @classmethod
+    def _blank_price_is_unset(cls, v: object) -> object:
+        return None if isinstance(v, str) and not v.strip() else v
+
     @property
     def llm_enabled(self) -> bool:
         if self.llm_provider == "claude":
@@ -492,7 +518,8 @@ class Settings(BaseSettings):
     # 盤中自動托管 stock-bot 監測子行程 (開盤啟動、收盤停止)
     scheduler_supervise_monitor: bool = False
     scheduler_monitor_mode: Literal["watch", "report", "trade"] = "watch"
-    # 只看不買：約 10 元熱度 + 熱門個股期貨快照 (分鐘)；<=0 停用
+    # 只看不買：約 10 元熱度 + 熱門個股期貨快照 (分鐘)；<=0 停用。
+    # 大於 0 時排程器最少用 WATCH_SNAPSHOT_MIN_INTERVAL_MIN 分鐘（見 effective_watch_snapshot_interval_min）。
     scheduler_watch_snapshot_interval_min: int = 0
     # 實際持股的微笑盯盤（只提醒、不下單）；名單在 config/smile_watch.json，檔案不存在就不排
     scheduler_smile_watch_enabled: bool = True

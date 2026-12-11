@@ -70,10 +70,13 @@ def _tally(state, tickers):
 
 
 def _llm_usage(root, date):
-    """當天的模型呼叫次數與 token 加總；讀不到時回報原因，不讓研究流程中斷。"""
-    from bot.llm_log import usage_for_date
+    """當天的模型呼叫次數與 token 加總；讀不到時回報原因，不讓研究流程中斷。
+
+    有設定價格（LLM_PRICE_*_PER_MTOK）時多一個 ``estimated_cost_usd``（估計值）。
+    """
+    from bot.llm_log import add_cost, load_prices, usage_for_date
     try:
-        return usage_for_date(root, date)
+        return add_cost(usage_for_date(root, date), load_prices(root))
     except Exception as exc:
         return {"date": date, "error": f"{type(exc).__name__}: {exc}"}
 

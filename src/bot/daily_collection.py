@@ -429,8 +429,9 @@ def write_daily_summary(root, state):
 def _llm_usage_line(root, date):
     """當天模型呼叫次數與 token 加總（直接讀資料庫，研究以外的模型工作也算在內）。"""
     try:
-        from bot.llm_log import format_usage, usage_for_date
-        return format_usage(usage_for_date(root, date))
+        from bot.llm_log import add_cost, format_usage, load_prices, usage_for_date
+        # 有設定價格才會多出「估計約 US$…」；沒設定時這一行和以前一樣只有 token。
+        return format_usage(add_cost(usage_for_date(root, date), load_prices(root)))
     except Exception as exc:
         return f"模型用量：讀取失敗（{type(exc).__name__}: {exc}）"
 

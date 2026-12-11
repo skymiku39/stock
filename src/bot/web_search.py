@@ -31,7 +31,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, quote_plus, urlparse
@@ -442,6 +442,8 @@ class Feed:
     """一個 RSS/Atom 來源。region: tw/us/uk/eu/asia/cn；lang: zh/en。
 
     stance="official" 代表官媒：內容是官方說法，素材中會標「官方立場」，不抓原文。
+    enabled=False 代表停用：設定保留在 ``ALL_RSS_FEEDS``，但不抓取、不計入來源數與失敗數；
+    原因寫在 disabled_reason（見 ``DISABLED_RSS_FEEDS``）。
     """
 
     name: str
@@ -449,6 +451,8 @@ class Feed:
     region: str
     lang: str
     stance: str = ""
+    enabled: bool = True
+    disabled_reason: str = ""
 
 
 def _feeds(region: str, lang: str, pairs: tuple[tuple[str, str], ...]) -> tuple[Feed, ...]:
@@ -468,7 +472,14 @@ OFFICIAL_MAX_AGE_DAYS = 7     # 官媒項目超過這個天數就不收（Google
 OFFICIAL_WORLD_CAP = 8        # 國際管道中官媒項目的上限，避免佔滿名額
 OFFICIAL_WORLD_RESERVED = 5   # 保留給官媒的名額：官媒項目分數通常較低，不保留就進不了素材
 
-RSS_FEEDS: tuple[Feed, ...] = (
+# 停用的來源（名稱 → 原因與日期）。設定仍留在下面的清單，要恢復時把這裡的那一行刪掉即可。
+DISABLED_RSS_FEEDS: Dict[str, str] = {
+    "guardian_business": "2026-12-11 停用：長期被對方拒絕（HTTP 403）",
+    "guardian_world": "2026-12-11 停用：長期被對方拒絕（HTTP 403）",
+    "euronews_business": "2026-12-11 停用：長期被對方拒絕（HTTP 403）",
+}
+
+_RSS_FEED_DEFINITIONS: tuple[Feed, ...] = (
     *_feeds("tw", "zh", (
         ("yahoo_tw_stock", "https://tw.stock.yahoo.com/rss?category=tw-market"),
         ("yahoo_tw_finance", "https://tw.news.yahoo.com/rss/finance"),
@@ -578,6 +589,13 @@ RSS_FEEDS: tuple[Feed, ...] = (
         ("cgtn_business", "https://www.cgtn.com/subscribe/rss/section/business.xml"),
     )),
 )
+# 全部來源（含停用的，enabled=False 並附原因）；實際抓取、健康檢查、新鮮度統計都只用 RSS_FEEDS。
+ALL_RSS_FEEDS: tuple[Feed, ...] = tuple(
+    replace(f, enabled=False, disabled_reason=DISABLED_RSS_FEEDS[f.name])
+    if f.name in DISABLED_RSS_FEEDS else f
+    for f in _RSS_FEED_DEFINITIONS
+)
+RSS_FEEDS: tuple[Feed, ...] = tuple(f for f in ALL_RSS_FEEDS if f.enabled)
 OFFICIAL_FEED_NAMES = frozenset(f.name for f in RSS_FEEDS if f.stance == OFFICIAL_STANCE)
 
 
@@ -1316,6 +1334,8 @@ __all__ = [
     "WebMaterial",
     "fetch_page_text",
     "RSS_FEEDS",
+    "ALL_RSS_FEEDS",
+    "DISABLED_RSS_FEEDS",
     "SearchUnavailable",
     "research_ticker",
     "load_world_watch",

@@ -6509,7 +6509,7 @@ def page_market_movers() -> None:
         "TWSE MIS 全市場掃描 → 依即時漲跌幅排序。"
         "搜尋結果會保存；切換頁面不會重新掃描。需要最新報價時請再次搜尋。"
     )
-    st.caption("全市場掃描約需 75～90 秒（每 1.7 秒送一批，避免被證交所封鎖）；不會自動更新。")
+    st.caption("全市場掃描約需 90～100 秒（和其他查價排同一列時槽，約 2 秒送一批，避免被證交所封鎖）；不會自動更新。")
 
     from bot.intraday_live import extract_llm_mentions
     from bot.intraday_pipeline import load_intraday_by_date
@@ -7295,6 +7295,18 @@ def page_hot_stock_futures() -> None:
             st.rerun()
 
     st.markdown("---")
+    _render_price_band_heat()
+
+
+def _price_band_watch_symbols() -> List[str]:
+    from bot.price_band_heat import DEFAULT_WATCH_SYMBOLS
+
+    symbols = [s.strip() for s in str(load_env().get("SYMBOLS", "")).split(",") if s.strip()]
+    return symbols or list(DEFAULT_WATCH_SYMBOLS)
+
+
+def _render_price_band_heat() -> None:
+    """約 10 元成交熱度：整份全市場掃描結果快取 5 分鐘，價格區間／檔數／排除 DR 都對快取結果在本地算。"""
     st.markdown("#### 📍 約 10 元現貨 · 成交熱度位置")
     st.caption(
         "TWSE MIS 全市場掃描 → 篩選價格區間 → 依成交量排名。"
@@ -7302,12 +7314,18 @@ def page_hot_stock_futures() -> None:
         "兩檔% 反映 10 元附近每兩檔約 1% 的刻度適配度。"
     )
     st.caption(
-        "全市場掃描約需 75～90 秒（每 1.7 秒送一批，避免被證交所封鎖）；結果快取 5 分鐘，不會自動更新。"
-        "更改價格區間、檔數或排除條件會重新掃描。"
+        "全市場掃描約需 90～100 秒（和其他查價排同一列時槽，約 2 秒送一批，避免被證交所封鎖）；"
+        "整份掃描結果快取 5 分鐘，不會自動更新。"
+        "更改價格區間、檔數或排除條件只是重新篩選同一份結果，不會重新掃描；要新的報價請按「重新掃描」。"
     )
 
-    from bot.dashboard.cache_helpers import cached_price_band_heat
-    from bot.price_band_heat import DEFAULT_PRICE_HIGH, DEFAULT_PRICE_LOW
+    from bot.dashboard.cache_helpers import cached_price_band_scan
+    from bot.price_band_heat import (
+        DEFAULT_PRICE_HIGH,
+        DEFAULT_PRICE_LOW,
+        MarketScanResult,
+        rank_price_band,
+    )
 
     f1, f2, f3, f4 = st.columns([1, 1, 1, 1])
     price_low = float(f1.number_input(
@@ -7335,20 +7353,28 @@ def page_hot_stock_futures() -> None:
         key="pbh_top_n",
     ))
     exclude_dr = f4.toggle("排除 DR", value=True, key="pbh_exclude_dr")
-    band_force = st.button("🔄 重掃成交熱度", key="pbh_refresh")
+    scan_col, scan_time_col = st.columns([1, 3])
+    band_force = scan_col.button("🔄 重新掃描", key="pbh_refresh")
 
     if band_force:
-        cached_price_band_heat.clear()
+        cached_price_band_scan.clear()
         st.rerun()
 
-    with st.spinner("掃描全市場 MIS（約 75～90 秒）..."):
-        band_payload = cached_price_band_heat(
-            price_low,
-            price_high,
-            band_top_n,
-            exclude_dr,
-            str(PROJECT_ROOT),
-        )
+    # 掃描請求只跟「要不要掃 ETF」有關（這一頁固定不掃）；其餘條件都不進快取鍵。
+    with st.spinner("掃描全市場 MIS（約 90～100 秒；5 分鐘內已掃過就直接用上次的結果）..."):
+        scan_payload = cached_price_band_scan(True, str(PROJECT_ROOT))
+    scan_time_col.caption(
+        f"上次掃描時間：{str(scan_payload.get('asof') or '-').replace('T', ' ')}"
+        "（改條件不會重新掃描）"
+    )
+    band_payload = rank_price_band(
+        MarketScanResult.from_dict(scan_payload),
+        price_low=price_low,
+        price_high=price_high,
+        limit=band_top_n,
+        exclude_dr=exclude_dr,
+        watch_symbols=_price_band_watch_symbols(),
+    ).to_dict()
 
     band_rows = band_payload.get("rows") or []
     b1, b2, b3, b4 = st.columns(4)
@@ -7746,6 +7772,7 @@ def page_market_calendar() -> None:
 
     from bot.market_calendar import (
         build_market_calendar,
+        calendar_source_status,
         fetch_ex_dividend_events,
     )
 
@@ -7788,8 +7815,9 @@ def page_market_calendar() -> None:
     include_global = "全球科技" in selected_groups
     dividend_scope = "all" if dividend_scope_label == "全部商品" else "stock"
 
+    # 開頁與重新整理只讀本機快取（不連網）；連網更新只在按下這個按鈕時做一次。
     c_refresh, c_hint = st.columns([1, 4])
-    if c_refresh.button("重新整理資料", key="market_cal_refresh"):
+    if c_refresh.button("連網更新資料", key="market_cal_refresh"):
         try:
             from bot.conference_calendar import update_calendar
             status = st.status("更新市場行事曆資料", expanded=True)
@@ -7816,32 +7844,34 @@ def page_market_calendar() -> None:
         except Exception as exc:  # noqa: BLE001
             st.error(f"更新失敗: {exc}")
     c_hint.caption(
+        "本頁開啟或重新整理時只讀本機快取，不會連網；要最新資料請按左邊的按鈕（按一次更新一次，"
+        "會連 MOPS、證交所、櫃買與多個科技活動網頁，需要一些時間）。排程器每天的自動更新不受影響。"
         "展覽：`data/calendar/exhibitions.json`；全球科技：`data/calendar/global_tech_events.json`。"
     )
 
-    status = st.status("載入市場行事曆", expanded=False)
     try:
-        status.write(
-            "載入類別："
-            + " / ".join(
-                label
-                for label, enabled in (
-                    ("法說會", include_conf),
-                    ("除權息", include_div),
-                    ("國際展覽", include_expo),
-                    ("全球科技", include_global),
-                )
-                if enabled
-            )
+        source_status = calendar_source_status(PROJECT_ROOT)
+    except Exception as exc:  # noqa: BLE001 - 狀態表只是輔助，讀不到不擋行事曆
+        source_status = []
+        st.caption(f"讀取各來源的更新時間失敗：{type(exc).__name__}")
+    never_updated = [row["source"] for row in source_status if not row["updated_at"]]
+    if never_updated:
+        st.warning(
+            "這些來源還沒有本機資料（資料未取得，不代表沒有事件）：" + "、".join(never_updated)
+            + "。請按「連網更新資料」。"
         )
-        if include_conf:
-            from bot.conference_calendar import ensure_calendar_fresh
-            status.write("檢查 MOPS 法說會快取是否在 24 小時內。")
-            ensure_calendar_fresh(root=PROJECT_ROOT, max_age_hours=24)
-        if include_global:
-            from bot.global_event_calendar import ensure_global_events_fresh
-            status.write("檢查全球科技事件快取是否在 12 小時內。")
-            ensure_global_events_fresh(root=PROJECT_ROOT, max_age_hours=12)
+    with st.expander("各來源上次更新時間", expanded=bool(never_updated)):
+        st.dataframe(
+            pd.DataFrame([{
+                "來源": row["source"],
+                "上次更新": row["updated_at"] or "尚未取得",
+                "說明": row["note"],
+            } for row in source_status]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    try:
         events = build_market_calendar(
             grid_start,
             grid_end,
@@ -7851,12 +7881,19 @@ def page_market_calendar() -> None:
             include_exhibitions=include_expo,
             include_global_tech=include_global,
             dividend_security_scope=dividend_scope,
+            cache_only=True,
         )
-        status.update(label=f"行事曆載入完成：{len(events)} 筆事件", state="complete", expanded=False)
     except Exception as exc:  # noqa: BLE001
-        status.update(label="行事曆載入失敗", state="error", expanded=True)
         st.error(f"載入行事曆失敗: {exc}")
         events = []
+    if include_conf:
+        from bot.conference_calendar import WINDOW_MONTHS, missing_calendar_months, missing_months_note
+        conference_gap = missing_months_note(missing_calendar_months(month_start, month_end, PROJECT_ROOT))
+        if conference_gap:
+            fetchable = month_start in [_shift_month_for_ui(today, delta) for delta in WINDOW_MONTHS]
+            st.warning(conference_gap + (
+                "。可按「連網更新資料」再試。" if fetchable
+                else "。法說會只抓上月到後兩個月，這個月份不在抓取範圍內。"))
 
     if query.strip():
         terms = [t.lower() for t in query.split() if t.strip()]

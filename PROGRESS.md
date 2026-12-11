@@ -148,6 +148,26 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     驗證拒收加每日上限：同一檔同一輸入指紋一天最多送模型 2 次（`REJECTED_OUTPUT_DAILY_LIMIT`，計數在 `data/daily_research/<日期>/verified/rejected-output-counts.json`），剩下的都達上限時該輪不呼叫模型、結束碼 3；
     盯盤「試算報價不觸發提醒」保留——13:26 實測收盤前試撮時 MIS 同樣標 `mis_trial=true`，這個旗標在開盤前與收盤前都可靠。
   - 正式資料補寫（使用者同意，12-10）：6472 的 2026-09／10 月營收用 `financial_history --refresh` 重寫成 2,369,613／1,975,135（與 MOPS 彙總一致）；8099 的 2026-11 日 K 用 `history_fetch_queue.run_one_daily` 單獨補回 21 根，沒有動回補佇列。
+  - 12-11 後續修正（使用者要求把體檢列出的未決事項都做完；選擇與原因如下，全套 2,499 passed）：
+    - 逾時取消委託：成功送出後不重送；送出失敗才重試，間隔 15 秒、最多 3 次（`ORDER_CANCEL_MAX_ATTEMPTS`／`ORDER_CANCEL_RETRY_SECONDS`），全失敗記 ERROR 並發一次提醒，不拉 Kill Switch（原因：原本在送出前就標成已取消，失敗一次該檔當天停損也送不出去；Kill Switch 只擋進場幫不上忙）。3 次都失敗後該檔仍鎖住，要到券商端手動取消。
+    - 前一日風控狀態檔存在但讀不出來：拉 Kill Switch（`reason=prior_risk_state_unreadable`）、另存 `.corrupt`；不存在維持原行為（原因：隔夜持倉成本不明時不能當成沒有持倉）。
+    - 研究 `failed`（拒答、截斷、執行例外）每日上限 3 次（`FAILED_OUTPUT_DAILY_LIMIT`），與拒收上限共用計數檔；blocked 不計（原因：failed 沒有上限，每輪重送同一份輸入）。
+    - Claude 餘額／帳單錯誤自成一類 `billing`，熔斷 60 分鐘且不做提早恢復探測（原因：健康檢查看不到餘額，會每 5 分鐘恢復→失敗→再熔斷）。
+    - 截斷輸出：問答、盤中檢視、隔日觀察附「內容不完整」警告；`claude_client` 的截斷行為沒改。`llm_runs.started_at` 新紀錄改為結束時間減耗時。
+    - `scheduler_research_timeout_seconds` 預設 7200 → 14400（原因：456 檔一輪超過 2 小時）；正式 `.env` 若有舊值要手動改。
+    - 每日收集新增「月營收更正重抓」：每月 12 日起第一次執行重抓前兩個月的 MOPS 全市場彙總檔，只覆寫有差異的既有列；標記檔 `data/daily_research/revenue-refresh.json`（原因：6472 的更正值兩個月沒被更新）。
+    - FinMind 交叉核對新增 `not_yet_due`（次月 12 日前不算缺）；季報解析認「其他業」表的「收入」欄（完整欄名且同列有「支出」）；低價股篩選的金融註記涵蓋 10 家證券商（讀 `stock_info.industry`，資料庫不改）。
+    - 法說行事曆抓取失敗不再存空月檔、不更新 `last_full_refresh_at`，30 分鐘後重試；缺月檔顯示「資料未取得」；順帶修了多日場次日期解析（2027-01 的 2886）。
+    - 隔夜重點：morning 整個沒跑且當天沒送出過時，preopen 發第一則（原因：08:00～08:49 沒開機當天完全沒有通知）；部分美股行情抓不到時加警告。
+    - 新鮮度：啟用中的排程工作超過 max(3 天, 間隔×3) 沒成功就警告，只在平日跑的門檻 10 天（沒有交易日曆，保守放寬）。
+    - 看門狗：提供者不是 Codex 時略過 Codex；讀不到命令列回報 `unidentified`，不啟動不重啟。
+    - 「排程器需要重啟」只看 `.env` 修改時間與排程器實際載入的模組（狀態檔 `runtime.loaded`），其他變更降為 INFO；重啟後才完全生效。
+    - `SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN` 下限 5 分鐘；RSS `guardian_business`、`guardian_world`、`euronews_business` 停用（設定保留）；完整稽核每階段印進度。
+    - 全市場掃描每個請求排報價層的跨行程時槽（`SharedMisThrottle`），一次約 90～100 秒；盯盤自己的請求仍不在這一列（要等盯盤搬進報價層）。
+    - 價格帶熱度快取整份掃描、本地篩選；台股行事曆頁開頁只讀快取、按鈕才連網；盯盤遇到價差超過 2 檔的中間價改問富果，問不到就這一輪不判斷。
+    - 模型用量可換算估計金額：`.env` 的 `LLM_PRICE_{INPUT,OUTPUT,CACHE_WRITE,CACHE_READ}_PER_MTOK`，預設空＝不估；只算 Claude 呼叫；程式不內建價格（原因：價格會變，寫死會誤導）。
+    - 決定不做或延後：盯盤改走報價層（退避上限對即時級太長）、開啟 `nextday_draft`（要呼叫計費模型，等使用者決定）、停用名單另存、舊執行紀錄回填、圖表例外、研究報告頁。
+    - 待使用者同意的正式資料寫入：2026-09 月營收 8 檔上市公司與官方更正值不同；1409、1718、2207、2905 季營收回補；一份沒有內容段落的鉅亨研究文件隔離。
   - 掃描相關未解：間隔不跨行程（與 `bot.quotes`、盯盤不互相排隊）；價格帶熱度頁改任一條件就重掃約 80 秒；`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN` 要開須設 5 分鐘以上（程式未強制）。研究相關未解：`failed`（拒答、截斷、例外）沒有每日上限。
   - **仍待使用者決定（下列已決定的除外）**：全市場掃描間隔、盯盤試算報價修正是否保留、風控中心頁開頁就登入券商、被驗證拒收的標的每日重試上限、token 換算金額、逾時取消失敗不重試、三個被拒的 RSS 來源去留、看門狗寫死監看 Codex、補寫正式資料（6472 月營收、8099 日 K、殘留的研究文件）。
 - **2026-12-10 個股大跌分類：大盤一起跌 vs 個股自己跌（#90，分支 `feat/90-crash-classification`；`src/bot/crash_classify.py`、`tests/test_crash_classify.py`、報告 `docs/reports/crash-classification.md`）**：大跌分批加碼第 1 層，只做研究、不改策略。

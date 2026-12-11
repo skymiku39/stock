@@ -38,6 +38,32 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
 的修改也一樣。狀態檔的 `config.env_changed_since_start` 與資料新鮮度檢查的「排程器需要重啟」
 （系統匣也會顯示）會標示這種情況。
 
+「排程器需要重啟」只在兩種情況警告：`.env` 的修改時間晚於排程器啟動時間（只看時間，不讀內容），
+或排程器程序**自己已經載入**的 `bot.*` 模組檔案內容有變。排程器會把實際載入的模組與載入當下的指紋寫在
+狀態檔的 `runtime.loaded`（延遲載入的模組也會補上）；舊版排程器沒有這一欄時，改用固定的六個檔案
+（`scheduler.py`、`config.py`、`job_process.py`、`runtime_state.py`、`model_recovery.py`、`watch_control.py`）。
+其他變更不警告：文件與測試不在比對範圍；排程器沒有載入的程式、`scripts/*.ps1`、`prompts/*.yaml` 有變時，
+新鮮度檢查只多一行資訊「排程器啟動後的程式變更」（各工作另開程序，下一輪就會用到）。
+
+### 看門狗（`bot.scheduler_watchdog`）
+
+工作排程器每 2 分鐘執行一次，檢查排程器與本機的 Codex app-server，必要時重啟；結果寫在
+`data/watchdog_status.json`，重啟紀錄在 `log/watchdog-events.jsonl`。只看不動手：
+
+```powershell
+.venv\Scripts\python.exe -m bot.scheduler_watchdog --root C:\skymiku\stock --observe-only
+```
+
+- **Codex 只在 `LLM_PROVIDER=codex_app_server` 時檢查。** 看門狗每次執行都重新讀 `.env`；提供者是
+  `claude`、`gemini_gateway`、`gemini` 時，`services.model.status` 是 `skipped`、`reason` 寫「未使用，略過」，
+  不探測、不啟動也不重啟 Codex，Codex 沒在跑也不會讓整體狀態變成 `degraded`。`.env` 讀不出設定時照舊檢查 Codex。
+- **`unidentified`（無法辨識）不是「程序不存在」。** 手動在一般權限的終端機執行時，常讀不到排程器程序的
+  命令列（`observation.unreadable_processes` 是讀不到的同名程序數）。這時如果該服務的排程工作仍在執行中，
+  或狀態檔記錄的 pid 就是其中一個讀不到的程序，狀態是 `unidentified`：不建議啟動、不重啟、不動用重啟額度，
+  `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
+  整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
+  結束碼只有 `ok`、`maintenance` 是 0。
+
 **不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
 工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
 `ModuleNotFoundError` 結束）。開發一律在 git worktree 進行；要更新主工作目錄時，先確認
@@ -72,9 +98,11 @@ exact-only 與「我不確定」閘門。即時筆數請以當次 `stock-data-au
 uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --json
 ```
 
-不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash），正式資料要好幾分鐘，期間只在
-一開始往 stderr 印一行提示、之後沒有輸出，不是卡住。只想快速確認記憶、模型與同步設定時加
-`--skip-audit`（約半分鐘）。
+不加 `--skip-audit` 時會做完整資料稽核（逐檔核對 raw hash）：正式資料空閒時數分鐘，有其他行程寫入
+資料庫時可能到 40 分鐘（2026-12-10 實測）。稽核期間每個階段開始與結束各往 stderr 印一行
+（`[稽核] <階段>：開始`、`[稽核] <階段>：完成（N 秒）`），可以看出進行到哪裡、哪一段慢；
+`stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
+同步設定時加 `--skip-audit`（約半分鐘）。
 
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
@@ -225,7 +253,9 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 `--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
 
 **RSS 存檔**寫在 `data/news/rss_<日期>.json`，依網址去重、累積當天看過的項目；
-每個來源的狀態在同一個檔案的 `feeds`。手動執行：
+每個來源的狀態在同一個檔案的 `feeds`。停用的來源（`web_search.DISABLED_RSS_FEEDS`，2026-12-11 起是
+Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feeds_total`、`feeds_failed` 與新鮮度檢查；
+設定仍保留，恢復方式見 [data-sources.md](data-sources.md) 的「停用的 RSS 來源」。手動執行：
 
 ```powershell
 .venv\Scripts\python.exe -m bot.rss_archive --root C:\skymiku\stock
@@ -462,10 +492,21 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 `--odd-lot` 查盤中零股的報價，`--no-fallback` 只用 MIS，`--check` 同時查富果並列出兩個來源的價差。
 
 **全市場掃描**（儀表板「盤中強弱排行」、「熱門個股期貨」頁下方的約 10 元成交熱度、`stock-watch-snapshot`）不經過上面那一層，
-自己分批打 MIS：一批 45 檔、兩次請求至少隔 1.7 秒（社群回報的上限是 5 秒 3 次），約 1,990 檔一次掃描約 75～90 秒。
-連續 3 批失敗就停，並和現價查詢共用退避。儀表板不會自動重掃：排行要按「搜尋市場」，成交熱度的結果快取 5 分鐘
-（改價格區間、檔數或按「重掃成交熱度」會重新掃一次）。兩個掃描不要同時跑，間隔不跨行程；
-`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN`（預設 0＝停用）要開的話請設 5 分鐘以上。
+自己分批打 MIS：一批 45 檔，但每個請求送出前要和現價查詢排同一列跨行程的時槽（兩個請求至少隔 2 秒；
+社群回報的上限是 5 秒 3 次），掃描自己另有 1.7 秒的下限。約 1,990 檔一次掃描約 90～100 秒；
+兩個掃描同時跑、或掃描中別處也在查價時，大家輪流送，合計速率不變，只是各自變慢。
+掃描等自己的間隔時不佔時槽，別的查價會排在它前面（最多等一個時槽）。節流檔讀寫失敗時掃描只靠自己的間隔，
+日誌會有一則「MIS 跨行程節流沒辦法登記」的警告。連續 3 批失敗就停，並和現價查詢共用退避；
+掃描途中別的行程登記了退避也會停，結果標成不完整。盯盤（`smile_watch`）自己的報價請求還不在這一列裡。
+儀表板不會自動重掃：排行要按「搜尋市場」；成交熱度快取的是整份掃描結果（5 分鐘），
+改價格區間、檔數、排除 DR 只是重新篩選同一份結果，不會重掃，頁面上有上次掃描時間，要新的報價按「重新掃描」。
+`SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN`（預設 0＝停用）最少 5 分鐘：設成 1～4 時排程器一律用 5
+（`config.WATCH_SNAPSHOT_MIN_INTERVAL_MIN`），並在啟動時的排程器日誌記一次警告。
+
+儀表板「台股行事曆」頁開啟與重新整理時只讀本機快取（`data\calendar\`），不連網，頁面上的「各來源上次更新時間」
+列出法說會、上市／上櫃除權息、全球科技事件、國際展覽各自的更新時間；沒有本機資料的來源標成「尚未取得」
+（資料未取得，不代表沒有事件）。要最新資料按「連網更新資料」，按一次更新一次（MOPS、證交所、櫃買與多個科技活動網頁）。
+排程器每天的行事曆更新、「LLM 法說分析」頁的 24 小時檢查（失敗後 30 分鐘才重試）都不受影響。
 
 隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送完整的一則（早上全部頻道都失敗時也會補；當天之後每次執行都只補還沒送到的頻道）。
 本機通知停用時記 `skipped`，不算送出。
@@ -497,6 +538,9 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
   盯盤行程本身不登入券商；日誌出現「券商查詢子行程…」就是這一步的結果。
 - 每 20 秒輪詢公開資訊觀測站的報價（成交價優先，這一輪沒有成交價時用委買委賣中間價）；
   手動執行時 13:30 自動結束。假日沒有當日報價，不會有任何判斷。
+  中間價的買賣價差超過 2 檔（冷門股常見）時不拿來判斷，改向富果要一次成交價；富果沒設定（沒有 `FUGLE_API_KEY`）、
+  查詢失敗或沒有當日成交價時，這一輪這一檔不判斷，日誌會記「只有委買委賣中間價…買賣價差 N 檔…這一輪不判斷」，
+  其他檔照常。試算撮合的報價同樣不觸發提醒。`--once` 手動檢查不套用這兩個判斷。
 - 訊號：`take_profit`（回到標準價且整個部位有淨利，或達 `SMILE_TAKE_PROFIT_PCT`）、
   `breakeven`（部位轉為淨利）、`stop_loss`（達 `SMILE_SYMBOL_STOP_LOSS_PCT`，可用
   `--stop-loss-pct` 覆寫）、`stop_near`（距停損價 3% 以內）、`add_buy`（跌幅已達階梯且張數低於
@@ -870,7 +914,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 `LLM_PROVIDER=claude` 時，研究、簡報、問答與美股隔夜重點的模型摘要都改走 Claude API（Anthropic 官方 SDK，`bot/claude_client.py`）。
 
-- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。這裡只有 token 數，沒有換算成金額。
+- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。預設只有 token 數；要看估計金額，照下一點設定價格。
+- **估計金額（選用）**：在 `.env` 填每百萬 token 的美元價格，`LLM_PRICE_INPUT_PER_MTOK`（輸入）、`LLM_PRICE_OUTPUT_PER_MTOK`（輸出）、`LLM_PRICE_CACHE_WRITE_PER_MTOK`（快取寫入）、`LLM_PRICE_CACHE_READ_PER_MTOK`（快取讀取）。程式沒有內建任何價格：依你用的模型到供應商的定價頁查，換模型或供應商調價後要自己更新。設定後，`summary.txt` 的「模型用量」一行、每日研究通知、`status.json` 的 `llm_usage.estimated_cost_usd`，以及儀表板側欄「診斷資訊」的今日 LLM 統計，都會多出「估計約 US$X.XX」；四項都留空時和以前一樣只顯示 token，不會出現金額或警告。限制：
+  - 這是估計，不是帳單。實際花費以 Claude Console 的 Usage 為準。
+  - 輸入價與輸出價都要填才會估。當天有快取 token 而對應的快取價沒填時，整天不估（不會拿輸入價代替）；沒有快取 token 時快取價可以不填。
+  - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。
+  - 只有一組價格。當天換過模型、或拒答後援改由另一個模型回答時，那些呼叫也用同一組價格算，金額會有誤差。
+  - 價格只在顯示時套用，沒有存進執行紀錄：改了價格後，重新產生的當天摘要會用新價格；`status.json` 裡已寫入的數字不會回頭重算。
+  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；批次折扣、長輸入加價等計費規則也沒有納入。
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
 - 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。
