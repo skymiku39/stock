@@ -137,7 +137,8 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 發現：`ask_answer`、`query_plan` 要求 JSON 但沒有宣告 `output_format`（預設成 text）。腳本把「未宣告但範本有 JSON 範例」也當成 JSON 檢查；YAML 本身沒有改。
   - 實測（11/4～12/11 五天的記錄）：Claude Opus 的輸出 171 筆中 163 筆有 code fence，gpt-6-sol 都沒有；錯誤只有 11/4 兩筆連線逾時。記錄裡只出現過 `verified_research_batch`、`ask_answer`、`query_plan` 三種提示詞，其餘 13 個的頂層欄位檢查沒有真實資料驗證過。
   - 測試：全套 2258 通過。
-  - 還沒做：要不要改提示詞禁止 code fence，使用者尚未決定。
+  - 2026-12-11 決策（使用者）：禁止 code fence。`prompts/verified_research_batch.yaml` 升到 v1.6，在輸出格式後加一行，要求回覆第一個字元是 `{`、最後一個是 `}`，不得用 ``` 包住。`extract_json` 沒有改，仍然能處理有 fence 的輸出。全套 2258 通過。
+  - 還沒驗證：v1.6 上線後 Claude 是否真的不再加 fence。下一批研究跑完後用 `scripts/check_llm_calls.py --date <日期> --prompt-id verified_research_batch` 看 `code_fence` 筆數；v1.5 的舊記錄會顯示 `version_differs` 警告，屬正常。
 - **2026-12-11 `verified_research_batch` 送進模型的輸入瘦身（`src/bot/verified_research_batch.py` 的 `model_view`、`dedupe_sec_issuers`）**：
   - 起因：12/10 Claude Opus 批次研究花掉 US$66.33（Console 確認），輸入約六成是 SEC 包裝欄位（ID、sha256、url、cutoff）重複 159 次，且 `TSLA`/`TSLA US` 等同一家公司各研究一次。
   - 決策：送進模型的每筆 source 只留 `evidence_id` 與 `row`；完整記錄仍存在 `inputs.json`，驗證用的也是完整版。同一 SEC 代號只研究第一個，其餘標記為排除（`duplicate_of`）。為什麼：模型只需要從 `row` 逐字抄值，包裝欄位對摘要沒有用；驗證依 `evidence_id` 比對，不需要包裝欄位。
