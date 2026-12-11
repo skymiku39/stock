@@ -220,6 +220,7 @@ class QuoteService:
         self.logger = logger or get_logger("quotes", log_dir=self.root / "log")
         self.stats = {"cache_hits": 0, "mis_requests": 0, "mis_skipped_backoff": 0, "fugle": 0, "db_close": 0,
                       "lock_misses": 0}
+        self.last_claim_registered = True       # 最近一次排時槽有沒有寫進共用檔（False＝別的行程看不到這一次）
 
     # ---- 快取與節流（跨行程共用一個檔案）----
     def _load(self) -> dict:
@@ -298,7 +299,8 @@ class QuoteService:
             result["wait"] = slot - now
             state["mis_last_request_epoch"] = slot
 
-        if not self._save(claim):
+        self.last_claim_registered = self._save(claim)
+        if not self.last_claim_registered:
             claim(self._load())
         if result["blocked"]:
             return False
@@ -391,7 +393,16 @@ class QuoteService:
             out.update({s: _slim(q) for s, q in got.items() if s in chunk and isinstance(q, dict)})
         return out
 
-    # ---- 給不經過 get() 的 MIS 使用者（全市場掃描）共用同一份退避狀態 ----
+    # ---- 給不經過 get() 的 MIS 使用者（全市場掃描）共用同一份節流與退避狀態 ----
+    def claim_mis_slot(self) -> bool:
+        """送出一個 MIS 請求之前呼叫：和 get() 排同一列時槽（兩個請求至少隔 MIN_INTERVAL 秒，跨行程），等到輪到自己才回來。
+
+        回傳 False＝MIS 在退避，這個請求不要送。時槽沒有優先權，先登記的先送；所以掃描要等到「真的要送」
+        才來登記（不要預先佔位），這樣它等自己的批次間隔時，別的行程的查價可以排在它前面。
+        ``last_claim_registered`` 是 False 代表這次沒辦法寫進共用檔（鎖或寫檔失敗），別的行程看不到這一次。
+        """
+        return self._claim_slot()
+
     def mis_backoff_seconds(self) -> float:
         """MIS 還在退避的秒數；0＝可以查。"""
         return self._blocked_seconds(self._load(), self._now().timestamp())
