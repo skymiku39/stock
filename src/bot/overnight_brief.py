@@ -32,6 +32,10 @@ MAX_CANDIDATES = 40
 SIMILARITY = 0.4
 STALE_ARCHIVE_MINUTES = 90
 BRIEF_INDICES = ("^GSPC", "^IXIC", "^DJI", "^SOX", "^VIX")
+# 行情缺漏的警告最多列幾個名稱，其餘只寫總數
+MISSING_QUOTE_NAMES_SHOWN = 4
+MISSING_QUOTES_PREFIX = "美股行情缺少："
+_MISSING_NOTE_RE = re.compile(r"^(index|stock) (\S+) 抓不到$")
 
 # 隔夜重點產生前要先跑的 API 新聞收集器：來源名 -> 模組（須有 collect(root, *, now) -> dict）。
 # 其他來源接線時各加一行。
@@ -286,10 +290,39 @@ def _quote_row(q: Any, extra: tuple = ()) -> dict:
     return row
 
 
+def _missing_quotes(snap: Any) -> list:
+    """從 snap.notes（market_macro 寫的「index／stock <代號> 抓不到」）找出隔夜重點會顯示、這次卻沒抓到的名稱。"""
+    from bot.market_macro import DEFAULT_INDICES, DEFAULT_STOCKS
+
+    names = {row[0]: row[1] for row in list(DEFAULT_INDICES) + list(DEFAULT_STOCKS)}
+    out: list = []
+    for note in getattr(snap, "notes", None) or []:
+        m = _MISSING_NOTE_RE.match(str(note))
+        if not m:
+            continue
+        kind, sym = m.groups()
+        if kind == "index" and sym not in BRIEF_INDICES:  # 例如加權指數：隔夜重點不顯示
+            continue
+        if sym in snap.indices or sym in snap.stocks:
+            continue
+        name = names.get(sym, sym)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def missing_quotes_warning(names: list) -> str:
+    if not names:
+        return ""
+    shown = "、".join(names[:MISSING_QUOTE_NAMES_SHOWN])
+    more = f" 等 {len(names)} 項" if len(names) > MISSING_QUOTE_NAMES_SHOWN else ""
+    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有回應，通知上會少這幾行）"
+
+
 def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str):
     warnings: list = []
     market = {"status": "ok", "error": "", "fetched_at": "", "usdtwd": None,
-              "indices": [], "stocks": [], "adr_premiums": []}
+              "indices": [], "stocks": [], "adr_premiums": [], "missing": []}
     try:
         snap = macro_loader()
         market["fetched_at"] = snap.fetched_at
@@ -302,6 +335,7 @@ def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str
             for a in snap.adr_premiums]
         if not market["indices"]:
             raise RuntimeError("沒有拿到任何美股指數")
+        market["missing"] = _missing_quotes(snap)  # 警告由 build_brief 排在其他警告之後
         gspc = snap.indices.get("^GSPC")
         if gspc is not None and gspc.source_date != expected_date:
             warnings.append(
@@ -452,6 +486,10 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     else:
         night = {"status": "skipped", "error": "", "fetched_at": "", "spot_close": None,
                  "front": None}
+    # 部分行情缺漏：排在所有既有警告之後。本機通知的「注意」只顯示第一則，不搶掉更重要的
+    missing_warning = missing_quotes_warning(market.get("missing") or [])
+    if missing_warning:
+        warnings.append(missing_warning)
 
     day = now.date().isoformat()
     out_dir = root / "data" / "overnight_brief"
@@ -500,7 +538,13 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     from bot import overnight_brief_rich as rich
 
     has_summary = rich.summary_ok(brief)
-    first_notice = notify and slot == "morning" and not brief["notified_at"]
+    # morning 整個沒跑（08:00～08:49 電腦沒開）：preopen 這次當成第一則來發。
+    # morning 有跑過（不論送出成功或失敗）就不走這條路，交給下面的補送邏輯。
+    morning_ran = any(isinstance(r, dict) and r.get("slot") == "morning"
+                      for r in existing.get("runs") or [])
+    never_sent = not brief["notified_at"] and "ok" not in brief["notify_results"].values()
+    first_slot = slot == "morning" or (slot == "preopen" and never_sent and not morning_ran)
+    first_notice = notify and first_slot and not brief["notified_at"]
     # 早上那則送出時還沒有摘要、之後才產生：補送一則只有摘要的
     followup = (notify and not first_notice and bool(brief["notified_at"]) and has_summary
                 and not brief["summary_notified_at"])
