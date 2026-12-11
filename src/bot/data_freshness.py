@@ -87,7 +87,75 @@ def _hours_since(value: str, now: dt.datetime) -> Optional[float]:
     return (now - then).total_seconds() / 3600
 
 
-def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
+# 排程工作多久沒有成功要警告：max(最少天數, 排程間隔的倍數)。
+# 只在平日跑的工作（每日一次的時段工作、有時間窗或只在盤中跑的）另用較寬的天數：
+# 排程器不判斷休市日，但長假時電腦常整段關機，最長連假約 9 天，不能一開機就誤報。
+STALE_SUCCESS_MIN_DAYS = 3
+STALE_SUCCESS_INTERVAL_MULTIPLE = 3
+STALE_SUCCESS_WEEKDAY_JOB_DAYS = 10
+
+
+def _job_definitions(root: Path, settings: Any) -> Optional[Dict[str, tuple]]:
+    """排程器照目前設定會建立的工作：{名稱: (間隔分鐘, 是否只在平日跑)}。設定不完整時回 None。
+
+    狀態檔沒有記錄間隔與是否啟用，所以直接用排程器的工作定義（只組清單，不啟動任何東西）。
+    """
+    if settings is None:
+        return None
+    try:
+        from types import SimpleNamespace
+
+        from bot.scheduler import Scheduler
+        jobs = Scheduler._build_jobs(SimpleNamespace(settings=settings, project_root=Path(root)))
+    except Exception:  # 測試用的精簡設定、或設定缺欄位：改用保守的固定門檻
+        return None
+    return {j.name: (int(j.interval_min),
+                     bool(j.run_once_per_day or j.window_start is not None or j.market_hours_only))
+            for j in jobs}
+
+
+def stale_success_hours(interval_min: int, weekday_only: bool) -> float:
+    """這個工作超過幾小時沒有成功就算太久。"""
+    floor_days = STALE_SUCCESS_WEEKDAY_JOB_DAYS if weekday_only else STALE_SUCCESS_MIN_DAYS
+    return max(floor_days * 24.0, interval_min / 60.0 * STALE_SUCCESS_INTERVAL_MULTIPLE)
+
+
+def _stale_jobs(status: Dict[str, Any], definitions: Optional[Dict[str, tuple]], now: dt.datetime,
+                skip: set) -> List[str]:
+    """啟用中的工作裡，太久沒有成功（或啟用後從未成功）的；skip 是已經列為問題或視為停用的。"""
+    jobs = status.get("jobs") or {}
+    config = status.get("config") if isinstance(status.get("config"), dict) else {}
+    running_for = _hours_since(config.get("started_at") or "", now)  # 舊版排程器沒有這一欄
+    if definitions is None:  # 不知道哪些啟用、間隔多少：只看狀態檔裡最近還有動靜的，門檻用最寬的
+        definitions = {}
+        for name, job in jobs.items():
+            idle = _hours_since(job.get("finished_at") or job.get("started_at") or "", now)
+            if idle is not None and idle <= RETIRED_JOB_DAYS * 24:
+                definitions[name] = (0, True)
+        running_for = None
+    out = []
+    for name, (interval_min, weekday_only) in sorted(definitions.items()):
+        if name in skip:
+            continue
+        job = jobs.get(name) if isinstance(jobs.get(name), dict) else {}
+        limit = stale_success_hours(interval_min, weekday_only)
+        last = str(job.get("last_success_at") or "")
+        if not last and job.get("state") == "succeeded":  # 舊紀錄沒有 last_success_at
+            last = str(job.get("finished_at") or "")
+            if not last:
+                continue
+        if last:
+            age = _hours_since(last, now)
+            if age is not None and age > limit:
+                out.append(f"{name}：已 {age / 24:.0f} 天沒有成功（最後成功 {last}；"
+                           f"超過 {limit / 24:.0f} 天就提醒）")
+        elif running_for is not None and running_for > limit:
+            out.append(f"{name}：啟用後沒有成功過（排程器自 {config.get('started_at')} 起執行；"
+                       f"超過 {limit / 24:.0f} 天就提醒）")
+    return out
+
+
+def _scheduler(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
     status = read_json(root / "data/scheduler_status.json")
     if not status:
         return [_check("排程器", FAIL, "找不到 data/scheduler_status.json")]
@@ -95,10 +163,12 @@ def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
     out = [_check("排程器心跳", OK if age is not None and age * 60 <= 10 else FAIL,
                   f"最後心跳 {status.get('heartbeat_at', '未知')}")]
     problems, retired = [], []
+    reported = set()
     for name, job in sorted((status.get("jobs") or {}).items()):
         state = job.get("state", "")
         if state in {"succeeded", "running", "busy", "dry_run"}:
             continue
+        reported.add(name)
         # 狀態檔會留著已從設定停用的工作；兩週沒有任何動靜的視為已停用，不當成問題。
         idle = _hours_since(job.get("finished_at") or job.get("started_at") or "", now)
         if idle is not None and idle > RETIRED_JOB_DAYS * 24:
@@ -108,6 +178,9 @@ def _scheduler(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
         problems.append(f"{name}：{state}（最後成功 {job.get('last_success_at') or '無紀錄'}；"
                         f"下次重試 {job.get('next_retry_at') or '未排定'}"
                         + (f"；原因 {reason[:160]}" if reason else "") + "）")
+    # 狀態是 running／busy／succeeded 的工作也要看最後成功時間：研究曾經兩個月沒有成功，
+    # 但每次檢查時剛好在執行中，所以一直顯示正常。上面已經列出的（訊息裡有最後成功時間）不重複。
+    problems += _stale_jobs(status, _job_definitions(root, settings), now, reported)
     out.append(_check("排程工作", WARN if problems else OK,
                       ("；".join(problems) if problems else "執行中的工作上次都成功")
                       + (f"（{RETIRED_JOB_DAYS} 天以上沒有執行、視為已停用：{'、'.join(retired)}）" if retired else "")))
@@ -452,7 +525,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         extended = []
     expected = expected_market_date(now)
     steps: List[Callable[[], Any]] = [
-        lambda: _scheduler(root, now),
+        lambda: _scheduler(root, now, settings),
         lambda: _collection(root, now),
         lambda: _news(root, now),
         lambda: _prices(root, now, core, extended),

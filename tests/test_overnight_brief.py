@@ -169,10 +169,59 @@ def test_second_run_accumulates_and_notifies_once(tmp_path):
 
 def test_preopen_and_no_notify_do_not_notify(tmp_path):
     n = FakeNotifier()
+    _brief(tmp_path, _t(24, 8), notifier=n, notify=False)       # morning 有跑過（--no-notify）
     brief = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n)
-    assert n.sent == [] and brief["notified_at"] == ""
-    _brief(tmp_path, _t(25, 8), notifier=n, notify=False)
-    assert n.sent == []
+    assert n.sent == [] and brief["notified_at"] == ""          # preopen 不發新的通知
+    _brief(tmp_path, _t(25, 8, 50), slot="preopen", notifier=n, notify=False)
+    assert n.sent == []                                          # morning 沒跑，但 --no-notify
+
+
+def test_preopen_sends_first_notice_when_morning_never_ran(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    n, tg, dc = FakeNotifier(), FakeTelegram(), FakeDiscord()
+    first = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=tg,
+                   discord_notifier=dc, summarize=_ok_summary)
+    # 和 morning 發的是同一種完整的一則：本機短版、Telegram 長文、Discord 卡片
+    assert len(n.sent) == 1 and n.sent[0].split("\n")[0] == "美股隔夜重點（11-24）"
+    assert len(tg.sent) == 1 and "📊 美股指數" in tg.sent[0] and "模型摘要補送" not in tg.sent[0]
+    assert len(dc.embeds) == 1 and "模型摘要補送" not in dc.embeds[0]["embed"]["title"]
+    assert first["notify_results"] == {"local": "ok", "telegram": "ok", "discord": "ok"}
+    assert first["notified_at"] == first["generated_at"] == first["summary_notified_at"]
+    again = _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg,
+                   discord_notifier=dc, summarize=_ok_summary)
+    assert len(n.sent) == 1 and len(tg.sent) == 1 and len(dc.embeds) == 1   # 同一天再跑不重發
+    assert again["notified_at"] == first["notified_at"]
+    late = _brief(tmp_path, _t(24, 9, 30), notifier=n, telegram_notifier=tg, discord_notifier=dc)
+    assert len(n.sent) == 1 and len(tg.sent) == 1 and late["notified_at"] == first["notified_at"]
+
+
+def test_preopen_first_notice_then_missed_channel_and_late_summary(tmp_path):
+    _write_archive(tmp_path, "2026-11-23", [_item("Nvidia unveils new chips", _t(23, 22))])
+    n, dc = FakeNotifier(), FakeDiscord()
+    first = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n,
+                   telegram_notifier=FakeTelegram(ok=False), discord_notifier=dc)
+    assert first["notify_results"] == {"local": "ok", "telegram": "failed", "discord": "ok"}
+    assert first["notified_at"] and first["summary_notified_at"] == ""
+    tg = FakeTelegram()
+    late = _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg,
+                  discord_notifier=dc, summarize=_ok_summary)
+    # 之後走既有的補送：Telegram 補完整的一則，Discord 只補摘要，本機不重發
+    assert len(n.sent) == 1
+    assert len(tg.sent) == 1 and "📊 美股指數" in tg.sent[0] and "模型摘要補送" not in tg.sent[0]
+    assert len(dc.embeds) == 2 and "模型摘要補送" in dc.embeds[1]["embed"]["title"]
+    assert late["notified_at"] == first["notified_at"]
+
+
+def test_preopen_does_not_send_first_notice_when_morning_ran(tmp_path):
+    class Off(FakeNotifier):
+        enabled = False
+
+    # morning 跑過但沒有任何頻道可送（全部略過）：preopen 不能把自己當第一則
+    first = _brief(tmp_path, _t(24, 8), notifier=Off(), telegram_notifier=FakeTelegram(enabled=False))
+    assert first["notified_at"] == "" and "ok" not in first["notify_results"].values()
+    n, tg = FakeNotifier(), FakeTelegram()
+    late = _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=n, telegram_notifier=tg)
+    assert n.sent == [] and tg.sent == [] and late["notified_at"] == ""
 
 
 def test_notification_text(tmp_path):
@@ -491,6 +540,7 @@ def test_both_channels_fail_leaves_notified_at_empty(tmp_path):
 
 def test_telegram_not_sent_for_preopen_or_no_notify(tmp_path):
     tg = FakeTelegram()
+    _brief(tmp_path, _t(24, 8), notifier=FakeNotifier(), telegram_notifier=tg, notify=False)
     _brief(tmp_path, _t(24, 8, 50), slot="preopen", notifier=FakeNotifier(), telegram_notifier=tg)
     _brief(tmp_path, _t(25, 8), notifier=FakeNotifier(), telegram_notifier=tg, notify=False)
     assert tg.sent == []
@@ -720,3 +770,37 @@ def test_followup_sends_full_notice_to_channel_that_missed_the_morning_one(tmp_p
     _brief(tmp_path, _t(24, 9), slot="preopen", notifier=n, telegram_notifier=tg, discord_notifier=dc,
            summarize=_ok_summary)
     assert len(tg.sent) == 1 and len(dc.embeds) == 2
+
+
+def _snap_with_notes(notes):
+    snap = _snap()
+    snap.notes = list(notes)
+    return snap
+
+
+def test_missing_quotes_add_a_warning_after_the_others(tmp_path):
+    # 加權指數不在隔夜重點裡、匯率的 note 不是缺漏代號：都不算
+    snap = _snap_with_notes(["index ^DJI 抓不到", "index ^TWII 抓不到", "stock UMC 抓不到",
+                             "USDTWD unavailable；不使用估計匯率"])
+    n, tg, dc = FakeNotifier(), FakeTelegram(), FakeDiscord()
+    brief = _brief(tmp_path, _t(24, 8), snap=snap, notifier=n, telegram_notifier=tg, discord_notifier=dc,
+                   night_loader=lambda: _night_record("2026-11-20", closed=False))
+    assert brief["market"]["missing"] == ["道瓊工業", "聯電 ADR"]
+    warning = brief["warnings"][-1]                     # 排在 RSS、夜盤等既有警告之後
+    assert warning.startswith("美股行情缺少：道瓊工業、聯電 ADR") and len(brief["warnings"]) > 3
+    assert "美股行情缺少" not in n.sent[0]               # 本機通知的「注意」仍是原本的第一則
+    assert n.sent[0].split("\n")[-1] == f"注意：{brief['warnings'][0]}"
+    assert "美股行情缺少：道瓊工業、聯電 ADR" in tg.sent[0]      # 長文與卡片的警告區看得到
+    field = next(f for f in dc.embeds[0]["embed"]["fields"] if f["name"] == "⚠️ 注意")
+    assert "美股行情缺少：道瓊工業、聯電 ADR" in field["value"]
+
+
+def test_missing_quotes_warning_lists_first_few_and_total(tmp_path):
+    notes = [f"stock {s} 抓不到" for s in ("NVDA", "AMD", "AAPL", "MSFT", "GOOGL", "META")]
+    brief = _brief(tmp_path, _t(24, 8), snap=_snap_with_notes(notes), notify=False)
+    assert any(w.startswith("美股行情缺少：NVIDIA、AMD、Apple、Microsoft 等 6 項") for w in brief["warnings"])
+    clean = _brief(tmp_path / "clean", _t(24, 8), snap=_snap_with_notes([]), notify=False)
+    assert clean["market"]["missing"] == [] and not any("美股行情缺少" in w for w in clean["warnings"])
+    # 明明有抓到的代號（note 過期）不算缺漏
+    got = _brief(tmp_path / "got", _t(24, 8), snap=_snap_with_notes(["stock TSM 抓不到"]), notify=False)
+    assert got["market"]["missing"] == []

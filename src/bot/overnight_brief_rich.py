@@ -201,6 +201,19 @@ def _fit_fields(name: str, lines: list, limit: int = FIELD_LIMIT) -> list:
             for i, chunk in enumerate(chunks)]
 
 
+WARNINGS_SHOWN = 3
+
+
+def _warning_lines(brief: dict) -> list:
+    """卡片與長文的警告區：前 WARNINGS_SHOWN 則；行情缺漏那則排在最後，被截掉時另外補上。"""
+    from bot.overnight_brief import MISSING_QUOTES_PREFIX
+
+    warnings = [str(w) for w in brief.get("warnings") or []]
+    shown = warnings[:WARNINGS_SHOWN]
+    shown += [w for w in warnings[WARNINGS_SHOWN:] if w.startswith(MISSING_QUOTES_PREFIX)]
+    return [f"• {_clip(w, 200)}" for w in shown]
+
+
 def embed_color(brief: dict) -> int:
     rows = _rows(brief)
     ref = rows.get("^SOX") or rows.get("^IXIC") or rows.get("^GSPC")
@@ -238,8 +251,7 @@ def build_embed(brief: dict, *, image_name: str = "") -> dict:
         note = str(s.get("note") or "模型摘要尚未產生")
         add("📰 焦點新聞（規則篩選，還沒經過模型整理）", _news_lines(brief, links=True))
         add("⚠️ 模型摘要沒有產生", [_clip(note, 300)])
-    warnings = [str(w) for w in brief.get("warnings") or []]
-    add("⚠️ 注意", [f"• {_clip(w, 200)}" for w in warnings[:3]])
+    add("⚠️ 注意", _warning_lines(brief))
     news = brief.get("news") or {}
     footer = (f"視窗內美國新聞 {news.get('items_in_window', 0)} 則、候選 {len(news.get('candidates') or [])} 則｜"
               f"{DISCLAIMER}")
@@ -297,7 +309,7 @@ def detail_text(brief: dict, *, limit: int = 3800, followup: bool = False) -> st
         block("📰 焦點新聞（規則篩選，還沒經過模型整理）", _news_lines(brief, links=False))
         block("⚠️ 模型摘要沒有產生", [_clip(str(s.get("note") or "模型摘要尚未產生"), 300)])
     if not followup:
-        block("⚠️ 注意", [f"• {_clip(str(w), 200)}" for w in (brief.get("warnings") or [])[:3]])
+        block("⚠️ 注意", _warning_lines(brief))
     return _clip("\n".join(lines), limit)
 
 

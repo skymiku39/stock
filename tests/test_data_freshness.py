@@ -217,3 +217,87 @@ def test_shareholding_check_states(tmp_path):
     assert fresh._shareholding(tmp_path, now)["status"] == "ok"
     assert fresh._shareholding(tmp_path, dt.datetime(2026, 12, 15, tzinfo=TZ))["status"] == "warn"
     assert fresh._shareholding(tmp_path, dt.datetime(2026, 12, 25, tzinfo=TZ))["status"] == "fail"
+
+
+def _job_check(tmp_path, jobs, now, *, settings=None, config=None):
+    (tmp_path / "data").mkdir(exist_ok=True)
+    status = {"heartbeat_at": now.isoformat(), "jobs": jobs, "run_once": True}
+    if config:
+        status["config"] = config
+    (tmp_path / "data/scheduler_status.json").write_text(json.dumps(status), encoding="utf-8")
+    return {c["name"]: c for c in fresh._scheduler(tmp_path, now, settings)}["排程工作"]
+
+
+def _real_settings():
+    from bot.config import Settings
+    return Settings(symbols=["2330"], scheduler_daily_all_enabled=True, _env_file=None)
+
+
+def test_job_definitions_come_from_the_scheduler(tmp_path):
+    defs = fresh._job_definitions(tmp_path, _real_settings())
+    assert defs["research"] == (30, False) and defs["daily_inputs"] == (5, False)   # 每天都跑
+    assert defs["overnight_brief"] == (1440, True)                                    # 只在平日的時段跑
+    assert defs["macro"][1] is True                                                   # 只在盤中跑
+    assert "intraday" not in defs                                                     # 預設停用
+    assert fresh._job_definitions(tmp_path, SimpleNamespace(symbols=["2330"])) is None
+    assert fresh.stale_success_hours(30, False) == 3 * 24
+    assert fresh.stale_success_hours(1440, True) == 10 * 24
+    assert fresh.stale_success_hours(7 * 1440, False) == 21 * 24                      # 間隔長的用間隔的倍數
+
+
+def test_running_job_without_recent_success_is_warned(tmp_path):
+    now = dt.datetime(2026, 12, 11, 10, tzinfo=TZ)          # 週五
+    jobs = {"research": {"state": "running", "started_at": "2026-12-11T09:50:00+08:00", "finished_at": "",
+                         "last_success_at": "2026-10-16T09:26:16+08:00"},
+            "daily_inputs": {"state": "succeeded", "finished_at": "2026-12-11T09:55:00+08:00",
+                             "last_success_at": "2026-12-11T09:55:00+08:00"}}
+    check = _job_check(tmp_path, jobs, now, settings=_real_settings())
+    assert check["status"] == "warn"
+    assert "research：已 56 天沒有成功（最後成功 2026-10-16T09:26:16+08:00" in check["detail"]
+    assert "daily_inputs" not in check["detail"]
+    # 設定讀不到工作定義時也要抓得到（用最寬的門檻）
+    loose = _job_check(tmp_path, jobs, now, settings=SimpleNamespace(symbols=[]))
+    assert loose["status"] == "warn" and "research：已 56 天沒有成功" in loose["detail"]
+
+
+def test_weekday_jobs_are_not_warned_after_weekend_or_long_holiday(tmp_path):
+    settings = _real_settings()
+    friday = "2026-12-04T08:01:00+08:00"
+    jobs = {"overnight_brief": {"state": "succeeded", "finished_at": friday, "last_success_at": friday},
+            "research": {"state": "succeeded", "finished_at": "2026-12-06T23:00:00+08:00",
+                         "last_success_at": "2026-12-06T23:00:00+08:00"}}
+    monday = dt.datetime(2026, 12, 7, 7, 30, tzinfo=TZ)
+    assert _job_check(tmp_path, jobs, monday, settings=settings)["status"] == "ok"
+    after_holiday = dt.datetime(2026, 12, 13, 12, tzinfo=TZ)                 # 9 天沒跑（長假）
+    check = _job_check(tmp_path, {"overnight_brief": jobs["overnight_brief"]}, after_holiday, settings=settings)
+    assert check["status"] == "ok"
+    too_long = dt.datetime(2026, 12, 15, 12, tzinfo=TZ)                      # 超過 10 天
+    check = _job_check(tmp_path, {"overnight_brief": jobs["overnight_brief"]}, too_long, settings=settings)
+    assert check["status"] == "warn" and "overnight_brief：已 11 天沒有成功" in check["detail"]
+
+
+def test_never_succeeded_job_is_warned_once_enabled_long_enough(tmp_path):
+    settings = _real_settings()
+    now = dt.datetime(2026, 12, 11, 10, tzinfo=TZ)
+    jobs = {"research": {"state": "running", "started_at": "2026-12-11T09:50:00+08:00", "finished_at": ""}}
+    fresh_start = {"started_at": "2026-12-10T09:00:00+08:00"}
+    assert _job_check(tmp_path, jobs, now, settings=settings, config=fresh_start)["status"] == "ok"
+    old_start = {"started_at": "2026-12-05T09:00:00+08:00"}
+    check = _job_check(tmp_path, jobs, now, settings=settings, config=old_start)
+    assert check["status"] == "warn" and "research：啟用後沒有成功過" in check["detail"]
+    assert "collection：啟用後沒有成功過" in check["detail"]     # 狀態檔裡完全沒有紀錄的啟用工作也算
+    assert "overnight_brief" not in check["detail"]              # 平日工作門檻 10 天，還沒到
+    # 舊版排程器的狀態檔沒有啟動時間：無從判斷，不警告
+    assert _job_check(tmp_path, jobs, now, settings=settings)["status"] == "ok"
+
+
+def test_stale_check_leaves_failed_and_retired_jobs_to_existing_handling(tmp_path):
+    now = dt.datetime(2026, 12, 11, 10, tzinfo=TZ)
+    jobs = {"research": {"state": "blocked", "finished_at": "2026-12-11T09:00:00+08:00",
+                         "last_success_at": "2026-10-16T09:26:16+08:00"},
+            "overnight_brief": {"state": "interrupted", "finished_at": "2026-10-13T04:02:47+08:00"},
+            "macro": {"state": "succeeded"}}
+    check = _job_check(tmp_path, jobs, now, settings=_real_settings())
+    assert check["detail"].count("research：") == 1 and "research：blocked" in check["detail"]
+    assert "overnight_brief：" not in check["detail"] and "視為已停用：overnight_brief" in check["detail"]
+    assert "macro" not in check["detail"]
