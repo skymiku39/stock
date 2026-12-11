@@ -46,6 +46,39 @@ def test_archive_accumulates_dedupes_skips_old_and_resumes_after_budget(tmp_path
                                            session=object())["date"] == "2026-11-18"
 
 
+def test_disabled_feeds_are_not_fetched_or_counted_as_failed(tmp_path, monkeypatch):
+    from bot import web_search as ws
+
+    now = dt.datetime(2026, 12, 11, 10, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+    monkeypatch.setattr(rss_archive, "now_tw", lambda: now)
+    disabled = {"guardian_business", "guardian_world", "euronews_business"}
+    assert set(ws.DISABLED_RSS_FEEDS) == disabled
+    assert all("2026-12-11" in reason and "403" in reason for reason in ws.DISABLED_RSS_FEEDS.values())
+    kept = {f.name: f for f in ws.ALL_RSS_FEEDS if f.name in disabled}      # 設定保留，方便日後恢復
+    assert set(kept) == disabled
+    assert all(not f.enabled and f.disabled_reason and f.url.startswith("https://") for f in kept.values())
+    assert not disabled & {f.name for f in ws.RSS_FEEDS}
+    assert all(f.enabled for f in ws.RSS_FEEDS) and len(ws.RSS_FEEDS) == len(ws.ALL_RSS_FEEDS) - 3
+
+    # 昨天的存檔還記著它們長期失敗；今天的存檔與摘要不應再把它們算成失敗。
+    rss_archive.archive_path(tmp_path, "2026-12-10").parent.mkdir(parents=True)
+    rss_archive.archive_path(tmp_path, "2026-12-10").write_text(json.dumps({
+        "date": "2026-12-10", "failing_since": {"guardian_world": "2026-11-02", "b": "2026-12-09"}}),
+        encoding="utf-8")
+    feeds = [ws.Feed("a", "https://example.test/a", "tw", "zh"), ws.Feed("b", "https://example.test/b", "tw", "zh"),
+             kept["guardian_world"]]
+    calls = []
+
+    def loader(feed, **kw):
+        calls.append(feed.name)
+        return (_xml(("A1", "https://x.test/1", "")), "", "ok") if feed.name == "a" else (None, "", "unavailable: HTTP 503")
+
+    out = rss_archive.collect_rss_archive(tmp_path, feeds=feeds, budget=60, loader=loader, session=object())
+    assert calls == ["a", "b"]
+    assert out["feeds_total"] == 2 and out["feeds_failed"] == ["b"]
+    assert out["failing_since"] == {"b": "2026-12-09"}
+
+
 def test_unparseable_feed_is_reported_without_losing_others(tmp_path, monkeypatch):
     monkeypatch.setattr(rss_archive, "now_tw", lambda: dt.datetime(2026, 11, 17, 10, tzinfo=dt.timezone(dt.timedelta(hours=8))))
     pages = {"bad": b"<html>not a feed", "ok": _xml(("T", "https://x.test/t", ""))}
