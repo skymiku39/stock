@@ -870,7 +870,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 `LLM_PROVIDER=claude` 時，研究、簡報、問答與美股隔夜重點的模型摘要都改走 Claude API（Anthropic 官方 SDK，`bot/claude_client.py`）。
 
-- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。這裡只有 token 數，沒有換算成金額。
+- **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。預設只有 token 數；要看估計金額，照下一點設定價格。
+- **估計金額（選用）**：在 `.env` 填每百萬 token 的美元價格，`LLM_PRICE_INPUT_PER_MTOK`（輸入）、`LLM_PRICE_OUTPUT_PER_MTOK`（輸出）、`LLM_PRICE_CACHE_WRITE_PER_MTOK`（快取寫入）、`LLM_PRICE_CACHE_READ_PER_MTOK`（快取讀取）。程式沒有內建任何價格：依你用的模型到供應商的定價頁查，換模型或供應商調價後要自己更新。設定後，`summary.txt` 的「模型用量」一行、每日研究通知、`status.json` 的 `llm_usage.estimated_cost_usd`，以及儀表板側欄「診斷資訊」的今日 LLM 統計，都會多出「估計約 US$X.XX」；四項都留空時和以前一樣只顯示 token，不會出現金額或警告。限制：
+  - 這是估計，不是帳單。實際花費以 Claude Console 的 Usage 為準。
+  - 輸入價與輸出價都要填才會估。當天有快取 token 而對應的快取價沒填時，整天不估（不會拿輸入價代替）；沒有快取 token 時快取價可以不填。
+  - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。
+  - 只有一組價格。當天換過模型、或拒答後援改由另一個模型回答時，那些呼叫也用同一組價格算，金額會有誤差。
+  - 價格只在顯示時套用，沒有存進執行紀錄：改了價格後，重新產生的當天摘要會用新價格；`status.json` 裡已寫入的數字不會回頭重算。
+  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；批次折扣、長輸入加價等計費規則也沒有納入。
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
 - 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。

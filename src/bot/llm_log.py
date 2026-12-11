@@ -428,26 +428,29 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
     只讀資料庫，不建立資料表；資料庫不存在或還沒有 ``llm_runs`` 時回 0。被熔斷擋下
     （deferred）的呼叫沒有執行紀錄，所以不計入。``calls_without_usage`` 是提供者沒有
     回報用量的呼叫數（Codex、閘道，或 API 在產生內容前就失敗），這些不在 token 加總裡。
+    ``priced`` 是其中可以換算金額的部分：只收模型名稱以 ``claude`` 開頭、而且有用量的呼叫
+    （見 ``add_cost``）。
     """
     import sqlite3
 
     totals: Dict[str, Any] = {"date": date, "calls": 0, "ok": 0, "failed": 0,
                               "calls_without_usage": 0, "truncated": 0,
-                              **{key: 0 for key in USAGE_TOKEN_KEYS}, "by_task": {}}
+                              **{key: 0 for key in USAGE_TOKEN_KEYS}, "by_task": {},
+                              "priced": {"calls": 0, **{key: 0 for key in USAGE_TOKEN_KEYS}}}
     path = Path(root) / "data" / "stock.db"
     if not path.exists():
         return totals
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
         rows = con.execute(
-            "SELECT task_type, status, metadata_json FROM llm_runs "
+            "SELECT task_type, status, metadata_json, model FROM llm_runs "
             "WHERE run_id LIKE 'llm:%' AND started_at >= ? AND started_at < ?",
             (date, date + "U")).fetchall()   # ISO 時間字串的第 11 個字元是 'T'，'U' 剛好在它之後
     except sqlite3.OperationalError:
         return totals
     finally:
         con.close()
-    for task, status, raw in rows:
+    for task, status, raw, model in rows:
         try:
             usage = json.loads(raw or "{}").get("usage")
         except (TypeError, ValueError):
@@ -459,6 +462,8 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
         bucket["calls"] += 1
         totals["ok" if status == "ok" else "failed"] += 1
         counted = False
+        # 實際回答的模型（拒答後援時和設定的不同）優先；舊紀錄沒有就用執行紀錄的 model 欄。
+        priced = str(usage.get("served_model") or model or "").strip().lower().startswith(PRICED_MODEL_PREFIX)
         for key in USAGE_TOKEN_KEYS:
             value = usage.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
@@ -466,11 +471,88 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
                 counted = True
                 if key in bucket:
                     bucket[key] += value
+                if priced:
+                    totals["priced"][key] += value
         if not counted:
             totals["calls_without_usage"] += 1
+        elif priced:
+            totals["priced"]["calls"] += 1
         if usage.get("truncated"):
             totals["truncated"] += 1
     return totals
+
+
+# ----------------------------------------------------------------------
+# 估計金額：價格來自設定（LLM_PRICE_*_PER_MTOK，美元／每百萬 token），程式不內建任何價格
+# ----------------------------------------------------------------------
+
+# 只有這個提供者按 token 計費而且價格設定是為它準備的；Codex 走訂閱、閘道不計 token，
+# Gemini SDK 的單價不同，套同一組價格會算錯，所以都不估。
+PRICED_MODEL_PREFIX = "claude"
+
+_PRICE_FIELDS = (("input", "input_tokens", "llm_price_input_per_mtok"),
+                 ("output", "output_tokens", "llm_price_output_per_mtok"),
+                 ("cache_write", "cache_creation_input_tokens", "llm_price_cache_write_per_mtok"),
+                 ("cache_read", "cache_read_input_tokens", "llm_price_cache_read_per_mtok"))
+
+
+def prices_from(settings: Any) -> Dict[str, float]:
+    """從 Settings 取出有設定的價格；沒設定的項目不放進結果。"""
+    prices: Dict[str, float] = {}
+    for name, _token_key, field_name in _PRICE_FIELDS:
+        value = getattr(settings, field_name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            prices[name] = float(value)
+    return prices
+
+
+def load_prices(root: Path) -> Dict[str, float]:
+    """讀 ``<root>/.env``（與環境變數）的價格設定；讀不到就當作沒設定，不拋例外。"""
+    try:
+        from bot.config import Settings
+        return prices_from(Settings(_env_file=str(Path(root) / ".env")))
+    except Exception:
+        return {}
+
+
+def estimate_cost(usage: Optional[Dict[str, Any]], prices: Optional[Dict[str, float]]) -> Optional[float]:
+    """用量 × 每百萬 token 價格 = 估計美元金額；算不出可信的數字時回 None。
+
+    輸入價與輸出價一定要有。快取寫入／讀取有 token 而對應價格沒設定時也回 None：
+    不拿輸入價代替，因為快取的單價和輸入價不同，代替出來的數字會被當真。
+    """
+    usage, prices = usage or {}, prices or {}
+    if prices.get("input") is None or prices.get("output") is None:
+        return None
+    total, seen = 0.0, False
+    for name, token_key, _field_name in _PRICE_FIELDS:
+        tokens = usage.get(token_key)
+        if not isinstance(tokens, int) or isinstance(tokens, bool):
+            continue
+        seen = True
+        if not tokens:
+            continue
+        if prices.get(name) is None:
+            return None
+        total += tokens * float(prices[name]) / 1_000_000
+    return total if seen else None
+
+
+def add_cost(usage: Dict[str, Any], prices: Optional[Dict[str, float]]) -> Dict[str, Any]:
+    """在 ``usage_for_date`` 的結果加上 ``estimated_cost_usd``；估不出來就不加這個欄位。"""
+    priced = usage.get("priced") if isinstance(usage, dict) else None
+    if isinstance(priced, dict) and int(priced.get("calls") or 0) > 0:
+        cost = estimate_cost(priced, prices)
+        if cost is not None:
+            usage["estimated_cost_usd"] = round(cost, 4)
+    return usage
+
+
+def format_cost(cost: Any) -> str:
+    """「估計約 US$X.XX」；沒有金額時回空字串。"""
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+        return ""
+    return "估計不到 US$0.01" if 0 < cost < 0.005 else f"估計約 US${cost:,.2f}"
 
 
 def format_usage(usage: Dict[str, Any]) -> str:
@@ -487,6 +569,11 @@ def format_usage(usage: Dict[str, Any]) -> str:
     if cached or written:
         line += f"（另有快取讀取 {cached:,}、快取寫入 {written:,}）"
     line += "。"
+    cost = format_cost(usage.get("estimated_cost_usd"))
+    if cost:
+        priced_calls = int((usage.get("priced") or {}).get("calls") or 0)
+        scope = f"只算 Claude 的 {priced_calls} 次呼叫；" if priced_calls else ""
+        line += f"{cost}（{scope}依設定的每百萬 token 價格估計，實際帳單以供應商為準）。"
     if usage.get("calls_without_usage"):
         line += f"其中 {usage['calls_without_usage']} 次沒有用量紀錄，不在加總內。"
     if usage.get("truncated"):
@@ -525,4 +612,5 @@ def get_call_logger(
 
 
 __all__ = ["LlmCallLogger", "LlmCallRecord", "analysis_record_id", "research_run_id", "get_call_logger",
-           "usage_for_date", "format_usage"]
+           "usage_for_date", "format_usage", "estimate_cost", "add_cost", "format_cost",
+           "prices_from", "load_prices"]

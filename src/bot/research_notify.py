@@ -54,6 +54,13 @@ def summary_text(state: dict) -> str:
             if ok is False]
     if gaps:
         lines.append("資料缺口：" + "、".join(gaps))
+    usage = state.get("llm_usage") if isinstance(state.get("llm_usage"), dict) else {}
+    if usage.get("estimated_cost_usd") is not None:
+        # 只有設定了價格才有這個欄位；沒設定時通知不提用量。
+        from bot.llm_log import format_cost
+        cost = format_cost(usage["estimated_cost_usd"])
+        if cost:
+            lines.append(f"模型用量：當天 {int(usage.get('calls') or 0)} 次呼叫，{cost}（實際帳單以供應商為準）。")
     lines.append("明細在儀表板與 data/daily_research/" + str(state.get("date", "")) + "/summary.txt。這是進度通知，不是買賣建議。")
     return "\n".join(lines)
 

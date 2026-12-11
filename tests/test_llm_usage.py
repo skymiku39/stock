@@ -132,3 +132,116 @@ def test_truncated_brief_is_not_cached(tmp_path, monkeypatch):
     assert saved == ["完整簡報"]
     # 用量只寫進執行紀錄，不混進簡報的輸入來源資訊
     assert "usage" not in info["input_provenance"]
+
+
+# ----------------------------------------------------------------------
+# 估計金額（價格由設定提供；測試用的價格是假數字，不是任何模型的定價）
+# ----------------------------------------------------------------------
+
+_PRICES = {"input": 2.0, "output": 10.0, "cache_write": 3.0, "cache_read": 0.5}
+
+
+def test_estimate_cost_needs_every_price_it_uses():
+    from bot.llm_log import estimate_cost
+    usage = {"input_tokens": 1_000_000, "output_tokens": 500_000}
+    assert estimate_cost(usage, _PRICES) == 7.0
+    assert estimate_cost({**usage, "cache_creation_input_tokens": 1_000_000,
+                          "cache_read_input_tokens": 2_000_000}, _PRICES) == 11.0
+    # 沒設定任何價格、或缺輸入／輸出價：不估
+    assert estimate_cost(usage, {}) is None
+    assert estimate_cost(usage, {"input": 2.0}) is None
+    assert estimate_cost(usage, {"output": 10.0}) is None
+    # 沒有快取 token 時不需要快取價；有快取 token 而缺對應價格時不估（不拿輸入價代替）
+    only_io = {"input": 2.0, "output": 10.0}
+    assert estimate_cost(usage, only_io) == 7.0
+    assert estimate_cost({**usage, "cache_read_input_tokens": 1}, only_io) is None
+    assert estimate_cost({**usage, "cache_creation_input_tokens": 1}, {**only_io, "cache_read": 0.5}) is None
+    assert estimate_cost({}, _PRICES) is None and estimate_cost(None, _PRICES) is None
+
+
+def test_prices_come_from_settings_and_blank_means_unset(tmp_path, monkeypatch):
+    from bot.config import Settings
+    from bot.llm_log import load_prices, prices_from
+    names = ("LLM_PRICE_INPUT_PER_MTOK", "LLM_PRICE_OUTPUT_PER_MTOK",
+             "LLM_PRICE_CACHE_WRITE_PER_MTOK", "LLM_PRICE_CACHE_READ_PER_MTOK")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    blank = Settings(_env_file=None)
+    assert [getattr(blank, n.lower()) for n in names] == [None] * 4 and prices_from(blank) == {}
+    (tmp_path / ".env").write_text(
+        "LLM_PRICE_INPUT_PER_MTOK=2\nLLM_PRICE_OUTPUT_PER_MTOK=10\nLLM_PRICE_CACHE_WRITE_PER_MTOK=\n",
+        encoding="utf-8")
+    assert load_prices(tmp_path) == {"input": 2.0, "output": 10.0}
+    assert load_prices(tmp_path / "missing") == {}
+    assert prices_from(SimpleNamespace(llm_enabled=True)) == {}
+
+
+def test_daily_cost_only_covers_claude_calls(tmp_path):
+    from bot.llm_log import add_cost
+    client = _Client([
+        ("ok", _claude_meta(input_tokens=1_000_000, output_tokens=100_000, cache_read_input_tokens=200_000)),
+        ("ok", {"sdk": "new", "tokens_in": 500_000, "tokens_out": 500_000}),      # Gemini SDK：有 token、不套 Claude 價
+        ("ok", {"sdk": "codex", "latency_ms": 5}),                                # 訂閱制：沒有用量
+    ])
+    for model in ("claude-opus-5-5", "gemini-2.5-flash", "gpt-6-sol"):
+        client.model = model
+        _call(tmp_path, client)
+    total = usage_for_date(tmp_path, now_tw().date().isoformat())
+    assert total["input_tokens"] == 1_500_000 and total["calls"] == 3
+    assert total["priced"] == {"calls": 1, "input_tokens": 1_000_000, "output_tokens": 100_000,
+                               "cache_read_input_tokens": 200_000, "cache_creation_input_tokens": 0}
+
+    # 沒設定價格：不出現金額欄位，也不出現金額或警告字樣
+    assert "estimated_cost_usd" not in add_cost(dict(total), {})
+    plain = format_usage(add_cost(dict(total), {}))
+    assert "US$" not in plain and "估計" not in plain and "價格" not in plain
+
+    priced = add_cost(dict(total), _PRICES)
+    assert priced["estimated_cost_usd"] == 3.1            # 1M*2 + 0.1M*10 + 0.2M*0.5
+    line = format_usage(priced)
+    assert "估計約 US$3.10" in line and "只算 Claude 的 1 次呼叫" in line and "供應商" in line
+    # 有快取 token 但沒設定快取價：不估，維持只顯示 token
+    partial = add_cost(dict(total), {"input": 2.0, "output": 10.0})
+    assert "estimated_cost_usd" not in partial and "US$" not in format_usage(partial)
+
+
+def test_cost_is_absent_when_no_claude_call_has_usage(tmp_path):
+    from bot.llm_log import add_cost, format_cost
+    client = _Client([("ok", {"sdk": "new", "tokens_in": 11, "tokens_out": 7})])
+    client.model = "gemini-2.5-flash"
+    _call(tmp_path, client)
+    total = add_cost(usage_for_date(tmp_path, now_tw().date().isoformat()), _PRICES)
+    assert total["priced"]["calls"] == 0 and "estimated_cost_usd" not in total
+    assert "US$" not in format_usage(total)
+    assert format_cost(None) == "" and format_cost(0.004) == "估計不到 US$0.01"
+    assert format_cost(12.346) == "估計約 US$12.35"
+
+
+def test_summary_status_and_dashboard_show_cost_only_when_prices_are_set(tmp_path, monkeypatch):
+    from bot import daily_collection, daily_research
+    from bot.dashboard.cache_helpers import cached_llm_today_cost
+    for name in ("INPUT", "OUTPUT", "CACHE_WRITE", "CACHE_READ"):
+        monkeypatch.delenv(f"LLM_PRICE_{name}_PER_MTOK", raising=False)
+    _call(tmp_path, _Client([("ok", _claude_meta(input_tokens=1_000_000, output_tokens=100_000))]))
+    today = now_tw().date().isoformat()
+    cached_llm_today_cost.clear()
+    assert "US$" not in daily_collection._llm_usage_line(tmp_path, today)
+    assert "estimated_cost_usd" not in daily_research._llm_usage(tmp_path, today)
+    assert cached_llm_today_cost(str(tmp_path)) == ""
+
+    (tmp_path / ".env").write_text("LLM_PRICE_INPUT_PER_MTOK=2\nLLM_PRICE_OUTPUT_PER_MTOK=10\n", encoding="utf-8")
+    cached_llm_today_cost.clear()
+    assert "估計約 US$3.00" in daily_collection._llm_usage_line(tmp_path, today)
+    assert daily_research._llm_usage(tmp_path, today)["estimated_cost_usd"] == 3.0
+    assert cached_llm_today_cost(str(tmp_path)) == "估計約 US$3.00"
+    cached_llm_today_cost.clear()
+
+
+def test_research_notify_mentions_cost_only_when_estimated():
+    from bot.research_notify import summary_text
+    state = {"date": "2026-12-11", "requested": 2, "completed": 1, "pending": ["2317"],
+             "llm_usage": {"calls": 3, "input_tokens": 10, "output_tokens": 5}}
+    assert "US$" not in summary_text(state) and "模型" not in summary_text(state)
+    state["llm_usage"]["estimated_cost_usd"] = 3.1
+    text = summary_text(state)
+    assert "模型用量：當天 3 次呼叫，估計約 US$3.10" in text and "供應商" in text

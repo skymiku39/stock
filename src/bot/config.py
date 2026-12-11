@@ -371,6 +371,19 @@ class Settings(BaseSettings):
     # 主模型因安全分類拒答時，由 API 在同一次呼叫內改用後援模型
     claude_api_refusal_fallback: bool = True
 
+    # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
+    # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。
+    llm_price_input_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_output_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_cache_write_per_mtok: Optional[float] = Field(default=None, ge=0)
+    llm_price_cache_read_per_mtok: Optional[float] = Field(default=None, ge=0)
+
+    @field_validator("llm_price_input_per_mtok", "llm_price_output_per_mtok",
+                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok", mode="before")
+    @classmethod
+    def _blank_price_is_unset(cls, v: object) -> object:
+        return None if isinstance(v, str) and not v.strip() else v
+
     @property
     def llm_enabled(self) -> bool:
         if self.llm_provider == "claude":

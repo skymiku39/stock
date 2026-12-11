@@ -35,6 +35,21 @@ def cached_llm_today_stats(project_root: str) -> Tuple[int, int, int]:
         return 0, 0, 0
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_llm_today_cost(project_root: str) -> str:
+    """今日模型用量的估計金額文字（「估計約 US$X.XX」）；沒設定價格或估不出來時回空字串。"""
+    try:
+        from bot.llm_log import add_cost, format_cost, load_prices, usage_for_date
+
+        prices = load_prices(Path(project_root))
+        if not prices:
+            return ""
+        usage = add_cost(usage_for_date(Path(project_root), now_tw().date().isoformat()), prices)
+        return format_cost(usage.get("estimated_cost_usd"))
+    except Exception:
+        return ""
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def cached_board_rows_summary(
     symbols_key: str,
