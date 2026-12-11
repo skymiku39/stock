@@ -443,6 +443,10 @@ def _write_daily_summary(root, state):
     if capped:
         lines.append(f"{len(capped)} 檔當天拒收已達上限（停到隔天或資料更新，不再送模型）："
                      + "、".join(str(t) for t in capped[:20]) + ("…" if len(capped) > 20 else ""))
+    failed_capped = state.get("failed_capped") or []
+    if failed_capped:
+        lines.append(f"{len(failed_capped)} 檔當天失敗（拒答、截斷或執行例外）已達上限（停到隔天或資料更新，不再送模型）："
+                     + "、".join(str(t) for t in failed_capped[:20]) + ("…" if len(failed_capped) > 20 else ""))
     lines += [_llm_usage_line(root, date), "",
              f"新聞：{news.get('status', 'pending')}；本次快取 {news.get('cached_count', 0)} 則，"
              f"今天發布 {news.get('today_count', 0)} 則。"]

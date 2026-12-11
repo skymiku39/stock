@@ -106,7 +106,14 @@ def test_fallback_model_refusal_empty_and_truncated():
 @pytest.mark.parametrize("exc, expected, kind", [
     (_status_error(anthropic.AuthenticationError, 401, "invalid x-api-key"), "authentication:", "authentication"),
     (_status_error(anthropic.RateLimitError, 429, "slow down"), "rate limit:", "quota"),
-    (_status_error(anthropic.BadRequestError, 400, "Your credit balance is too low"), "quota: HTTP 400", "quota"),
+    # 餘額／帳單不足自成一類（billing），和限流（429 → quota）、過載（529 → provider）、金鑰無效（401）分開
+    (_status_error(anthropic.BadRequestError, 400, "Your credit balance is too low"), "billing: HTTP 400", "billing"),
+    (_status_error(anthropic.APIStatusError, 402, "payment required"), "billing: HTTP 402", "billing"),
+    (_status_error(anthropic.PermissionDeniedError, 403, "Billing is not enabled for this organization"),
+     "billing: HTTP 403", "billing"),
+    (_status_error(anthropic.PermissionDeniedError, 403, "model access denied"), "permission denied:", "provider"),
+    (_status_error(anthropic.BadRequestError, 400, "prompt is too long"), "HTTP 400", "provider"),
+    (_status_error(anthropic.InternalServerError, 529, "Overloaded"), "HTTP 529", "provider"),
     (_status_error(anthropic.NotFoundError, 404, "nope"), "model not found: claude-opus-5-5", "provider"),
     (_status_error(anthropic.InternalServerError, 500, "boom"), "HTTP 500", "provider"),
     (anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com")), "unreachable:", "provider"),

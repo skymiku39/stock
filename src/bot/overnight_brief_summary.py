@@ -152,6 +152,9 @@ def unavailable_reason(meta: dict, settings: Any, root: Path) -> str:
         low = reason.lower()
         if "authentication" in low:
             return "Claude API 金鑰無效，要更新 .env 的 ANTHROPIC_API_KEY"
+        if (isinstance(state, dict) and state.get("error_kind") == "billing") or "billing" in low \
+                or "餘額或帳單" in reason:
+            return "Claude API 餘額或帳單問題，需要人工處理（到 Console 儲值、更新付款方式或換金鑰）"
         if "credit balance" in low or "quota" in low:
             return "Claude API 餘額用完，要到 Console 儲值或換金鑰"
         if "rate limit" in low:

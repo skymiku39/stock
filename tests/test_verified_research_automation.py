@@ -343,3 +343,112 @@ def test_damaged_rejection_counts_are_treated_as_zero_with_a_warning(tmp_path, m
     assert 'rejected-output counts restart from 0' in capsys.readouterr().out
     saved = json.loads((out / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
     assert [e['count'] for e in saved['counts']['2330'].values()] == [2]
+
+
+def _failure_fixture(tmp_path, monkeypatch, outcome):
+    """三檔同一批；outcome(第幾次呼叫, 該批標的) 回傳 (raw, info) 或丟例外。回傳 (每次送出的標的清單, 參數, 輸出目錄)。"""
+    from bot import config, llm_analyzer
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            {'公司代號': t, '營收': '100', '資料年月': '11509'} for t in ('1101', '2330', '2454')]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    monkeypatch.setattr(config, 'Settings', lambda **kw: SimpleNamespace(gemini_api_key='', gemini_model='test'))
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: SimpleNamespace(enabled=True))
+    calls = []
+
+    def generate(prompt, *, metadata, inputs_json, **kwargs):
+        calls.append([i['ticker'] for i in json.loads(inputs_json)])
+        return outcome(len(calls), calls[-1])
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    out = tmp_path / 'output'
+    args = ['--root', str(tmp_path), '--tickers', '1101', '2330', '2454', '--output-dir', str(out), '--execute']
+    return calls, args, out
+
+
+def test_failed_batches_stop_for_the_day_after_the_limit(tmp_path, monkeypatch, capsys):
+    from bot import verified_research_batch as batch
+    assert batch.FAILED_OUTPUT_DAILY_LIMIT == 3
+
+    def outcome(n, tickers):
+        if n == 1:
+            return None, {'error': 'refusal: 模型拒絕回答（unspecified）', 'error_kind': 'content'}
+        if n == 2:
+            return '{"reports": [{"tic', {'truncated': True, 'stop_reason': 'max_tokens'}
+        raise RuntimeError('connection reset')
+    calls, args, out = _failure_fixture(tmp_path, monkeypatch, outcome)
+    # 第一輪：整批失敗兩次（立即重試一次），每檔各計 2 次，還沒到上限 → 2（照原本的失敗重試）
+    assert main(args) == 2
+    assert calls == [['1101', '2330', '2454']] * 2
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'failed'} and not any(r.get('capped') for r in results.values())
+    assert {r['failed_today'] for r in results.values()} == {2}
+    # 第二輪：第三次失敗用完當天次數 → 每檔都標成已達上限，結束碼 3，而且不再立即重試
+    assert main(args) == 3
+    assert calls == [['1101', '2330', '2454']] * 3
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    for result in results.values():
+        assert result['status'] == 'failed' and result['capped'] is True and result['failed_today'] == 3
+        assert 'connection reset' in result['reason'] and '當天已失敗 3 次，停到隔天' in result['reason']
+    saved = json.loads((out / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
+    assert sorted(saved['counts']) == ['1101', '2330', '2454']
+    for entries in saved['counts'].values():
+        assert [(e['count'], e['failed_count']) for e in entries.values()] == [(0, 3)]
+    capsys.readouterr()
+    # 之後的每一輪：剩下的都已達上限 → 不建立模型用戶端、不呼叫模型、結束碼 3
+    monkeypatch.setattr('bot.llm_analyzer.GeminiClient',
+                        lambda **kw: pytest.fail('no model client when everything left is capped'))
+    for _ in range(2):
+        assert main(args) == 3
+    assert len(calls) == 3
+    assert 'Skip 2330: model call failed 3 times today' in capsys.readouterr().out
+    summary = json.loads((out / 'verification-summary.json').read_text(encoding='utf-8'))
+    assert not summary['complete'] and summary['counts'] == {'failed': 3}
+    assert all(r['capped'] is True for r in summary['results'].values())
+    # 隔天：計數檔是前一天的 → 重新計數，再送模型
+    saved['date'] = '2000-01-01'
+    (out / batch.REJECTED_COUNTS_FILE).write_text(json.dumps(saved), encoding='utf-8')
+    monkeypatch.setattr('bot.llm_analyzer.GeminiClient', lambda **kw: SimpleNamespace(enabled=True))
+    assert main(args) == 2 and len(calls) == 5
+
+
+def test_blocked_model_does_not_count_towards_the_failure_limit(tmp_path, monkeypatch):
+    from bot import verified_research_batch as batch
+    for kind, error in (('quota', 'rate limit: slow down'), ('billing', 'billing: HTTP 400: credit balance'),
+                        ('provider', 'HTTP 529: Overloaded'), ('authentication', 'authentication: bad key')):
+        calls, args, out = _failure_fixture(
+            tmp_path / kind, monkeypatch,
+            lambda n, tickers, kind=kind, error=error: (None, {'error': error, 'error_kind': kind,
+                                                               'next_retry_at': 4102444800}))
+        for _ in range(4):                                  # 超過上限的輪數：每一輪都照常送、照常被擋
+            assert main(args) == 3
+        assert len(calls) == 4
+        results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+        assert {r['status'] for r in results.values()} == {'blocked'}
+        assert not any(r.get('capped') for r in results.values())
+        assert not (out / batch.REJECTED_COUNTS_FILE).exists()
+
+
+def test_failure_and_rejection_counts_share_one_file_and_old_files_still_load(tmp_path, capsys):
+    from bot import verified_research_batch as batch
+    today = batch.now_tw().date().isoformat()
+    # 12-10 的舊格式（沒有 failed_count）照樣讀得進來，拒收次數不變、失敗次數當成 0
+    old = {'date': today, 'limit': 2, 'counts': {'2330': {'fp': {'count': 2, 'last_reason': 'bad'}}}}
+    (tmp_path / batch.REJECTED_COUNTS_FILE).write_text(json.dumps(old), encoding='utf-8')
+    counts = batch.load_rejected_counts(tmp_path, today)
+    assert counts == old['counts']
+    assert batch.record_failure(tmp_path, today, counts, '2330', 'fp', 'boom') == 1
+    assert batch.record_failure(tmp_path, today, counts, '1101', 'fp2', 'boom') == 1
+    saved = json.loads((tmp_path / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
+    assert saved['counts']['2330']['fp']['count'] == 2 and saved['counts']['2330']['fp']['failed_count'] == 1
+    assert saved['counts']['1101']['fp2']['count'] == 0 and saved['counts']['1101']['fp2']['last_failed_reason'] == 'boom'
+    assert batch.load_rejected_counts(tmp_path, today) == saved['counts']
+    assert batch.record_rejection(tmp_path, today, counts, '1101', 'fp2', 'bad') == 1   # 兩種次數互不影響
+    assert counts['1101']['fp2']['failed_count'] == 1
+    assert batch.capped_failure({'count': 0, 'failed_count': 3, 'last_failed_reason': 'boom'}) == {
+        'status': 'failed', 'capped': True, 'failed_today': 3, 'reason': 'boom；當天已失敗 3 次，停到隔天'}
+    # 失敗次數壞掉 → 整個檔當成 0 並警告
+    saved['counts']['2330']['fp']['failed_count'] = 'many'
+    (tmp_path / batch.REJECTED_COUNTS_FILE).write_text(json.dumps(saved), encoding='utf-8')
+    capsys.readouterr()
+    assert batch.load_rejected_counts(tmp_path, today) == {}
+    assert 'rejected-output counts restart from 0' in capsys.readouterr().out

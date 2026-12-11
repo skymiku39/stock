@@ -304,6 +304,10 @@ def call_usage(meta: Dict[str, Any]) -> Dict[str, Any]:
     return usage
 
 
+# gemini_call 的 info 帶 truncated=True 時（輸出停在 max_tokens），直接使用文字的呼叫端要附上這則警告。
+TRUNCATED_WARNING = "模型輸出因長度上限被截斷，內容不完整"
+
+
 def gemini_call(
     prompt_id: str,
     *,

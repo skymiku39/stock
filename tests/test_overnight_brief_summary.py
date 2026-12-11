@@ -135,6 +135,10 @@ def test_claude_unavailable_reasons(tmp_path):
     assert run(llm_enabled=False) == "LLM_PROVIDER=claude 但 .env 沒有 ANTHROPIC_API_KEY"
     assert "金鑰無效" in run(state={"health": {"error": "authentication: API 金鑰無效"}})
     assert "餘額用完" in run({"error": "quota: HTTP 400: Your credit balance is too low"})
+    billing = {"status": "blocked", "error_kind": "billing",
+               "reason": "餘額或帳單問題，需要人工處理：billing: HTTP 400: Your credit balance is too low"}
+    assert "餘額或帳單問題，需要人工處理" in run(state=billing)
+    assert "餘額或帳單問題，需要人工處理" in run({"error": "billing: HTTP 402: payment required"})
     assert "被限流" in run(state={"reason": "rate limit: slow down"})
     assert "CLAUDE_API_MODEL" in run(state={"health": {"model_supported": False, "error": "找不到模型"}})
     assert run({"error": "boom"}) == "模型呼叫失敗：boom"

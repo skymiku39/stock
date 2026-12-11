@@ -290,7 +290,8 @@ def test_periodic_failure_retry_survives_restart_and_is_bounded(tmp_path, monkey
     assert sch._job_eligible(job, now, once=False)
     assert sch._run_job(job) == 0
     assert job.consecutive_failures == 0
-    assert timeouts == [7200] * 4
+    assert timeouts == [14400] * 4      # research 專用逾時；其他工作仍是 scheduler_job_timeout_seconds
+    assert settings.scheduler_job_timeout_seconds == 3600
     status = json.loads(sch.status_path.read_text(encoding="utf-8"))
     assert status["jobs"]["research"]["state"] == "succeeded"
 

@@ -301,3 +301,15 @@ def test_stale_check_leaves_failed_and_retired_jobs_to_existing_handling(tmp_pat
     assert check["detail"].count("research：") == 1 and "research：blocked" in check["detail"]
     assert "overnight_brief：" not in check["detail"] and "視為已停用：overnight_brief" in check["detail"]
     assert "macro" not in check["detail"]
+
+
+def test_model_check_shows_the_billing_reason(tmp_path):
+    now = dt.datetime(2026, 12, 11, 9, 0, tzinfo=TZ)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/llm_availability.json").write_text(json.dumps({
+        "status": "blocked", "error_kind": "billing", "next_retry_at": now.timestamp() + 3600,
+        "reason": "餘額或帳單問題，需要人工處理：billing: HTTP 400: Your credit balance is too low"}),
+        encoding="utf-8")
+    check = fresh._model(tmp_path, now)
+    assert check["status"] == "warn"
+    assert "被擋：餘額或帳單問題，需要人工處理" in check["detail"] and "2026-12-11T10:00" in check["detail"]

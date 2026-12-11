@@ -13,11 +13,20 @@ def error_kind(error):
     # 拒答是針對這一則輸入的結果，服務本身正常；不能當成提供者故障把所有模型工作擋掉。
     if value.startswith('refusal'):
         return 'content'
+    # 餘額或帳單不足（claude_client 以 billing: 開頭標示）：和限流、過載、金鑰無效分開。
+    if value.startswith('billing'):
+        return 'billing'
     if any(s in value for s in ('usage limit', 'quota', 'rate limit', 'rate_limit', 'credits depleted')):
         return 'quota'
     if any(s in value for s in ('unauthorized', 'authentication', 'not logged', 'token expired', '401')):
         return 'authentication'
     return 'provider'
+
+
+# 餘額／帳單問題的熔斷時間。健康檢查不計費、看不到餘額，提早探測只會「恢復 → 研究啟動 → 立刻失敗 → 再熔斷」，
+# 所以這一類等滿這段時間才再試（model_recovery 不做提早探測）。其他類別仍是 30 分鐘。
+BILLING_BLOCK_SECONDS = 3600
+BILLING_REASON = '餘額或帳單問題，需要人工處理'
 
 
 class ModelAvailability:
@@ -75,6 +84,9 @@ class ModelAvailability:
                     health = self.client.health(timeout=10)
                     retry = health.get('next_retry_epoch', retry)
                     state['health'] = health
+                if kind == 'billing':
+                    retry = time.time() + BILLING_BLOCK_SECONDS
+                    error = f'{BILLING_REASON}：{error}'
                 state.update(status='blocked', error_kind=kind, reason=error, next_retry_at=retry)
                 info.update(error=error, error_kind=kind, next_retry_at=retry)
             else:

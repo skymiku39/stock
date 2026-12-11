@@ -81,6 +81,23 @@ def test_claude_usage_reaches_run_record_history_and_daily_total(tmp_path):
     assert usage_for_date(tmp_path, "2020-01-01")["calls"] == 0
 
 
+def test_run_record_start_time_is_derived_from_latency(tmp_path):
+    import datetime as dt
+    client = _Client([('{"reports": []}', _claude_meta(latency_ms=90000)),
+                      (None, {"sdk": "claude", "error": "HTTP 529: Overloaded", "error_kind": "provider"})])
+    _call(tmp_path, client)
+    _call(tmp_path, client)
+    con = sqlite3.connect(tmp_path / "data" / "stock.db")
+    rows = con.execute("SELECT started_at, finished_at FROM llm_runs ORDER BY rowid").fetchall()
+    con.close()
+    started, finished = (dt.datetime.fromisoformat(v) for v in rows[0])
+    assert finished - started == dt.timedelta(seconds=90)   # 開始時間＝結束時間－耗時
+    assert started.utcoffset() == finished.utcoffset() == dt.timedelta(hours=8)
+    assert rows[1][0] == rows[1][1]                         # 沒有耗時：維持與結束時間相同
+    # 每日用量仍算得到這兩筆
+    assert usage_for_date(tmp_path, now_tw().date().isoformat())["calls"] == 2
+
+
 def test_gemini_sdk_token_names_are_still_recorded(tmp_path):
     client = _Client([("ok", {"sdk": "new", "tokens_in": 11, "tokens_out": 7, "thoughts_tokens": 3})])
     _call(tmp_path, client)

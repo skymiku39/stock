@@ -27,6 +27,10 @@ def write_json(path, value):
 # 一輪內的立即重試（--max-attempts）也算次數；資料更新（指紋改變）或換日後重新計數。
 REJECTED_OUTPUT_DAILY_LIMIT = 2
 REJECTED_COUNTS_FILE = 'rejected-output-counts.json'
+# 同一份輸入當天「失敗」（整批被模型拒答、輸出在 max_tokens 截斷、執行例外）滿這個次數後，同樣停到隔天。
+# 整批失敗時該批每一檔各計一次。模型被擋（blocked：服務不可用、限流、熔斷）不計入——那不是這份輸入的問題。
+# 次數記在同一個計數檔、同一筆紀錄的 failed_count 欄位（舊檔沒有這個欄位，當成 0）。
+FAILED_OUTPUT_DAILY_LIMIT = 3
 
 
 def load_rejected_counts(out, today):
@@ -45,8 +49,9 @@ def load_rejected_counts(out, today):
         counts = data['counts']
         for entries in counts.values():
             for entry in entries.values():
-                if not isinstance(entry['count'], int) or isinstance(entry['count'], bool) or entry['count'] < 0:
-                    raise ValueError('count is not a non-negative integer')
+                for value in (entry['count'], entry.get('failed_count', 0)):
+                    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                        raise ValueError('count is not a non-negative integer')
         return counts
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f'WARNING: {path} unreadable ({type(exc).__name__}: {exc}); '
@@ -68,6 +73,27 @@ def record_rejection(out, today, counts, ticker, fingerprint, reason):
     except OSError as exc:  # 寫不進去只影響之後的行程；這個行程內仍照記憶體裡的次數
         print(f'WARNING: cannot write {REJECTED_COUNTS_FILE}: {exc}', flush=True)
     return entry['count']
+
+
+def record_failure(out, today, counts, ticker, fingerprint, reason):
+    """記一次失敗（拒答、截斷、執行例外）並立刻寫檔；回傳這份輸入當天累計的失敗次數。"""
+    entry = counts.setdefault(ticker, {}).setdefault(fingerprint, {'count': 0})
+    entry.update(failed_count=entry.get('failed_count', 0) + 1, last_failed_reason=reason,
+                 last_failed_at=now_tw().isoformat())
+    try:
+        write_json(Path(out) / REJECTED_COUNTS_FILE,
+                   {'date': today, 'limit': REJECTED_OUTPUT_DAILY_LIMIT, 'counts': counts})
+    except OSError as exc:
+        print(f'WARNING: cannot write {REJECTED_COUNTS_FILE}: {exc}', flush=True)
+    return entry['failed_count']
+
+
+def capped_failure(entry):
+    """失敗已達上限的結果：沿用 failed，另外標 capped，呼叫端據此不重送、不當成失敗重試。"""
+    reason = str(entry.get('last_failed_reason') or 'failed')
+    count = entry.get('failed_count', 0)
+    return {'status': 'failed', 'capped': True, 'failed_today': count,
+            'reason': f"{reason}；當天已失敗 {count} 次，停到隔天"}
 
 
 def capped_result(entry):
@@ -343,6 +369,11 @@ def _main(argv=None):
                     print(f"Skip {ticker}: output rejected {entry['count']} times today for the same input "
                           f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
                           flush=True)
+                elif entry.get('failed_count', 0) >= FAILED_OUTPUT_DAILY_LIMIT:
+                    state['results'][ticker] = capped_failure(entry)
+                    print(f"Skip {ticker}: model call failed {entry['failed_count']} times today for the same input "
+                          f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
+                          flush=True)
                 else:
                     pending.append(item)
                     state['results'][ticker] = {'status': 'pending'}
@@ -384,7 +415,7 @@ def _main(argv=None):
                 metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
                     'input_source_document_id': receipt.document_id}, **variables)
             write_json(out / ('response-' + attempt_id + '-' + batch_id + '.json'), {'raw': raw, 'info': info})
-            if info.get('deferred') or info.get('error_kind') in {'quota', 'authentication', 'provider'}:
+            if info.get('deferred') or info.get('error_kind') in {'quota', 'billing', 'authentication', 'provider'}:
                 for item in pending[offset:]:
                     state['results'][item['ticker']] = {'status': 'blocked', 'reason': str(info.get('error', 'model paused')),
                         'input_fingerprint': item['analysis']['input_fingerprint'], 'next_retry_at': info.get('next_retry_at')}
@@ -427,8 +458,18 @@ def _main(argv=None):
                         state['results'][item['ticker']] = {'status': 'rejected_output', 'reason': str(exc),
                                                             'rejected_today': count}
         except Exception as exc:
+            # 拒答、截斷、執行例外：這一批每一檔各計一次；滿 FAILED_OUTPUT_DAILY_LIMIT 次就停到隔天。
             for item in batch:
-                state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc)}
+                fingerprint = item['analysis']['input_fingerprint']
+                count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+                if count >= FAILED_OUTPUT_DAILY_LIMIT:
+                    state['results'][item['ticker']] = capped_failure(
+                        rejected_entry(rejected_counts, item['ticker'], fingerprint))
+                    print(f"{item['ticker']}: model call failed {count} times today for the same input "
+                          f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data", flush=True)
+                else:
+                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc),
+                                                        'failed_today': count}
         state['updated_at'] = now_tw().isoformat()
         write_json(out / 'status.json', state)
         if on_batch is not None:
@@ -440,7 +481,7 @@ def _main(argv=None):
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
     summary = summarize(root, out, state)
-    # 已達當天拒收上限的標的不算「可立即重試的失敗」：回 2 會讓 main() 與排程器馬上再跑一次。
+    # 已達當天拒收或失敗上限的標的不算「可立即重試的失敗」：回 2 會讓 main() 與排程器馬上再跑一次。
     if any(r['status'] in {'failed', 'rejected_output', 'verification_failed'} and not r.get('capped')
            for r in state['results'].values()):
         return 2

@@ -320,3 +320,32 @@ def test_paused_model_is_recorded_as_error_and_rule_based_report_is_still_writte
     assert report.brief_md == "" and [r.ticker for r in report.rankings] == ["2330"]
     out = tmp_path / "data" / "next_day_watch" / report.target_date
     assert (out / "report.json").exists() and not (out / "next_day_brief.md").exists()
+
+    # 輸出被 max_tokens 截斷：radar（JSON）解析失敗要寫明是截斷；brief（純文字）照存但附警告並記進 errors
+    def truncated(prompt_id: str, **kwargs):
+        meta = {"prompt_id": prompt_id, "prompt_version": "1", "truncated": True, "stop_reason": "max_tokens"}
+        return ('{"market_tone": "bull", "carry_the' if prompt_id == "next_day_radar" else "明日觀察前半段"), meta
+
+    monkeypatch.setattr(pipeline, "gemini_call", truncated)
+    report = pipeline.run_next_day_watch(
+        project_root=tmp_path,
+        settings=SimpleNamespace(gemini_api_key="key", gemini_model="model"),
+        force_refresh_technicals=False,
+    )
+    warning = "模型輸出因長度上限被截斷，內容不完整"
+    assert report.errors == [f"next_day_radar: {warning}，無法解析成 JSON", f"next_day_brief: {warning}"]
+    assert report.brief_md.startswith("明日觀察前半段") and warning in report.brief_md
+    assert warning in (out / "next_day_brief.md").read_text(encoding="utf-8")
+    assert json.loads((out / "report.json").read_text(encoding="utf-8"))["errors"] == report.errors
+
+    # 沒有截斷時不加警告
+    def complete(prompt_id: str, **kwargs):
+        return ('{"market_tone": "bull"}' if prompt_id == "next_day_radar" else "明日觀察"), {"prompt_id": prompt_id}
+
+    monkeypatch.setattr(pipeline, "gemini_call", complete)
+    report = pipeline.run_next_day_watch(
+        project_root=tmp_path,
+        settings=SimpleNamespace(gemini_api_key="key", gemini_model="model"),
+        force_refresh_technicals=False,
+    )
+    assert report.errors == [] and report.brief_md == "明日觀察"

@@ -334,6 +334,18 @@ def _mirror_to_stock_db(
         logger.debug("LLM short memory mirror 失敗", exc_info=True)
 
 
+def _started_at(finished: str, latency_ms: Any) -> str:
+    """紀錄的時間戳是呼叫結束時寫的；用耗時回推開始時間。沒有耗時或時間戳不是 ISO 格式時維持與結束時間相同。"""
+    try:
+        latency = int(latency_ms or 0)
+        if latency <= 0:
+            return finished
+        started = dt.datetime.fromisoformat(finished) - dt.timedelta(milliseconds=latency)
+        return started.isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError):
+        return finished
+
+
 def _persist_research_llm_run(
     db: Any,
     *,
@@ -368,7 +380,7 @@ def _persist_research_llm_run(
             model=rec.model,
             prompt_id=rec.prompt_id,
             prompt_version=rec.prompt_version,
-            started_at=rec.ts,
+            started_at=_started_at(finished, rec.latency_ms),
             finished_at=finished,
             status=status,
             input_hash=hashlib.sha256((rec.input or "").encode("utf-8")).hexdigest(),
