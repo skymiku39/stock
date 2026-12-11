@@ -35,10 +35,11 @@
 | EPS 容許誤差 | 絕對 0.05 元，或相對 0.5%，取較大者（累計加權股數造成的小差異） |
 | 營業利益率容許誤差 | 0.05 個百分點 |
 | 資料庫缺資料 | 該期沒有列，或值為 0 而 FinMind 非 0 → `db_missing`（算提醒，不算不一致） |
+| 月營收尚未到期 | 資料庫沒有那個月的營收，而且該月的申報期限（次月 10 日）加緩衝還沒過（次月 12 日前；和新鮮度檢查的月營收規則共用 `data_freshness.latest_due_revenue_month`）→ `not_yet_due`（附 `note`），不算 `db_missing`。FinMind 會先有提早申報的公司（2026-12-09 的報告有 63 項是這種）。資料庫已有值就照常比 |
 | FinMind 缺資料 | `source_missing`，不算不一致 |
 | 整體狀態 | `ok`（全部請求成功）、`partial`、`error`、`quota_exceeded`、`skipped`（沒有 `FINMIND_TOKEN`）、`dry_run` |
 
-報告欄位：`source`、`date`、`generated_at`、`symbols`、`requests`、`summary`（match / mismatch / db_missing / source_missing / not_comparable / not_applicable / total）、`inconsistent`、`has_db_missing`、`errors`、`items[]`（symbol、period、field、db、finmind、diff、unit、status；不可比、不適用時另有 note）。新鮮度檢查只看 mismatch 與 db_missing，兩個新狀態不會觸發警告。
+報告欄位：`source`、`date`、`generated_at`、`symbols`、`requests`、`summary`（match / mismatch / db_missing / source_missing / not_comparable / not_applicable / not_yet_due / total）、`inconsistent`、`has_db_missing`、`not_yet_due`（尚未到期的筆數）、`revenue_due_through`（申報期限已過的最新月份）、`errors`、`items[]`（symbol、period、field、db、finmind、diff、unit、status；不可比、不適用時另有 note）。新鮮度檢查只看 mismatch 與 db_missing，兩個新狀態不會觸發警告。
 
 資料新鮮度檢查（「FinMind 交叉核對」）：沒有報告 → 資訊；有 mismatch 或 db_missing → 警告；報告超過 3 個日曆日 → 警告；報告狀態為 quota_exceeded/error/partial → 警告；skipped → 資訊；其餘正常。
 

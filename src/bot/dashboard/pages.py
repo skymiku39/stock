@@ -2035,6 +2035,8 @@ def page_llm_analysis() -> None:
         with sub_tab_conf:
             from bot.conference_calendar import (
                 load_calendar,
+                missing_calendar_months,
+                missing_months_note,
                 recent_conferences,
                 update_calendar,
                 upcoming_conferences,
@@ -2052,6 +2054,15 @@ def page_llm_analysis() -> None:
             up = upcoming_conferences(days=int(days_up), root=PROJECT_ROOT)
             back = recent_conferences(days=int(days_back), root=PROJECT_ROOT)
             all_items = load_calendar(root=PROJECT_ROOT)
+            # 月檔不存在＝資料未取得（抓取失敗或沒抓過），要和「這個月沒有法說會」分開顯示。
+            from bot.utils import now_tw
+            cal_today = now_tw().date()
+            missing_up = missing_calendar_months(
+                cal_today, cal_today + dt.timedelta(days=int(days_up)), PROJECT_ROOT)
+            missing_back = missing_calendar_months(
+                cal_today - dt.timedelta(days=int(days_back)), cal_today, PROJECT_ROOT)
+            if missing_up:
+                st.warning(missing_months_note(missing_up) + "。可按「立即重抓」再試。")
 
             st.markdown(f"#### 🔮 未來 {int(days_up)} 天 ({len(up)} 場)")
             if up:
@@ -2094,6 +2105,8 @@ def page_llm_analysis() -> None:
                                     st.rerun()
                                 else:
                                     st.warning("下載或抽字失敗（可能非 PDF 或未安裝 pypdf）。")
+            elif missing_up:
+                st.info("資料未取得，無法判斷未來窗口內有沒有法說會。")
             else:
                 st.info("未來窗口內目前沒有法說會。")
 
@@ -2101,6 +2114,8 @@ def page_llm_analysis() -> None:
             if back:
                 df_back = pd.DataFrame([_conference_row_dict(e) for e in back])
                 st.dataframe(df_back, hide_index=True, use_container_width=True)
+            elif missing_back:
+                st.info(missing_months_note(missing_back) + "。")
             else:
                 st.info("過去窗口內沒有法說會紀錄。")
 

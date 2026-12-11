@@ -317,6 +317,177 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
     return result
 
 
+# ---- 月營收更正重抓（每日收集的一步；每個申報期只做一次） ----
+REVENUE_REFRESH_MONTHS = 2             # 申報期限過後重抓「前幾個月」（12 月 12 日起：10 月、11 月）
+REVENUE_REFRESH_STATE_REL = 'data/daily_research/revenue-refresh.json'   # 標記檔：哪一期、哪些月份已做過
+REVENUE_REFRESH_DELAY_SECONDS = 3.0    # 每個請求前的間隔（與回補工具的預設相同）
+REVENUE_REFRESH_RETRIES = 2
+REVENUE_REFRESH_LOG_ROWS = 10          # 日誌與每日收集結果只列前幾筆覆寫；完整清單在標記檔
+REVENUE_REFRESH_KEEP_CHANGES = 500     # 標記檔最多保留幾筆覆寫紀錄
+_REVENUE_FIELDS = (('revenue', 'revenue', 0.5), ('cumulative', 'cum_revenue', 0.5),
+                   ('yoy_pct', 'yoy', 0.005), ('mom_pct', 'mom', 0.005), ('cum_yoy_pct', 'cum_yoy', 0.005))
+
+
+def _revenue_differs(old, new, tolerance):
+    if old is None or new is None:
+        return (old is None) != (new is None)
+    return abs(float(old) - float(new)) > tolerance
+
+
+def refresh_market_revenue(root: Path, months, *, markets=('sii', 'otc'), session=None,
+                           delay_seconds=0.0, retries=0, sleep=None, skip=()):
+    """重抓 months（['YYYY-MM', ...]）的全市場月營收彙總檔，覆寫資料庫裡數字不同的列。
+
+    一個月、一個市場是一個請求（MOPS `t21sc03_<民國年>_<月>.csv` 涵蓋該市場所有公司），一律重新下載
+    （不用舊快取，所以不會被判成 stale_skipped）。只改資料庫已有、而且營收／累計營收／年增／月增／
+    累計年增任一欄不同的列；資料庫沒有的公司不新增（那是每日收集與回補的事）。
+    skip：已經做完的 'YYYY-MM:market'。某個月某個市場失敗只記在 errors，其他照做。
+    """
+    from bot.monthly_revenue_research import materialize_monthly_revenue_slice
+    from bot.fundamentals_research_batch import yield_to_other_writers
+    root = Path(root)
+    sess = session or requests.Session()
+    result = {'done': [], 'changes': [], 'errors': [], 'compared': 0, 'not_in_db': 0}
+    with SourceRegistry(root) as registry:
+        for year, month in (tuple(map(int, value.split('-'))) for value in months):
+            period = f'{year:04d}-{month:02d}'
+            for market in markets:
+                key = f'{period}:{market}'
+                if key in skip:
+                    continue
+                try:
+                    url = f'{HOST}/nas/t21/{market}/t21sc03_{year - 1911}_{month}.csv'
+
+                    def parse_month(raw):
+                        rows = revenue_rows(raw)
+                        parsed = [_parse_one_revenue(row) for row in rows]
+                        if any(row is None or (row.year, row.month) != (year, month) for row in parsed):
+                            raise ValueError('monthly response contains invalid values or wrong period')
+                        return rows
+                    document, rows = _fetch(registry, sess, 'monthly_revenue_history_' + market, period,
+                        url, {'year': year, 'month': month, 'market': market, 'purpose': 'correction_refresh'},
+                        parse_month, refresh=True, delay_seconds=delay_seconds, retries=retries,
+                        sleep=sleep or time.sleep)
+                    stored = {row[0]: row[1:] for row in registry.db.conn.execute(
+                        'SELECT symbol, revenue, cumulative, yoy_pct, mom_pct, cum_yoy_pct '
+                        'FROM monthly_revenue WHERE year_month=?', (period,))}
+                    for parsed in (_parse_one_revenue(row) for row in rows):
+                        old = stored.get(parsed.ticker)
+                        if old is None:
+                            result['not_in_db'] += 1
+                            continue
+                        result['compared'] += 1
+                        changed = [name for (name, attr, tol), before in zip(_REVENUE_FIELDS, old)
+                                   if _revenue_differs(before, getattr(parsed, attr), tol)]
+                        if not changed:
+                            continue
+                        # 剛下載的官方彙總檔就是要取代舊值，不受「既有列比較新」的保護擋下。
+                        item = materialize_monthly_revenue_slice(
+                            root=root, db=registry.db, source_document_id=document.document_id,
+                            symbol=parsed.ticker, year_month=period, revenue=parsed.revenue,
+                            yoy_pct=parsed.yoy, mom_pct=parsed.mom, cumulative=parsed.cum_revenue,
+                            cum_yoy_pct=parsed.cum_yoy, source_url=url, retrieved_at=document.retrieved_at,
+                            allow_stale_overwrite=True)
+                        yield_to_other_writers()
+                        if item.status not in {'ok', 'reused'}:
+                            raise ValueError(f'{parsed.ticker} {period}: {item.status} {item.error}')
+                        _merge_revenue_cache(root, parsed)
+                        result['changes'].append({
+                            'symbol': parsed.ticker, 'period': period, 'market': market, 'fields': changed,
+                            'old_revenue': old[0], 'new_revenue': parsed.revenue,
+                            'old_cumulative': old[1], 'new_cumulative': parsed.cum_revenue,
+                            'source_document_id': document.document_id})
+                    result['done'].append(key)
+                except Exception as exc:
+                    result['errors'].append({'period': period, 'market': market,
+                                             'error': f'{type(exc).__name__}: {exc}'})
+    return result
+
+
+def _merge_revenue_cache(root: Path, parsed) -> None:
+    """data/fundamentals/<代號>/monthly_revenue.json 已有的話，同一個月也換成更正後的數字。"""
+    path = Path(root) / 'data/fundamentals' / parsed.ticker / 'monthly_revenue.json'
+    if not path.exists():
+        return
+    try:
+        previous = json.loads(path.read_text(encoding='utf-8'))
+        merged = {f"{row['year']:04d}-{row['month']:02d}": row for row in previous}
+    except (OSError, ValueError, KeyError, TypeError):
+        return      # 快取壞掉不影響資料庫的更正；下次每日抓取會重建
+    merged[f'{parsed.year:04d}-{parsed.month:02d}'] = asdict(parsed)
+    atomic_json(path, [merged[k] for k in sorted(merged)])
+
+
+def revenue_refresh_months(today) -> list[str]:
+    """今天該重抓的月份：申報期限（含緩衝）已過的最新一個月，往前共 REVENUE_REFRESH_MONTHS 個月。"""
+    from bot.data_freshness import latest_due_revenue_month
+    year, month = map(int, latest_due_revenue_month(today).split('-'))
+    last = year * 12 + month - 1
+    return [f'{n // 12:04d}-{n % 12 + 1:02d}' for n in range(last - REVENUE_REFRESH_MONTHS + 1, last + 1)]
+
+
+def format_revenue_change(change: dict) -> str:
+    def amount(value):
+        return '無' if value is None else f'{float(value):,.0f}'
+    text = f"{change['symbol']} {change['period']} 營收 {amount(change.get('old_revenue'))}→{amount(change.get('new_revenue'))}"
+    if 'revenue' not in (change.get('fields') or ['revenue']):
+        text += f"（營收沒變，更正的是 {'、'.join(change['fields'])}）"
+    return text
+
+
+def refresh_revenue_corrections(root: Path, *, now=None, session=None, sleep=None,
+                                delay_seconds=REVENUE_REFRESH_DELAY_SECONDS, retries=REVENUE_REFRESH_RETRIES):
+    """每日收集的「月營收更正重抓」：每個申報期（每月 12 日起）第一次執行時重抓前兩個月，做完就記在標記檔。
+
+    公司事後更正舊月份的營收時，每日流程（OpenAPI 只有最新一個月）不會更新；這一步用 MOPS 全市場彙總檔
+    補上。同一期已做完就不連線；有月份／市場失敗時回 status=failed，下次執行只重試沒做完的。
+    """
+    from bot.utils import get_logger, now_tw
+    log = get_logger('revenue_refresh')
+    root = Path(root)
+    now = now or now_tw()
+    months = revenue_refresh_months(now.date())
+    cycle = months[-1]
+    wanted = [f'{month}:{market}' for month in months for market in ('sii', 'otc')]
+    path = root / REVENUE_REFRESH_STATE_REL
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict) or state.get('cycle') != cycle:
+        state = {'cycle': cycle, 'months': months, 'done': [], 'changes': []}
+    done = [key for key in state.get('done') or [] if key in wanted]
+    summary = {'cycle': cycle, 'months': months, 'collected_at': now.isoformat()}
+    if len(done) == len(wanted):
+        return {**summary, 'status': 'ok', 'skipped': 'already_done', 'completed_at': state.get('completed_at'),
+                'overwritten': len(state.get('changes') or [])}
+    result = refresh_market_revenue(root, months, session=session, delay_seconds=delay_seconds,
+                                    retries=retries, sleep=sleep, skip=done)
+    done = [key for key in wanted if key in set(done) | set(result['done'])]
+    changes = (list(state.get('changes') or []) + result['changes'])[-REVENUE_REFRESH_KEEP_CHANGES:]
+    state.update(done=done, changes=changes, attempted_at=now.isoformat(),
+                 errors=result['errors'])
+    complete = len(done) == len(wanted)
+    if complete:
+        state['completed_at'] = now.isoformat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, state)
+    sample = [format_revenue_change(change) for change in result['changes'][:REVENUE_REFRESH_LOG_ROWS]]
+    more = len(result['changes']) - len(sample)
+    log.info('月營收更正重抓 %s：比對 %d 列，覆寫 %d 列%s%s；資料庫沒有的 %d 列不新增；完成 %d/%d',
+             '、'.join(months), result['compared'], len(result['changes']),
+             '：' + '；'.join(sample) if sample else '', f'（另有 {more} 列，見 {REVENUE_REFRESH_STATE_REL}）' if more > 0 else '',
+             result['not_in_db'], len(done), len(wanted))
+    for error in result['errors']:
+        log.warning('月營收更正重抓 %s %s 失敗：%s', error['period'], error['market'], error['error'])
+    out = {**summary, 'status': 'ok' if complete else 'failed', 'compared': result['compared'],
+           'overwritten': len(result['changes']), 'not_in_db': result['not_in_db'],
+           'sample': sample, 'done': done}
+    if not complete:
+        out['error'] = '；'.join(f"{e['period']} {e['market']}: {e['error']}" for e in result['errors']) or 'incomplete'
+    return out
+
+
 def load_symbols_file(path: Path) -> list[str]:
     """JSON（lowprice_universe 的輸出，取 rows 的所有代號，不只通過流動性的）或純文字一行一個代號。"""
     text = Path(path).read_text(encoding='utf-8-sig')

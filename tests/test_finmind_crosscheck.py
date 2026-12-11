@@ -340,3 +340,43 @@ def test_main_skipped_exit_code(tmp_path, monkeypatch, capsys):
     assert fc.main(["--root", str(tmp_path)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "skipped"
     assert not (tmp_path / "data").exists()
+
+
+# --- 尚未到申報期限的月營收不算缺資料（與 data_freshness 的月營收規則共用） ---
+def _dec_rows():
+    return [{"stock_id": "2330", "date": "2026-12-01", "revenue": v * 1000,
+             "revenue_year": 2026, "revenue_month": m} for m, v in ((9, 600), (10, 700), (11, 800))]
+
+
+def test_revenue_before_filing_deadline_is_not_yet_due(tmp_path):
+    db = make_db(tmp_path / "s.db", [("2330", "2026-10", 700.0)], [])      # 缺 9 月、11 月
+    early = dt.datetime(2026, 12, 9, 10, tzinfo=NOW.tzinfo)                 # 11 月營收 12/10 到期、12/12 起才算缺
+    rep = fc.run_crosscheck(tmp_path, now=early, client=FakeClient(revenue=_dec_rows(), statements=[]),
+                            symbols=["2330"], db_path=db)
+    st = statuses(rep)
+    assert st[("2026-11", "revenue")] == "not_yet_due" and st[("2026-10", "revenue")] == "match"
+    assert st[("2026-09", "revenue")] == "db_missing"                       # 已過期限的月份照舊
+    assert rep["summary"]["not_yet_due"] == rep["not_yet_due"] == 1 and rep["summary"]["db_missing"] == 1
+    assert rep["revenue_due_through"] == "2026-10"
+    item = next(i for i in rep["items"] if i["period"] == "2026-11")
+    assert "申報期限" in item["note"]
+    state = json.loads(fc.state_path(tmp_path).read_text(encoding="utf-8"))["symbols"]["2330"]
+    assert state["db_missing"] == 1                                         # 記錄檔也不把尚未到期算進去
+
+
+def test_revenue_after_deadline_buffer_is_db_missing(tmp_path):
+    db = make_db(tmp_path / "s.db", [("2330", "2026-09", 600.0), ("2330", "2026-10", 700.0)], [])
+    for day, expected in ((11, "not_yet_due"), (12, "db_missing")):
+        now = dt.datetime(2026, 12, day, 10, tzinfo=NOW.tzinfo)
+        rep = fc.run_crosscheck(tmp_path / str(day), now=now, client=FakeClient(revenue=_dec_rows(), statements=[]),
+                                symbols=["2330"], db_path=db)
+        assert statuses(rep)[("2026-11", "revenue")] == expected
+        assert rep["has_db_missing"] is (expected == "db_missing")
+
+
+def test_not_yet_due_month_present_in_db_is_still_compared(tmp_path):
+    db = make_db(tmp_path / "s.db", [("2330", "2026-11", 999.0)], [])
+    early = dt.datetime(2026, 12, 9, 10, tzinfo=NOW.tzinfo)
+    rep = fc.run_crosscheck(tmp_path, now=early, client=FakeClient(revenue=_dec_rows(), statements=[]),
+                            symbols=["2330"], db_path=db)
+    assert statuses(rep)[("2026-11", "revenue")] == "mismatch"

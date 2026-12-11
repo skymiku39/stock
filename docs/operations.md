@@ -318,7 +318,10 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 第三個指令重新下載那一季，補上期限後才申報的公司（既有列仍不覆寫）。查詢函式：`snapshot(db, 代號清單, 季別)`
 回傳每股淨值、負債比與近四季營業現金流。篩選報告（`bot.lowprice_screen`）的「每股淨值」「負債比%」「營業現金流(百萬)」
-三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。
+三欄用它，只當參考、不是門檻；金融業的負債比本來就高，報表上標 *。標 * 的條件是報表格式為金融業
+（`quarterly_balance.statement_type`），或 `stock_info.industry` 屬金融保險／證券：證券商的資產負債表有
+「流動資產」欄、格式被判成一般業（2855、6005、6024、5864、6015、6016、6020、6021、6023、6026），所以另外
+看產業別；資料庫的 `statement_type` 不改，篩選結果的 `reference.financial_industry` 記這個判斷。
 
 **集保戶股權分散表**（#62）每日收集會自動收（一天一次，同一週不重複寫）。手動收最新一週、
 匯入舊快取、輸出名單的股東人數與大戶占比分布：
@@ -355,6 +358,24 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 寫正式庫前先在副本（`work/<工作>/root/`）跑一次，逐筆確認既有資料不變；本機不留備份，
 寫回前要確認雲端備份是新的。
+
+**月營收更正重抓**（每日收集的一步，`daily-inputs.json` 的 `revenue_refresh`）：公司事後更正舊月份的營收時，
+每日流程（OpenAPI 只有最新一個月）不會更新。每月 12 日起（申報期限 10 日加兩天緩衝，和新鮮度檢查的月營收
+規則同一個常數 `data_freshness.REVENUE_DUE_DAY`）第一次執行時，重新下載前兩個月的 MOPS 全市場彙總檔
+（上市、上櫃各一個，共 4 個請求，不用舊快取），只覆寫資料庫已有而且營收、累計營收、年增、月增、累計年增
+任一欄不同的列；資料庫沒有的公司不新增。同一個申報期做完就不再連線，標記檔
+`data/daily_research/revenue-refresh.json`（`cycle`、`done`、`changes`：每筆覆寫的代號、月份、舊值、新值）；
+某個月某個市場失敗時 `status` 是 `failed`，不影響收集的 `complete`，下一輪只重試沒做完的。覆寫筆數與前 10 筆
+寫在日誌（`revenue_refresh`）和當天的 `summary.txt`。新鮮度檢查沒有這一步的項目。要重做同一期就刪掉標記檔；
+更早的月份（超過前兩個月）用上面的回補指令加 `--refresh`（不加 `--keep-existing`）。
+
+**「其他業」季營收補值**：2026-12-11 起季報解析才認「其他業」表的「收入」欄，1409、1718、2207、2905 已入庫的
+季別營收是空的。用回補指令重寫這四檔的季報（不加 `--keep-existing` 才會覆寫既有列；已登錄的歷史頁直接重用，
+不必加 `--refresh`；同期間的月營收也會用歷史檔重寫一次）：
+
+```powershell
+.venv\Scripts\python.exe -m bot.financial_history --root C:\skymiku\stock --symbols 1409,1718,2207,2905 --start 2019-01 --end 2026-09 --quarterly-end 2026Q3 --allow-missing --output work\mim-revenue-backfill\result.json
+```
 
 **低價股篩選報告**（#64）把價格、流動性、股權集中度、財務四組門檻套在 `data/lowprice_universe/latest.json`
 上，只讀資料庫，輸出 `data/lowprice_screen/latest.md`、`latest.json` 與當日檔。門檻在

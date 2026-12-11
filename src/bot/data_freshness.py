@@ -236,6 +236,21 @@ def _news(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
     return out
 
 
+REVENUE_DUE_DAY = 12     # 月營收的申報期限是次月 10 日；多留兩天緩衝，次月 12 日起才算「應該已經有」
+
+
+def latest_due_revenue_month(today: dt.date) -> str:
+    """今天為止申報期限（含緩衝）已過的最新月營收月份（YYYY-MM）。
+
+    12 月 12 日起是 11 月，12 月 11 日以前是 10 月。新鮮度檢查、FinMind 交叉核對的「尚未到期」
+    與每日收集的「月營收更正重抓」共用這一條規則。
+    """
+    month = today.replace(day=1)
+    for _ in range(1 if today.day >= REVENUE_DUE_DAY else 2):
+        month = (month - dt.timedelta(days=1)).replace(day=1)
+    return month.strftime("%Y-%m")
+
+
 def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) -> List[Dict[str, Any]]:
     db_path = root / "data/stock.db"
     if not db_path.exists():
@@ -262,10 +277,7 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
                           + (f"；落後：{sample}{' 等' if len(behind) > 8 else ''}" if behind else ""),
                           behind=behind))
     out.append(_dated(str(valuation)[:10], expected, "本益比／殖利率", 3, 6))
-    month = now.date().replace(day=1)
-    for _ in range(1 if now.day >= 12 else 2):       # 月營收在次月 10 日前公布
-        month = (month - dt.timedelta(days=1)).replace(day=1)
-    want = month.strftime("%Y-%m")
+    want = latest_due_revenue_month(now.date())
     got = str(revenue).replace("/", "-")[:7]
     out.append(_check("月營收", OK if got >= want else WARN if got else FAIL,
                       f"最新 {got or '無'}（預期至少 {want}）"))

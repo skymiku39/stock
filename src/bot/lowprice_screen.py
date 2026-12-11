@@ -227,8 +227,9 @@ def load_financials(db, symbols: Sequence[str]) -> dict:
     yoy: Dict[str, dict] = {s: {} for s in wanted}
     eps: Dict[str, dict] = {s: {} for s in wanted}
     listed: Dict[str, Optional[str]] = {s: None for s in wanted}
+    industry: Dict[str, str] = {s: "" for s in wanted}
     if not wanted:
-        return {"revenue": revenue, "yoy": yoy, "eps": eps, "listed": listed}
+        return {"revenue": revenue, "yoy": yoy, "eps": eps, "listed": listed, "industry": industry}
     for sym, ym, rev, y in db.conn.execute(
             f"SELECT symbol, year_month, revenue, yoy_pct FROM monthly_revenue WHERE symbol IN ({marks})", wanted):
         revenue[sym][str(ym)[:7]] = None if rev is None else float(rev)
@@ -236,10 +237,22 @@ def load_financials(db, symbols: Sequence[str]) -> dict:
     for sym, period, value in db.conn.execute(
             f"SELECT symbol, period, eps FROM quarterly_report WHERE symbol IN ({marks})", wanted):
         eps[sym][str(period)] = None if value is None else float(value)
-    for sym, date in db.conn.execute(
-            f"SELECT symbol, listed_date FROM stock_info WHERE symbol IN ({marks})", wanted):
+    for sym, date, sector in db.conn.execute(
+            f"SELECT symbol, listed_date, industry FROM stock_info WHERE symbol IN ({marks})", wanted):
         listed[sym] = (str(date)[:10] or None) if date else None
-    return {"revenue": revenue, "yoy": yoy, "eps": eps, "listed": listed}
+        industry[sym] = str(sector or "")
+    return {"revenue": revenue, "yoy": yoy, "eps": eps, "listed": listed, "industry": industry}
+
+
+def is_financial_industry(industry: Optional[str]) -> bool:
+    """stock_info.industry 是否屬金融保險、證券類（官方產業別「金融保險業」，證券商也在裡面）。
+
+    為什麼另外判斷：balance_sheet 靠表格有沒有「流動資產」欄分一般業／金融業，證券商的表有這一欄，
+    所以 quarterly_balance.statement_type 是 general（2855、6005、6024、5864、6015、6016、6020、
+    6021、6023、6026），但它們的負債比一樣不能和一般業比。
+    """
+    from bot.free_sources.finmind_crosscheck import is_financial
+    return is_financial(industry) or "證券" in str(industry or "")
 
 
 def concentration_check(db, symbol: str, as_of: dt.date, cfg: dict, alerts_latest: Optional[str]) -> dict:
@@ -372,6 +385,9 @@ def screen(root: Path, *, db, universe: dict, config: dict) -> dict:
                                 if close is not None and (bal.get("bvps") or 0) > 0 else None)
         ref["debt_ratio"] = bal.get("debt_ratio")
         ref["statement_type"] = bal.get("statement_type")
+        # 負債比的金融業註記：報表格式是金融業，或產業別屬金融保險／證券（證券商的報表格式是一般業）。
+        ref["financial_industry"] = (bal.get("statement_type") == "financial"
+                                     or is_financial_industry(financials["industry"][s]))
         ocf = bal.get("operating_cash_flow_ttm")
         ref["operating_cash_flow_ttm_m"] = None if ocf is None else round(ocf / 1000, 1)   # 仟元 → 百萬元
 
@@ -465,7 +481,7 @@ def render_markdown(result: dict) -> str:
             cells = [r["symbol"], r["name"], _fmt(r["price"]["close"]), _fmt(r["liquidity"]["avg_volume_lots"], 0),
                      _fmt(ref.get("odd_lot_avg_shares"), 0),
                      _fmt(ref.get("bvps")),
-                     _fmt(ref.get("debt_ratio")) + ("*" if ref.get("statement_type") == "financial" else ""),
+                     _fmt(ref.get("debt_ratio")) + ("*" if ref.get("financial_industry") or ref.get("statement_type") == "financial" else ""),
                      _fmt(ref.get("operating_cash_flow_ttm_m"), 0),
                      _fmt(c.get("pct_1000")), _fmt(c.get("holders")),
                      _fmt(next((v for k, v in c.items() if k.startswith("attention_days_")), None)),
