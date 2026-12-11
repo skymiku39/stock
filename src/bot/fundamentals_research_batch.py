@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -30,6 +29,7 @@ from bot.fundamentals_fetcher import (
     _parse_tpex_dividend_csv,
     _parse_valuation,
 )
+from bot.db_write_pacer import WriterPacer as _WriterPacer, _PACER as _SHARED_PACER
 from bot.dividend_research import materialize_dividend_slice
 from bot.monthly_revenue_research import (
     materialize_monthly_revenue_slice,
@@ -80,31 +80,14 @@ class BatchStats:
         return asdict(self)
 
 
-# 整批具體化是一筆接一筆的短寫入交易，中間幾乎沒有空檔。SQLite 的等待方每 100 毫秒才重試一次，
-# 幾乎碰不到空檔，等滿 busy_timeout（30 秒）就回「database is locked」——2026-12-10 00:25–01:28
-# 這一輪跑了一小時，同時段的 daily_inputs 因此連續失敗。每寫一段時間停一下，讓其他行程能寫入。
-WRITER_YIELD_EVERY_SECONDS = 2.0
-WRITER_YIELD_SECONDS = 0.25
-
-
-class _WriterPacer:
-    def __init__(self, *, every: float = WRITER_YIELD_EVERY_SECONDS, pause: float = WRITER_YIELD_SECONDS,
-                 clock: Any = time.monotonic, sleep: Any = time.sleep) -> None:
-        self.every, self.pause, self._clock, self._sleep = every, pause, clock, sleep
-        self._last = clock()
-
-    def tick(self) -> None:
-        """每寫完一筆呼叫一次；距上次讓出超過 every 秒就停 pause 秒。"""
-        if self.pause > 0 and self._clock() - self._last >= self.every:
-            self._sleep(self.pause)
-            self._last = self._clock()
-
-
-_PACER = _WriterPacer()
+# 整批具體化是一筆接一筆的短寫入交易，中間幾乎沒有空檔，會把其他行程的寫入餓死（2026-12-10
+# 的 daily_inputs）。讓出的實作已移到共用的 bot.db_write_pacer，StockDB.transaction() 也會在
+# 交易邊界自動讓出；這裡保留原本的名稱與顯式讓出點，行為不變。
+_PACER = _SHARED_PACER
 
 
 def yield_to_other_writers() -> None:
-    """給其他一筆接一筆寫入的批次（例如 financial_history 的回補）共用同一個讓出點。"""
+    """相容的薄包裝：別處仍從這裡 import。實作在 bot.db_write_pacer。"""
     _PACER.tick()
 
 

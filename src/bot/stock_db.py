@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from bot.data_quality import normalize_quality_status, validate_ohlcv
+from bot.db_write_pacer import WriterPacer
 from bot.utils import get_logger, now_tw
 
 
@@ -68,6 +69,23 @@ def _db_path_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _DB_PATH_LOCKS[key] = lock
         return lock
+
+
+# One pacer per database path, shared by every StockDB object in the process:
+# what other processes care about is how long *this process* has been holding
+# the writer, whichever object or thread did the writing.  Its state is only
+# touched while holding the path lock above.
+_DB_WRITE_PACERS: Dict[str, WriterPacer] = {}
+
+
+def _db_write_pacer(path: Path) -> WriterPacer:
+    key = str(path.resolve()).casefold()
+    with _DB_PATH_LOCKS_GUARD:
+        pacer = _DB_WRITE_PACERS.get(key)
+        if pacer is None:
+            pacer = WriterPacer()
+            _DB_WRITE_PACERS[key] = pacer
+        return pacer
 
 
 @contextmanager
@@ -1706,6 +1724,7 @@ class StockDB:
         self._log = logger or get_logger("stock_db")
         self._local = threading.local()
         self._path_lock = _db_path_lock(self.path)
+        self._write_pacer = _db_write_pacer(self.path)
         self._init_schema()
 
     @classmethod
@@ -1760,13 +1779,26 @@ class StockDB:
         # Keep connection creation inside the lock as well.  _connect() sets
         # journal_mode=WAL, which is itself a SQLite write-like operation and
         # can briefly contend with another connection during startup.
+        #
+        # Writer pacing (see bot.db_write_pacer): only the outermost
+        # transaction is timed, and the pause happens strictly after its
+        # COMMIT and after the in-process lock is released -- never inside a
+        # transaction or a savepoint, so callers' atomicity is unchanged.
+        pacer = self._write_pacer
+        should_rest = False
         with self._path_lock:
             c = self.conn
             began = False
             savepoint = "dao_" + uuid.uuid4().hex if c.in_transaction else ""
+            if not savepoint:
+                pacer.wait_quiet()
+            started = 0.0
             try:
                 c.execute(f"SAVEPOINT {savepoint}" if savepoint else ("BEGIN IMMEDIATE" if immediate else "BEGIN"))
                 began = True
+                # Timed from after BEGIN: time spent waiting for another
+                # process's writer in BEGIN IMMEDIATE is not time holding it.
+                started = pacer.now()
                 yield c
                 c.execute(f"RELEASE SAVEPOINT {savepoint}" if savepoint else "COMMIT")
             except Exception:
@@ -1779,7 +1811,13 @@ class StockDB:
                             c.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
+                    if not savepoint:
+                        pacer.record(started)  # the lock was held; count it, but never sleep on the error path
                 raise
+            if not savepoint:
+                should_rest = pacer.record(started)
+        if should_rest:
+            pacer.rest()
 
     def close(self) -> None:
         c = getattr(self._local, "conn", None)

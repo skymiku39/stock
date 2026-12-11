@@ -186,7 +186,7 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
     from bot.monthly_revenue_research import materialize_monthly_revenue_slice
     from bot.quarterly_research import materialize_quarterly_slice
     # 回補也是一筆接一筆寫入（2026-12-09 晚上回補時 research、history_fetch 都被鎖到逾時），同樣要讓出寫入鎖。
-    from bot.fundamentals_research_batch import yield_to_other_writers
+    from bot.db_write_pacer import yield_to_other_writers
     root = Path(root)
     targets = set(symbols)
     if not targets or any(not re.fullmatch(r'[1-9]\d{3,5}', symbol) for symbol in targets):
@@ -344,7 +344,7 @@ def refresh_market_revenue(root: Path, months, *, markets=('sii', 'otc'), sessio
     skip：已經做完的 'YYYY-MM:market'。某個月某個市場失敗只記在 errors，其他照做。
     """
     from bot.monthly_revenue_research import materialize_monthly_revenue_slice
-    from bot.fundamentals_research_batch import yield_to_other_writers
+    from bot.db_write_pacer import yield_to_other_writers
     root = Path(root)
     sess = session or requests.Session()
     result = {'done': [], 'changes': [], 'errors': [], 'compared': 0, 'not_in_db': 0}
