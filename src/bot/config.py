@@ -443,7 +443,8 @@ class Settings(BaseSettings):
     scheduler_daily_all_enabled: bool = False
     scheduler_daily_all_interval_min: int = Field(default=30, ge=5)
     scheduler_research_interval_min: int = 240
-    scheduler_research_timeout_seconds: int = Field(default=7200, ge=1)
+    # 只管 research（含 daily_all）這個工作；完整一輪（四百多檔、五十幾批，每批兩分鐘以上，加上收集）超過兩小時。
+    scheduler_research_timeout_seconds: int = Field(default=14400, ge=1)
     scheduler_failure_retry_seconds: int = Field(default=300, ge=1)
     scheduler_failure_max_retries: int = Field(default=2, ge=0, le=5)
     # 每次排程最多對多少個過期/缺少快取的個股做完整 LLM 研究；<=0 不設上限。

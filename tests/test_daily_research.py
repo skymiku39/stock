@@ -347,3 +347,39 @@ def test_capped_rejections_are_listed_and_keep_the_round_partial_not_failed(tmp_
     state = json.loads((out / "status.json").read_text(encoding="utf-8"))
     assert state["rejected_capped"] == []
     assert "拒收已達上限" not in (out / "summary.txt").read_text(encoding="utf-8")
+
+
+def test_capped_failures_are_listed_separately_from_capped_rejections(tmp_path, monkeypatch):
+    from bot import verified_research_batch
+    date = daily.now_tw().date().isoformat()
+    out = tmp_path / "data/daily_research" / date
+    write_json(out / "status.json", {"collection_complete": True, "official_complete": True,
+                                     "tickers": ["1101", "2317", "2330"]})
+    monkeypatch.setattr(daily, "Settings", lambda **kw: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(daily, "tracked_tickers", lambda *a: ["1101", "2317", "2330"])
+    failed = {"status": "failed", "capped": True, "failed_today": 3,
+              "reason": "model output truncated at max_tokens; batch not parsed；當天已失敗 3 次，停到隔天"}
+    rejected = {"status": "rejected_output", "capped": True, "rejected_today": 2, "reason": "x"}
+
+    def verified(args):
+        write_json(out / "verified/verification-summary.json", {"results": {
+            "1101": failed, "2317": {"status": "completed", "research_ready": True}, "2330": rejected}})
+        return 3
+
+    monkeypatch.setattr(verified_research_batch, "main", verified)
+    assert daily.run_daily(tmp_path) == 3
+    state = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert state["failed_capped"] == ["1101"] and state["rejected_capped"] == ["2330"]
+    assert state["pending"] == ["1101", "2330"] and state["outcome"] == "partial" and not state["model_blocked"]
+    summary = (out / "summary.txt").read_text(encoding="utf-8")
+    assert "1 檔當天失敗（拒答、截斷或執行例外）已達上限" in summary and "1 檔當天拒收已達上限" in summary
+
+    def clean(args):
+        write_json(out / "verified/verification-summary.json", {"results": {
+            t: {"status": "completed", "research_ready": True} for t in ("1101", "2317", "2330")}})
+        return 0
+    monkeypatch.setattr(verified_research_batch, "main", clean)
+    assert daily.run_daily(tmp_path) == 0
+    state = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert state["failed_capped"] == []
+    assert "已達上限" not in (out / "summary.txt").read_text(encoding="utf-8")

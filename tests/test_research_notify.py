@@ -123,3 +123,11 @@ def test_text_lists_symbols_stopped_by_the_daily_rejection_limit():
     assert rn.kind_of(_state(completed=8, rejected_capped=["A"])) == "partial"
     assert "其中 1 檔當天拒收已達上限，停到隔天：A" in text
     assert "拒收已達上限" not in rn.summary_text(_state(completed=8, pending=["A"]))
+
+
+def test_text_lists_symbols_stopped_by_the_daily_failure_limit():
+    text = rn.summary_text(_state(completed=8, pending=["A", "B"], failed_capped=["B"]))
+    assert rn.kind_of(_state(completed=8, failed_capped=["B"])) == "partial"
+    assert "其中 1 檔當天失敗（拒答、截斷或執行例外）已達上限，停到隔天：B" in text
+    assert "拒收已達上限" not in text
+    assert "已達上限" not in rn.summary_text(_state(completed=8, pending=["A"]))

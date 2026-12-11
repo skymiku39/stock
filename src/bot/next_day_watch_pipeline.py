@@ -43,7 +43,7 @@ from bot.pipeline_shared import (
     prepare_report_payload_for_storage,
     persist_report_evidence,
 )
-from bot.llm_analyzer import GeminiClient, gemini_call
+from bot.llm_analyzer import TRUNCATED_WARNING, GeminiClient, gemini_call
 from bot.market_macro import fetch_macro_snapshot, load_supply_chain, macro_to_dict
 from bot.news_fetcher import fetch_today_news, news_to_compact_text
 from bot.events.pipeline_helpers import PipelineProgress, publish_pipeline_completed
@@ -717,6 +717,10 @@ def run_next_day_watch(
                         len(report.carry_themes), len(report.event_focus),
                         len(report.strong_carry_llm), report.market_tone,
                     )
+                    if _info.get("truncated"):
+                        report.errors.append(f"next_day_radar: {TRUNCATED_WARNING}（已採用可解析的部分）")
+                elif _info.get("truncated"):
+                    report.errors.append(f"next_day_radar: {TRUNCATED_WARNING}，無法解析成 JSON")
                 else:
                     report.errors.append("next_day_radar: 模型回覆不是可解析的 JSON")
             else:
@@ -902,6 +906,10 @@ def run_next_day_watch(
                 catalyst_text=catalyst_text,
             )
             if raw:
+                if info.get("truncated"):
+                    # brief 是純文字，截斷了仍會存檔：內文附警告，並記進 errors。
+                    raw = raw.rstrip() + f"\n\n> ⚠️ {TRUNCATED_WARNING}\n"
+                    report.errors.append(f"next_day_brief: {TRUNCATED_WARNING}")
                 report.brief_md = raw
                 report.brief_prompt_id = info.get("prompt_id", "")
                 report.brief_prompt_version = info.get("prompt_version", "")

@@ -57,6 +57,9 @@ def refresh_blocked_model(root: Path, settings, *, now: float | None = None) -> 
         same_config = value.get("configuration") == key
         if value.get("status") != "blocked":
             return False
+        # 餘額／帳單問題：健康檢查看不到餘額，探測通過也不代表能用；等滿熔斷時間，不做提早探測。
+        if same_config and value.get("error_kind") == "billing":
+            return False
         checked = timestamp(value.get("recovery_checked_at") or value.get("checked_at"))
         return not same_config or stamp - checked >= 300
 

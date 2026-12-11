@@ -67,3 +67,34 @@ def test_review_interval_longer_when_holding() -> None:
         risk=risk,
     )
     assert advisor._review_interval_sec() == 3600
+
+
+def test_truncated_live_review_is_saved_with_a_warning(tmp_path) -> None:
+    from bot.llm_analyzer import TRUNCATED_WARNING
+
+    advisor = IntradayLlmAdvisor(Settings(_env_file=None, llm_intraday_review_enabled=True),
+                                 project_root=tmp_path)
+    saved: list = []
+
+    def run(info):
+        saved.clear()
+        with patch("bot.intraday_pipeline.load_intraday_by_date", return_value={"brief_md": "早盤", "themes": []}), \
+                patch("bot.intraday_live.build_live_tracking_rows", return_value={"rows": []}), \
+                patch("bot.market_macro.fetch_macro_snapshot", return_value=object()), \
+                patch("bot.market_macro.macro_to_dict", return_value={}), \
+                patch("bot.news_fetcher.fetch_today_news", return_value=[]), \
+                patch("bot.news_fetcher.news_to_compact_text", return_value=""), \
+                patch("bot.prompt_registry.get_registry", return_value=MagicMock()), \
+                patch("bot.llm_analyzer.GeminiClient", return_value=MagicMock()), \
+                patch("bot.llm_analyzer.gemini_call", return_value=("盤中檢視前半段", info)), \
+                patch("bot.intraday_live.save_live_review", side_effect=lambda **kw: saved.append(kw)):
+            advisor._maybe_run_live_review(["2330"], "test")
+        return saved[0]
+
+    result = run({"prompt_id": "intraday_live_review", "truncated": True, "stop_reason": "max_tokens"})
+    assert result["markdown"].startswith("盤中檢視前半段") and TRUNCATED_WARNING in result["markdown"]
+    assert result["payload"]["truncated"] is True and result["payload"]["warnings"] == [TRUNCATED_WARNING]
+    assert TRUNCATED_WARNING == "模型輸出因長度上限被截斷，內容不完整"
+    result = run({"prompt_id": "intraday_live_review"})
+    assert result["markdown"] == "盤中檢視前半段"
+    assert "truncated" not in result["payload"] and "warnings" not in result["payload"]

@@ -42,6 +42,10 @@ def summary_text(state: dict) -> str:
     if capped:
         lines.append(f"其中 {len(capped)} 檔當天拒收已達上限，停到隔天：" + "、".join(str(t) for t in capped[:8])
                      + ("…" if len(capped) > 8 else ""))
+    failed_capped = state.get("failed_capped") or []
+    if failed_capped:
+        lines.append(f"其中 {len(failed_capped)} 檔當天失敗（拒答、截斷或執行例外）已達上限，停到隔天："
+                     + "、".join(str(t) for t in failed_capped[:8]) + ("…" if len(failed_capped) > 8 else ""))
     if state.get("error"):
         lines.append("原因：" + str(state["error"])[:200])
     gaps = [name for name, ok in (("資料收集", state.get("collection_complete")),

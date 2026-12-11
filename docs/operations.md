@@ -199,9 +199,28 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 - 剩下沒完成的都已達上限時，這一輪不建立模型連線、不呼叫模型，結束碼是 `3`（partial，不算失敗、
   不觸發 300 秒的失敗重試）。排程器仍照正常間隔（預設 30 分鐘）再跑 `research`，才接得到之後更新的資料，
   但那些標的不會再送模型。
-- 上限只管驗證拒收。整批被模型拒答、輸出被截斷或執行例外（`failed`）與模型被擋（`blocked`）不計入，
-  照原本的方式重試。
-- 確定要在當天重送（例如改了提示詞）時，刪掉該輸出目錄的 `rejected-output-counts.json` 再跑。
+- 確定要在當天重送（例如改了提示詞）時，刪掉該輸出目錄的 `rejected-output-counts.json` 再跑
+  （拒收與下面的失敗次數會一起歸零）。
+
+**模型呼叫失敗的每日上限**：整批被模型拒答、輸出在 `max_tokens` 被截斷、或執行例外（`failed`）時，
+同一檔、同一份輸入一天最多失敗 3 次（`verified_research_batch.FAILED_OUTPUT_DAILY_LIMIT`），之後停到隔天
+或資料更新。做法與拒收上限相同，差別只有：
+
+- 失敗通常是整批（最多 8 檔）一起發生，該批每一檔各計一次。一輪內的立即重試也算，所以第一輪用掉 2 次、
+  下一輪第 3 次失敗後停住。
+- 次數記在同一個 `rejected-output-counts.json`、同一筆紀錄的 `failed_count`（另有 `last_failed_reason`、
+  `last_failed_at`）；沒有這個欄位的舊檔照樣讀得進來，當成 0 次。
+- 已達上限的標的在 `results` 仍是 `failed`，另有 `capped: true`、`failed_today` 與原因
+  「…；當天已失敗 N 次，停到隔天」；每日研究的 `status.json` 列在 `failed_capped`，`summary.txt` 與通知摘要
+  多一行「N 檔當天失敗（拒答、截斷或執行例外）已達上限」。略過時工作日誌留一行
+  `Skip <代號>: model call failed N times today ...`。
+- 剩下沒完成的都已達上限（拒收或失敗）時，同樣不建立模型連線、不呼叫模型，結束碼 `3`。
+- **模型被擋（`blocked`：服務不可用、限流、餘額或帳單問題、熔斷）不計入**，那不是這份輸入的問題；
+  沒設定模型（`model unavailable`）也不計入。
+
+`research` 工作的逾時是 `SCHEDULER_RESEARCH_TIMEOUT_SECONDS`（預設 14400 秒＝4 小時；完整一輪四百多檔、
+五十幾批，加上收集會超過 2 小時）。這個設定只管 `research`，其他工作仍用 `SCHEDULER_JOB_TIMEOUT_SECONDS`。
+`.env` 若已經寫了舊值 `7200`，要自己改掉，預設值才會生效。
 重啟之前，`daily_inputs` 會在當天的收集還沒完成、且 90 分鐘內沒有任何收集嘗試時代跑一次
 `--collect-only`，所以不重啟也不會停更，只是那一輪 `daily_inputs` 會多花十幾分鐘。
 
@@ -818,6 +837,9 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
 - 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。
+- **餘額或帳單問題不做提早恢復**：健康檢查不計費、看不到餘額，通過了也不代表能用。這一類（HTTP 402、`billing_error`，或 400／403 且訊息提到 credit balance／billing；錯誤以 `billing:` 開頭、`error_kind` 是 `billing`）熔斷 60 分鐘（`model_availability.BILLING_BLOCK_SECONDS`），期間排程器不探測，滿 60 分鐘才再實際呼叫一次。`data/llm_availability.json` 的 `reason` 以「餘額或帳單問題，需要人工處理」開頭，新鮮度檢查的「模型服務」與美股隔夜重點的未產生原因都會顯示。儲值或修好付款方式後，最慢 60 分鐘內自動恢復。限流（429）、過載（529）、金鑰無效（401）的行為不變。
+- **輸出被截斷**（`stop_reason=max_tokens`）不算呼叫失敗，但內容不完整：研究批次整批不採用（計入上面的失敗上限）、簡報不進快取；問答在結果加警告「模型輸出因長度上限被截斷，內容不完整」並標 `truncated: true`；盤中檢視與隔日觀察的 brief 在文末附同一則警告（隔日觀察另記進 `errors`，盤中檢視記在 JSON 的 `warnings`）；隔日觀察的 radar 解析不出 JSON 時，錯誤會寫明是截斷。
+- 執行紀錄 `llm_runs.started_at` 是用結束時間減掉耗時回推的（2026-12-11 起的新紀錄；之前的紀錄 `started_at` 等於 `finished_at`）。
 - 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
 - 日誌與狀態檔不記金鑰。
 
@@ -827,7 +849,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 3. 實際送一則（會計費，幾美分以內）：`uv run python -m bot.claude_client --test "用一句話自我介紹"`。
 4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
 
-常見失敗：`authentication`＝金鑰無效；`quota: HTTP 400 … credit balance is too low`＝餘額用完；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
+常見失敗：`authentication`＝金鑰無效；`billing: HTTP 400 … credit balance is too low`＝餘額用完（要到 Console 儲值，60 分鐘後才會再試）；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
 
 ### 4.5 程式當掉（未正常出場）
 

@@ -29,7 +29,7 @@ from bot.evidence import (
     make_evidence,
     persist_evidence_items,
 )
-from bot.llm_analyzer import GeminiClient, extract_json, gemini_call
+from bot.llm_analyzer import TRUNCATED_WARNING, GeminiClient, extract_json, gemini_call
 from bot.memory_store import MemoryStore
 from bot.query_plan import QueryPlan, normalize_planner_payload, plan_query
 from bot.resource_adapters import (
@@ -151,6 +151,8 @@ class AskResult:
     verification: VerificationResult
     llm_info: Dict[str, Any] = field(default_factory=dict)
     pending_resources: List[str] = field(default_factory=list)
+    # 回答用的那次模型輸出被 max_tokens 截斷（內容不完整）；同時會有一則警告在 evidence.warnings。
+    truncated: bool = False
 
     @property
     def verified(self) -> bool:
@@ -176,6 +178,7 @@ class AskResult:
             "llm_info": self.llm_info,
             "pending_resources": list(self.pending_resources),
             "collection_status": self.evidence.collection_status,
+            "truncated": self.truncated,
         }
 
 
@@ -467,7 +470,8 @@ class AskEngine:
         )
         payload = extract_json(raw or "")
         if not isinstance(payload, dict):
-            return plan, info, "LLM planner 沒有回傳合法 JSON，已使用 deterministic fallback"
+            cause = "（輸出因長度上限被截斷）" if info.get("truncated") else ""
+            return plan, info, f"LLM planner 沒有回傳合法 JSON{cause}，已使用 deterministic fallback"
         return normalize_planner_payload(payload, fallback=plan), info, ""
 
     def _collect_evidence(self, plan: QueryPlan) -> EvidencePack:
@@ -1242,6 +1246,7 @@ class AskEngine:
         payload: Any = None
         verification_attempted = False
         answered = False
+        truncated = False
         required_missing = [
             resource for resource in pack.missing_resources
             if resource not in {
@@ -1299,6 +1304,8 @@ class AskEngine:
             except Exception as exc:
                 raw, answer_info = "", {"error": f"{type(exc).__name__}: {exc}"}
             llm_info["answer"] = answer_info
+            # 截斷的輸出有時仍解析得出 JSON；採用的那次輸出若被截斷，結果要標示。
+            truncated = bool(answer_info.get("truncated"))
             payload = extract_json(raw or "")
             verification = verify_answer_payload(payload, pack)
             if not verification.valid and not answer_info.get('error') and not answer_info.get('deferred'):
@@ -1328,6 +1335,9 @@ class AskEngine:
                     if repair_verification.valid:
                         payload = repair_payload
                         verification = repair_verification
+                        truncated = bool(repair_info.get("truncated"))
+                    elif repair_info.get("truncated"):
+                        truncated = True
                 except Exception as exc:
                     llm_info["answer_repair"] = {
                         "error": f"{type(exc).__name__}: {exc}",
@@ -1335,6 +1345,9 @@ class AskEngine:
             if verification.valid and isinstance(payload, dict):
                 answer = str(payload.get("answer") or UNCERTAIN_ANSWER).strip()
                 answered = True
+            if truncated:
+                pack.warnings.append(TRUNCATED_WARNING)
+                llm_info["truncated"] = True
 
         status = derive_ask_status(
             collection_status=pack.collection_status,
@@ -1358,6 +1371,7 @@ class AskEngine:
             verification=verification,
             llm_info=llm_info,
             pending_resources=list(pack.missing_resources),
+            truncated=truncated,
         )
         if result.verified:
             try:

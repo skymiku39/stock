@@ -110,6 +110,8 @@ class ClaudeClient:
         except anthropic.AuthenticationError:
             return "", self._failed(metadata, started, "authentication: API 金鑰無效")
         except anthropic.PermissionDeniedError as exc:
+            if _is_billing(exc):
+                return "", self._failed(metadata, started, f"billing: HTTP 403: {_brief(exc)}")
             return "", self._failed(metadata, started, f"permission denied: {_brief(exc)}")
         except anthropic.NotFoundError:
             return "", self._failed(metadata, started, f"model not found: {self.model}")
@@ -117,8 +119,9 @@ class ClaudeClient:
             return "", self._failed(metadata, started, f"rate limit: {_brief(exc)}")
         except anthropic.APIStatusError as exc:
             detail = _brief(exc)
-            # 餘額用完是 400，不是 429；ModelAvailability 以錯誤字串分類，補上 quota 才會被當成額度問題
-            prefix = "quota: " if "credit balance" in detail.lower() else ""
+            # 餘額用完是 400（帳單問題也可能是 402／403），不是 429。ModelAvailability 以錯誤字串分類：
+            # 開頭是 billing 的歸成「餘額／帳單」，等滿熔斷時間、不做提早恢復探測（健康檢查看不到餘額）。
+            prefix = "billing: " if _is_billing(exc) else ""
             return "", self._failed(metadata, started, f"{prefix}HTTP {exc.status_code}: {detail}")
         except anthropic.APIConnectionError as exc:
             return "", self._failed(metadata, started, f"unreachable: {type(exc).__name__}")
@@ -157,6 +160,18 @@ class ClaudeClient:
 
 def _brief(exc: Any) -> str:
     return str(getattr(exc, "message", "") or exc)[:300]
+
+
+def _is_billing(exc: Any) -> bool:
+    """餘額或帳單不足：402、回應的 error.type 是 billing_error，或 400／403 的訊息提到餘額或帳單。
+
+    429（限流）、529（過載）、401（金鑰無效）不在這裡，各自照原本的分類。
+    """
+    status = getattr(exc, "status_code", None)
+    if status == 402 or getattr(exc, "type", None) == "billing_error":
+        return True
+    low = _brief(exc).lower()
+    return status in (400, 403) and ("credit balance" in low or "billing" in low)
 
 
 def client_from_settings(settings: Any) -> ClaudeClient:
