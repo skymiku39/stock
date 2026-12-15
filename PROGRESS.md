@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-12-15（12-10 的七個功能分支 #84、#85、#86、#88、#92、#93、#94 都已合併進 master；全專案體檢與 12-11 的研究修正都在 `integration/audit-2026-12-10`，PR #96 待合併；模型已改用 Claude API（`claude-opus-5-5`），研究每天約 56 次呼叫、持續計費；主工作目錄仍停在 `integration/2026-12-10`、排程器是 12-02 啟動的舊程式，#96 合併後要切到 master 並重啟；策略方向待使用者決定）
+最後更新：2026-12-16（PR #96 全專案體檢已合併、#95 已關，體檢的分支與 worktree 已清掉；新查到兩個資料錯誤：#97 季報口徑混雜（分支 `fix/quarterly-report-ytd-basis`）、#98 月營收更正被 OpenAPI 蓋回（分支 `fix/monthly-revenue-keep-mops-correction`），開 PR 待使用者確認；模型用 Claude API（`claude-opus-5-5`），研究每天約 56 次呼叫、持續計費；策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -129,6 +129,14 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-16 合併 #96、查 FinMind 不一致（使用者要求「做一切能完成的工作」）**：
+  - 測試：整合分支全套 2,525 passed、3 failed；失敗的三個都在 `tests/test_test_cli.py`（`Failed to spawn: stock-test`），原因是在沒有自己 venv 的 worktree 借主目錄的 venv 跑；同樣三個測試在主目錄用標準指令 20 passed，兩邊的檔案相同。之後 PR #96 以合併 commit 合併，#95 自動關閉。
+  - 清理：體檢的 19 個分支（`audit/*`、`fix/*`、`feat/*`、`integration/audit-2026-12-10`）的 worktree、本地與遠端分支都刪了。`feat/89-revenue-growth-rule` 的 worktree 沒刪：裡面有未追蹤的 `work/revenue-rule/`，五個檔案已複製到主目錄的 `work/revenue-rule/`（內容相同），刪 worktree 要 `--force`，待使用者同意。另有 20 個 `worktree-agent-*` 本地分支（沒有 worktree、內容都在 master），不是這次的分支，沒動。
+  - **#97 季報口徑混雜**：`quarterly_report` 的口徑是年初至當季累計（所有讀取端與其他寫入端都這樣假設，研究切片也標 `period_basis=year_to_date`），但 `fundamentals_fetcher.fetch_quarterly_financials` 把滾動快取解累計後的單季值寫進去。9 檔、189 列（2019Q2～2025Q4，註記「(單季)」），每天 08:30 的 fundamentals 工作重寫一次；其他路徑又把部分季別寫回累計，同一檔混著兩種口徑。這就是 12-14 FinMind 核對的 15 項季報不一致（1215、1216、1476、1477、1560 的 2025Q4，資料庫約為全年的四分之一）。修正：寫入時逐筆以累計原始值轉換，回傳值仍是單季。合併上線後，下一次 fundamentals 工作會把這 9 檔改回累計，不用手動改正式資料。影響：低價股篩選的近四季 EPS 與因子研究的單季 EPS 對這 9 檔可能算錯過（9 檔是 1215、1216、1301、1476、1477、1560、1590、2049、2059，都不在 12-08 的低價股名單（781 檔）裡，低價股篩選不受影響）。
+  - **#98 月營收更正被蓋回**：6472 的 2026-10 營收 12-10 依 MOPS 更正為 1,975,135，12-12 00:21 被 OpenAPI `t187ap05_L`（只給最新一月、仍是原始申報值）以 1,989,583 蓋回；原因是寫入只比 `retrieved_at`。修正：既有值來自 MOPS 彙總檔、新值來自 OpenAPI 且營收不同時保留既有值。#96 的「月營收更正重抓」會把 6472 改回更正值，#98 上線後不會再被蓋掉。
+  - 其他 FinMind 缺資料（2597、5903、7711、9917 只有 2026Q2 起的季報；2207 是「其他業」表、營收空白）要回補正式資料，和前面「待使用者同意的正式資料寫入」同一類，沒做。
+  - 研究輸入的組成（12-15 的 56 次呼叫、383 萬字）：`analysis.comparisons` 32.5%（月營收月增、年增各 1,000 筆，與 row 裡的增減欄重複）、evidence ID 重複約 13%、SEC 的 `accn`／`CIK`／`taxonomy` 約 5%。確定沒用的欄位（accn、CIK、taxonomy、input_fingerprint，change_pct 取兩位）只省約 7%，會改變模型看到的內容，列為候選、沒做。
+  - `log/llm_calls/*.jsonl` 的 `tokens_in`／`tokens_out` 都是 0：#96 已修（`llm_analyzer` 改用 `usage`），切到 master 後生效。
 - **2026-12-15 狀態盤點與整合（使用者要求「檢查有什麼問題」）**：
   - 分支：12-10 的七個功能分支已進 master。`integration/audit-2026-12-10`（PR #96，關 #95）原本缺兩批，12-15 併入：`fix/db-writer-yield-shared-layer` 與 `integration/2026-12-10` 的 12-11 研究修正。併入後還沒跑全套測試（使用者要求先整理衝突與過時內容）。
   - 正式執行：主工作目錄停在 `integration/2026-12-10`，排程器 pid 21700 是 12-02 啟動，所以體檢修正（含停用 Guardian／Euronews RSS）都還沒生效。**下一步：跑全套測試 → 合併 #96 → 主工作目錄切到 master、`uv sync` → 重啟排程器**；之後清掉 `.claude/worktrees/` 底下已合併分支的 worktree。
