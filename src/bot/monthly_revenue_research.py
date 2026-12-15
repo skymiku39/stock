@@ -221,6 +221,32 @@ def should_skip_stale_overwrite(
     return old_ts > new_ts
 
 
+# 公開資訊觀測站的月營收彙總檔（/nas/t21/）含公司事後更正；OpenAPI 的「最新一月」端點
+# （t187ap05_L、TPEx 對應端點）在更正後仍可能回原始申報值。
+MOPS_MONTHLY_MARKER = "/nas/t21/"
+OPENAPI_MARKER = "openapi."
+
+
+def should_keep_mops_value(
+    existing: Optional[MonthlyRevenue],
+    *,
+    incoming_source_url: str,
+    incoming_revenue: float,
+) -> bool:
+    """既有值來自 MOPS 彙總檔、新值來自 OpenAPI 且營收不同 → 保留既有值。
+
+    retrieved_at 較新不代表較正確：6472 的 2026-10 營收 12-10 依 MOPS 更正後，
+    12-12 又被 OpenAPI 的原始申報值蓋回去。
+    """
+    if existing is None or existing.revenue is None:
+        return False
+    if MOPS_MONTHLY_MARKER not in str(existing.source_url or ""):
+        return False
+    if OPENAPI_MARKER not in str(incoming_source_url or ""):
+        return False
+    return abs(float(existing.revenue) - float(incoming_revenue)) > 0.5
+
+
 def _source_quality_usable(quality_status: str) -> bool:
     return (quality_status or "ok") in {"ok", "partial"}
 
@@ -386,6 +412,20 @@ def materialize_monthly_revenue_slice(
                 error=(
                     f"既有 retrieved_at={existing.retrieved_at} 較新，"
                     f"拒絕以 {retrieved} 覆寫"
+                ),
+            )
+        incoming_url = str(source_url or source.url or "")
+        if not allow_stale_overwrite and should_keep_mops_value(
+                existing, incoming_source_url=incoming_url, incoming_revenue=float(revenue)):
+            return MonthlyRevenueSlice(
+                source_document_id=source_document_id,
+                symbol=sym,
+                year_month=ym,
+                status="stale_skipped",
+                provenance_status="exact",
+                error=(
+                    f"既有值 {existing.revenue:,.0f} 來自 MOPS 彙總檔（含更正），"
+                    f"不以 OpenAPI 的 {float(revenue):,.0f} 覆寫"
                 ),
             )
 
