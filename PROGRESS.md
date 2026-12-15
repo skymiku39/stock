@@ -129,6 +129,23 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-11 LLM 呼叫記錄的通用格式檢查（`scripts/check_llm_calls.py`，測試 `tests/test_check_llm_calls.py`）**：
+  - 用法：`uv run --offline --no-sync python scripts/check_llm_calls.py --date 2026-12-11`，可加 `--prompt-id`、`--model`、`--at 11:59:30`、`--call-id`、`--last N`、`--strict-fence`。有錯誤時結束碼 1。
+  - 檢查五項：呼叫成功且有輸出、輸出能解析成 JSON、有沒有 code fence（預設只警告）、頂層欄位與範本中的 JSON 範例一致、引用的 `evidence_id`／`evidence_ids` 都在這次輸入裡（優先比對記錄的 `metadata.evidence_ids`）。
+  - 決策：只放所有提示詞都適用的檢查。`verified_research_batch` 專屬的規則（600 字、1 到 12 條、`field`／`value` 逐字比對）不放進來。為什麼：16 個提示詞中只有它有這種結構，其餘套不上；它的逐字比對已由 `verify_saved` 負責。
+  - 決策：頂層欄位直接從範本的 JSON 範例取得，不另外維護對照表。為什麼：範本改了檢查會跟著變；記錄的版本與目前範本不同時略過這項並警告。範例多半不是合法 JSON，所以用括號配對取欄位名稱，不用 JSON 解析。
+  - 發現：`ask_answer`、`query_plan` 要求 JSON 但沒有宣告 `output_format`（預設成 text）。腳本把「未宣告但範本有 JSON 範例」也當成 JSON 檢查；YAML 本身沒有改。
+  - 實測（11/4～12/11 五天的記錄）：Claude Opus 的輸出 171 筆中 163 筆有 code fence，gpt-6-sol 都沒有；錯誤只有 11/4 兩筆連線逾時。記錄裡只出現過 `verified_research_batch`、`ask_answer`、`query_plan` 三種提示詞，其餘 13 個的頂層欄位檢查沒有真實資料驗證過。
+  - 測試：全套 2258 通過。
+  - 2026-12-11 決策（使用者）：禁止 code fence。`prompts/verified_research_batch.yaml` 升到 v1.6，在輸出格式後加一行，要求回覆第一個字元是 `{`、最後一個是 `}`，不得用 ``` 包住。`extract_json` 沒有改，仍然能處理有 fence 的輸出。全套 2258 通過。
+  - 還沒驗證：v1.6 上線後 Claude 是否真的不再加 fence。下一批研究跑完後用 `scripts/check_llm_calls.py --date <日期> --prompt-id verified_research_batch` 看 `code_fence` 筆數；v1.5 的舊記錄會顯示 `version_differs` 警告，屬正常。
+- **2026-12-11 `verified_research_batch` 送進模型的輸入瘦身（`src/bot/verified_research_batch.py` 的 `model_view`、`dedupe_sec_issuers`）**：
+  - 起因：12/10 Claude Opus 批次研究花掉 US$66.33（Console 確認），輸入約六成是 SEC 包裝欄位（ID、sha256、url、cutoff）重複 159 次，且 `TSLA`/`TSLA US` 等同一家公司各研究一次。
+  - 決策：送進模型的每筆 source 只留 `evidence_id` 與 `row`；完整記錄仍存在 `inputs.json`，驗證用的也是完整版。同一 SEC 代號只研究第一個，其餘標記為排除（`duplicate_of`）。為什麼：模型只需要從 `row` 逐字抄值，包裝欄位對摘要沒有用；驗證依 `evidence_id` 比對，不需要包裝欄位。
+  - 稽核：`verify_saved` 原本要求送出的快照包含完整 item，改為比對 `model_view([item])`，否則稽核會失敗。
+  - 效果（用 12/11 兩筆真實輸入量測）：小檔 5.8 萬 → 4.2 萬字（-27%），大檔 24.9 萬 → 10.0 萬字（-60%）；去重另外省掉重複代號的整檔呼叫。
+  - 還沒做：`row` 內仍有 `accn`、`CIK`、`taxonomy`、`frame` 等欄位，以及約 4 萬字的 `analysis` 區塊，未動。
+  - 測試：全套 2241 通過（`uv run --offline --no-sync pytest -q`）。
 - **2026-12-10 全專案體檢（整合分支 `integration/audit-2026-12-10`；七個部位各自的分支是 `audit/*`）**：把七個已完成的分支（#84、#85、#86、#88、#92、#93、#94）合成 `integration/2026-12-10` 當基準，七個部位分頭檢查與修正後再合起來驗證。全套測試從 2,239 增加到約 2,380。沒有送出通知、沒有登入券商、沒有寫入正式 `data/`；模型只做過不計費的健康檢查。
   - **資料收集**：`database is locked` 的原因是整批寫入（`fundamentals_research_batch`、`financial_history`）一筆接一筆、餓死其他行程，不是逾時太短；改成每 2 秒讓出 0.25 秒，用暫存資料庫實驗證實有效。其他連續寫入的批次仍可能發生，根本解法是放進 `StockDB.transaction`（沒做）。`history_fetch` 寫入失敗曾被記成成功（8099 的 2026-11 日 K 因此是 0 根，待補）。RSS 被拒與 cnyes 逾時改成一行警告、cnyes 重試一次；新鮮度會列出長期被拒的 RSS 來源。
   - **FinMind 警告查證**：6472 的 2026-09／10 月營收是 FinMind 對（公司更正，官方 MOPS 彙總相同），資料庫待用 `financial_history --refresh` 重寫；91 項缺資料多數是 11 月營收的時間差，另有 1409 等「其他業」季營收欄位沒對應。
