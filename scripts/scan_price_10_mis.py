@@ -8,11 +8,14 @@ from bot.market_meta import is_etf, load_market_map
 from bot.market_movers import (
     MIS_API_URL,
     MIS_INDEX_URL,
+    SCAN_BATCH_INTERVAL_SEC,
+    SharedMisThrottle,
     _ex_ch_for_batch,
     _parse_mis_items,
     _session,
     list_scan_tickers,
 )
+from bot.utils import get_logger
 
 
 def scan(
@@ -26,11 +29,17 @@ def scan(
     market_map = load_market_map(root=root)
     tickers = list_scan_tickers(root=root, exclude_etf=True)
     sess = _session()
+    # 每個請求送出前先排報價層的跨行程時槽（和儀表板、排程的查價共用同一個上限），見 bot.market_movers
+    throttle = SharedMisThrottle(root, get_logger("scan-price-10"))
+    throttle.wait()
     sess.get(MIS_INDEX_URL, timeout=15)
     merged: dict = {}
     batches = [tickers[i: i + batch_size] for i in range(0, len(tickers), batch_size)]
     for idx, batch in enumerate(batches):
         ex_ch = _ex_ch_for_batch(batch, market_map)
+        if not throttle.wait():
+            print(f"MIS 退避中，停止掃描（還有 {len(batches) - idx} 批沒有查）")
+            break
         try:
             resp = sess.get(
                 MIS_API_URL,
@@ -40,7 +49,7 @@ def scan(
             merged.update(_parse_mis_items(resp.json().get("msgArray") or []))
         except Exception as exc:
             print(f"batch {idx+1} fail: {exc}")
-        time.sleep(0.12)
+        time.sleep(SCAN_BATCH_INTERVAL_SEC)  # 5 秒 3 個請求以內，見 bot.market_movers
 
     rows: list[dict] = []
     for code, row in merged.items():

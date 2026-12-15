@@ -43,6 +43,24 @@ def test_unavailable_probe_is_throttled_and_preserves_block(tmp_path, monkeypatc
     assert read_json(path)["status"] == "blocked"
 
 
+def test_billing_block_is_never_probed_early(tmp_path, monkeypatch):
+    """健康檢查看不到餘額：餘額／帳單問題不做提早恢復探測，等滿熔斷時間。"""
+    settings, path, client = blocked(tmp_path, monkeypatch, {"available": True})
+    state = read_json(path)
+    state.update(error_kind="billing", reason="餘額或帳單問題，需要人工處理：billing: HTTP 400: credit balance")
+    atomic_json(path, state)
+    before = path.read_bytes()
+    for now in (500, 800, 5000, 99999):
+        assert refresh_blocked_model(tmp_path, settings, now=now) == 0
+    client.health.assert_not_called()
+    assert path.read_bytes() == before
+    # 換了提供者或模型（設定指紋不同）時照原本的方式探測，舊提供者的帳單問題不擋新的
+    state.update(configuration="other|model|effort")
+    atomic_json(path, state)
+    assert refresh_blocked_model(tmp_path, settings, now=500) == 500
+    client.health.assert_called_once()
+
+
 def test_active_model_call_prevents_recovery_probe(tmp_path, monkeypatch):
     settings, path, client = blocked(tmp_path, monkeypatch, {"available": True})
     before = path.read_bytes()

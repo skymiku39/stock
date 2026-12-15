@@ -11,6 +11,10 @@ from bot.dashboard.common import PROJECT_ROOT
 from bot.env_io import load_env
 from bot.utils import now_tw
 
+# 全市場掃描（漲跌排行、價格帶熱度）一次約 90～100 秒（每個請求要排 MIS 的跨行程時槽，見 bot.market_movers），
+# 結果留 5 分鐘：快取太短的話，頁面每次重新整理都會再掃一次全市場，容易被證交所 MIS 封鎖。
+MARKET_SCAN_CACHE_TTL_SEC = 300
+
 
 @st.cache_data(ttl=120, show_spinner=False)
 def cached_env_values() -> Dict[str, str]:
@@ -29,6 +33,21 @@ def cached_llm_today_stats(project_root: str) -> Tuple[int, int, int]:
         return len(today_log), tokens_in, tokens_out
     except Exception:
         return 0, 0, 0
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_llm_today_cost(project_root: str) -> str:
+    """今日模型用量的估計金額文字（「估計約 US$X.XX」）；沒設定價格或估不出來時回空字串。"""
+    try:
+        from bot.llm_log import add_cost, format_cost, load_prices, usage_for_date
+
+        prices = load_prices(Path(project_root))
+        if not prices:
+            return ""
+        usage = add_cost(usage_for_date(Path(project_root), now_tw().date().isoformat()), prices)
+        return format_cost(usage.get("estimated_cost_usd"))
+    except Exception:
+        return ""
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -51,29 +70,19 @@ def cached_board_rows_summary(
         db.close()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def cached_price_band_heat(
-    price_low: float,
-    price_high: float,
-    limit: int,
-    exclude_dr: bool,
+@st.cache_data(ttl=MARKET_SCAN_CACHE_TTL_SEC, show_spinner=False)
+def cached_price_band_scan(
+    exclude_etf: bool,
     project_root: str,
 ) -> Dict[str, Any]:
-    from bot.env_io import load_env
-    from bot.price_band_heat import DEFAULT_WATCH_SYMBOLS, fetch_price_band_heat
+    """價格帶熱度用的整份全市場掃描結果。
 
-    env = load_env()
-    symbols_raw = env.get("SYMBOLS", "")
-    watch = [s.strip() for s in symbols_raw.split(",") if s.strip()] or list(DEFAULT_WATCH_SYMBOLS)
-    result = fetch_price_band_heat(
-        root=Path(project_root),
-        price_low=price_low,
-        price_high=price_high,
-        limit=limit,
-        exclude_dr=exclude_dr,
-        watch_symbols=watch,
-    )
-    return result.to_dict()
+    快取鍵只放會改變掃描請求本身的參數（要不要掃 ETF、專案根目錄）。價格區間、顯示檔數、排除 DR、
+    監控清單都是頁面拿這份結果在本地算（bot.price_band_heat.rank_price_band），改那些條件不重掃。
+    """
+    from bot.price_band_heat import scan_market_quotes
+
+    return scan_market_quotes(root=Path(project_root), exclude_etf=exclude_etf).to_dict()
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -92,7 +101,7 @@ def cached_hot_stock_futures(
     return result.to_dict()
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=MARKET_SCAN_CACHE_TTL_SEC, show_spinner=False)
 def cached_market_movers(
     limit: int,
     direction: str,

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   調整既有 SkyMiku Windows Task Scheduler 工作為「每次登入常駐 daemon」模式。

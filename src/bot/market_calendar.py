@@ -29,6 +29,8 @@ EXHIBITIONS_SCHEMA_VERSION = 2
 TWSE_EX_DIVIDEND_URL = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
 TPEX_EX_DIVIDEND_URL = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
 EX_DIVIDEND_CACHE_TTL = 6 * 3600
+TWSE_EX_DIVIDEND_CACHE = "ex_dividends_twse.json"
+TPEX_EX_DIVIDEND_CACHE = "ex_dividends_tpex.json"
 
 CATEGORY_LABELS = {
     "conference": "法說會",
@@ -96,7 +98,9 @@ def build_market_calendar(
     dividend_security_scope: str = "stock",
     session: Optional[requests.Session] = None,
     logger: Optional[logging.Logger] = None,
+    cache_only: bool = False,
 ) -> List[MarketCalendarEvent]:
+    """cache_only=True 只讀本機快取、完全不連網（儀表板開頁用）；法說會、展覽、全球科技本來就只讀本機檔。"""
     log = logger or get_logger("market_calendar")
     events: List[MarketCalendarEvent] = []
     if include_conferences:
@@ -109,6 +113,7 @@ def build_market_calendar(
             session=session,
             logger=log,
             security_scope=dividend_security_scope,
+            cache_only=cache_only,
         ))
     if include_exhibitions:
         events.extend(load_exhibition_events(start, end, root=root))
@@ -155,27 +160,33 @@ def fetch_ex_dividend_events(
     cache_ttl: int = EX_DIVIDEND_CACHE_TTL,
     security_scope: str = "stock",
     logger: Optional[logging.Logger] = None,
+    cache_only: bool = False,
 ) -> List[MarketCalendarEvent]:
+    """cache_only=True：只讀本機快取（不管多舊），沒有快取就是空的，完全不連網。"""
     log = logger or get_logger("market_calendar")
-    sess = session or requests.Session()
-    twse_rows = _load_api_rows(
-        TWSE_EX_DIVIDEND_URL,
-        "ex_dividends_twse.json",
-        root=root,
-        session=sess,
-        use_cache=use_cache,
-        cache_ttl=cache_ttl,
-        logger=log,
-    )
-    tpex_rows = _load_api_rows(
-        TPEX_EX_DIVIDEND_URL,
-        "ex_dividends_tpex.json",
-        root=root,
-        session=sess,
-        use_cache=use_cache,
-        cache_ttl=cache_ttl,
-        logger=log,
-    )
+    if cache_only:
+        twse_rows = _cached_api_rows(TWSE_EX_DIVIDEND_CACHE, root=root)
+        tpex_rows = _cached_api_rows(TPEX_EX_DIVIDEND_CACHE, root=root)
+    else:
+        sess = session or requests.Session()
+        twse_rows = _load_api_rows(
+            TWSE_EX_DIVIDEND_URL,
+            TWSE_EX_DIVIDEND_CACHE,
+            root=root,
+            session=sess,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+            logger=log,
+        )
+        tpex_rows = _load_api_rows(
+            TPEX_EX_DIVIDEND_URL,
+            TPEX_EX_DIVIDEND_CACHE,
+            root=root,
+            session=sess,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+            logger=log,
+        )
     events = parse_twse_dividend_events(twse_rows) + parse_tpex_dividend_events(tpex_rows)
     return [
         e for e in events
@@ -389,6 +400,56 @@ def parse_iso_date(value: Any) -> Optional[dt.date]:
 
 def _calendar_dir(root: Optional[Path]) -> Path:
     return (root or Path.cwd()) / CALENDAR_DIR_REL
+
+
+def _cached_api_rows(cache_name: str, *, root: Optional[Path]) -> List[Dict[str, Any]]:
+    """只讀本機快取（不看新舊、不連網）；沒有或讀不出來就是空的。"""
+    return _payload_rows(read_json_cache(_calendar_dir(root) / cache_name, root=root, ttl_seconds=None)) or []
+
+
+def _cache_fetched_at(cache_name: str, *, root: Optional[Path]) -> str:
+    path = _calendar_dir(root) / cache_name
+    payload = read_json_cache(path, root=root, ttl_seconds=None)
+    if payload is None:
+        return ""
+    stamp = str(payload.get("fetched_at") or payload.get("updated_at") or "") if isinstance(payload, dict) else ""
+    if not stamp:       # 舊格式沒有時間欄位：用檔案時間
+        try:
+            stamp = dt.datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            return ""
+    return stamp
+
+
+def calendar_source_status(root: Optional[Path] = None) -> List[Dict[str, str]]:
+    """行事曆各來源的本機快取狀態：來源、上次更新時間、說明。只讀本機檔，不連網。
+
+    沒有快取時「上次更新」是空字串——代表資料未取得，不是「沒有事件」。
+    """
+    from bot.conference_calendar import _read_state as conference_state
+    from bot.global_event_calendar import last_global_refresh_at
+
+    state = conference_state(root)
+    failed = [str(m) for m in state.get("last_failed_months") or []]
+    conference_note = "會抓上月～後兩個月"
+    if failed:
+        conference_note = (f"上次嘗試（{str(state.get('last_attempt_at') or '-')[:19].replace('T', ' ')}）"
+                           f"有月份沒抓到：{'、'.join(failed)}")
+    rows = [
+        {"source": "法說會（MOPS）", "updated_at": str(state.get("last_full_refresh_at") or ""),
+         "note": conference_note},
+        {"source": "除權息（TWSE 上市）", "updated_at": _cache_fetched_at(TWSE_EX_DIVIDEND_CACHE, root=root),
+         "note": "官方 OpenAPI"},
+        {"source": "除權息（TPEx 上櫃）", "updated_at": _cache_fetched_at(TPEX_EX_DIVIDEND_CACHE, root=root),
+         "note": "官方 OpenAPI"},
+        {"source": "全球科技事件", "updated_at": last_global_refresh_at(root),
+         "note": "WWDC、GTC、CES、MWC、Apple Newsroom 等多個網頁"},
+        {"source": "國際展覽", "updated_at": _cache_fetched_at(EXHIBITIONS_FILE, root=root),
+         "note": "本機手動清單，不連網"},
+    ]
+    for row in rows:
+        row["updated_at"] = row["updated_at"][:19].replace("T", " ")
+    return rows
 
 
 def _load_api_rows(

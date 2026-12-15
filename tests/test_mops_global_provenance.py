@@ -203,6 +203,8 @@ def test_market_movers_and_tdcc_preserve_api_payloads(tmp_path: Path, monkeypatc
         "bot.market_movers.load_market_map",
         lambda root=None: {"2330": "twse"},
     )
+    # 有 root 時每個請求要排 MIS 的跨行程時槽（2 秒一個）；這個測試只看原始回應有沒有留存，不真的等
+    monkeypatch.setattr("bot.market_movers.time.sleep", lambda _seconds: None)
     with patch(
         "bot.market_movers.now_tw",
         return_value=dt.datetime(2026, 9, 17, 10, 0),

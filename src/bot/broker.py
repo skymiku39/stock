@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 CONTRACTS_TIMEOUT_MS = 10_000
 BALANCE_CACHE_TTL_SEC = 30
+# 永豐行情訂閱的官方上限（一檔的 Tick 與 BidAsk 各算一個）；來源見 docs/quote-strategy.md
+MAX_QUOTE_SUBSCRIPTIONS = 200
 
 
 class SjBroker:
@@ -207,9 +209,22 @@ class SjBroker:
     # 行情訂閱
     # ------------------------------------------------------------------
 
+    def _subscription_room(self, symbol: str, kind: str) -> bool:
+        """訂閱數到上限就不再送出新的訂閱（已經訂過的、斷線後重訂的不受影響）。"""
+        if (symbol, kind) in self._subscriptions or len(self._subscriptions) < MAX_QUOTE_SUBSCRIPTIONS:
+            return True
+        self.logger.error(
+            "行情訂閱已達永豐上限 %d 個，沒有訂閱 %s（%s）；這檔不會收到即時行情，"
+            "請縮小監控名單或先取消不需要的訂閱",
+            MAX_QUOTE_SUBSCRIPTIONS, symbol, kind,
+        )
+        return False
+
     def subscribe_tick(self, symbol: str) -> None:
         contract = self.get_contract(symbol)
         if contract is None:
+            return
+        if not self._subscription_room(symbol, "tick"):
             return
 
         assert self.api is not None
@@ -222,6 +237,8 @@ class SjBroker:
     def subscribe_bidask(self, symbol: str) -> None:
         contract = self.get_contract(symbol)
         if contract is None:
+            return
+        if not self._subscription_room(symbol, "bidask"):
             return
 
         assert self.api is not None

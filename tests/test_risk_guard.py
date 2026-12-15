@@ -250,6 +250,74 @@ class TestExitAndState:
         assert g2.fund_used == buy_cash_required(100, 1, "lot", settings=s)
         assert g2.open_positions_count == 1
 
+    @pytest.mark.parametrize("content", ["", "{\"date\": \"", "[]", "null", "{\"date\": 1"])
+    def test_corrupt_today_state_fails_closed(self, tmp_path: Path, content: str) -> None:
+        """今日狀態檔損毀或只寫了一半：不知道今天已下幾單、虧多少，不能當成全新的一天放行買進。"""
+        s = _make_settings(daily_max_loss_twd=5000, max_fund=200_000)
+        g1 = RiskGuard(settings=s, project_root=tmp_path)
+        g1.on_entry_filled("2330", 100, 1)
+        path = g1._state_path()
+        path.write_text(content, encoding="utf-8")
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert g2.is_kill_switch_engaged() and g2.kill_switch_path.exists()
+        d = g2.check_entry("0050", price=50, requested_lots=1)
+        assert not d.allowed and d.blocking_rule == "kill_switch_engaged"
+        assert g2.check_exit("2330", "stop_loss") is True
+        # 損毀的原檔留著給人看，沒有被新的狀態蓋掉。
+        assert path.with_name(path.name + ".corrupt").read_text(encoding="utf-8") == content
+
+    @pytest.mark.parametrize("content", ["", "{\"position_costs\": {\"2330\": ", "[]", "null",
+                                         "{\"position_costs\": {\"2330\": \"x\"}, \"position_shares\": {\"2330\": 1000}}"])
+    def test_unreadable_prior_state_fails_closed(self, tmp_path: Path, content: str) -> None:
+        """前一日狀態檔存在卻讀不出來：隔夜持倉成本不明，不能當成沒有持倉放行買進。"""
+        s = _make_settings(max_fund=200_000)
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        prior = data_dir / "risk_state_2000-01-03.json"
+        prior.write_text(content, encoding="utf-8")
+        g = RiskGuard(settings=s, project_root=tmp_path)
+        assert g.is_kill_switch_engaged() and g.kill_switch_path.exists()
+        assert "prior_risk_state_unreadable" in g.kill_switch_path.read_text(encoding="utf-8")
+        d = g.check_entry("0050", price=50, requested_lots=1)
+        assert not d.allowed and d.blocking_rule == "kill_switch_engaged"
+        assert g.check_exit("2330", "stop_loss") is True
+        assert prior.read_text(encoding="utf-8") == content
+        assert prior.with_name(prior.name + ".corrupt").read_text(encoding="utf-8") == content
+        # 人工解除後會寫出今日狀態檔，之後啟動不再因為同一個壞檔被擋。
+        g.release_kill_switch()
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert not g2.is_kill_switch_engaged() and not g2.kill_switch_path.exists()
+
+    def test_missing_or_empty_prior_state_starts_clean(self, tmp_path: Path) -> None:
+        """沒有前一日狀態檔（前一天沒交易）或前一日沒有持倉，都是正常情況，不拉 Kill Switch。"""
+        s = _make_settings()
+        g = RiskGuard(settings=s, project_root=tmp_path)
+        assert not g.is_kill_switch_engaged() and not g.kill_switch_path.exists()
+        (tmp_path / "data" / "risk_state_2000-01-03.json").write_text(
+            "{\"date\": \"2000-01-03\", \"position_costs\": {}, \"position_shares\": {}}", encoding="utf-8")
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert not g2.is_kill_switch_engaged() and not g2.kill_switch_path.exists()
+        assert not list((tmp_path / "data").glob("*.corrupt"))
+
+    def test_persist_failure_keeps_previous_state_file(self, tmp_path: Path, monkeypatch) -> None:
+        """寫入中途失敗不能留下半個檔案：下次啟動要讀得到上一次完整的狀態。"""
+        s = _make_settings()
+        g = RiskGuard(settings=s, project_root=tmp_path)
+        g.on_entry_filled("2330", 100, 1)
+        before = g._state_path().read_text(encoding="utf-8")
+        original = Path.write_text
+
+        def half_write(self, data, *args, **kwargs):
+            original(self, data[: len(data) // 2], *args, **kwargs)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Path, "write_text", half_write)
+        g.on_entry_filled("0050", 50, 1)
+        monkeypatch.undo()
+        assert g._state_path().read_text(encoding="utf-8") == before
+        g2 = RiskGuard(settings=s, project_root=tmp_path)
+        assert not g2.is_kill_switch_engaged() and g2.state.today_orders == 1
+
     def test_set_fund_used_persists(self, tmp_path: Path) -> None:
         s = _make_settings()
         g = RiskGuard(settings=s, project_root=tmp_path)

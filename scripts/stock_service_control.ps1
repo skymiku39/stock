@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $Root = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
 $names = @{scheduler='SkyMiku Stock Daily Scheduler';model='SkyMiku Codex LLM App Server'}
+$imageNames = @{scheduler='python.exe';model='codex.exe'}
 $expectedUser = (Get-ScheduledTask -TaskName $names.scheduler).Principal.UserId.Split('\')[-1]
 if ($expectedUser -match '^S-1-') {
     $sid = New-Object System.Security.Principal.SecurityIdentifier($expectedUser)
@@ -61,7 +62,20 @@ foreach ($kind in @('model','scheduler')) {
     $status = if ($kind -eq 'scheduler') { $schedulerState } else { Read-Json (Join-Path $Root 'data\model_service_status.json') }
     $heartbeat = 0
     if ($status -and $selected -and $status.pid -eq $selected.ProcessId -and $status.heartbeat_at) { $heartbeat = Epoch $status.heartbeat_at }
+    # A process whose command line cannot be read (higher integrity, another session, failed query) can never
+    # match the filters above. "No match" then does not prove the service is absent: when its scheduled task is
+    # still running, or the pid in its status file is one of those unreadable processes, report "unidentified"
+    # so the watchdog neither suggests nor performs a start.
+    $unreadable = @($processes | Where-Object { $_.Name -eq $imageNames[$kind] -and [string]::IsNullOrEmpty($_.CommandLine) })
+    $unidentified = $false
+    if (-not $selected -and $unreadable.Count -gt 0) {
+        $taskRunning = $false
+        try { $taskRunning = ((Get-ScheduledTask -TaskName $names[$kind]).State -eq 'Running') } catch {}
+        $pidUnreadable = ($status -and $status.pid -and (@($unreadable | ForEach-Object { $_.ProcessId }) -contains $status.pid))
+        $unidentified = [bool]($taskRunning -or $pidUnreadable)
+    }
     $obs = @{alive=($null -ne $selected);ambiguous=($leaders.Count -gt 1);identity_error=($candidates.Count -ne $valid.Count);
+        unidentified=$unidentified;unreadable_processes=$unreadable.Count;
         heartbeat_epoch=$heartbeat;owned_job_active=$false;unconfirmed_job=$false}
     if ($selected) {
         $obs.pid = [int]$selected.ProcessId
@@ -93,6 +107,7 @@ foreach ($kind in @('model','scheduler')) {
 if ($Action -eq 'inspect') { $observations | ConvertTo-Json -Depth 5 -Compress; exit 0 }
 if ($Action -eq 'start') {
     if ($observations[$Service].identity_error -or $observations[$Service].ambiguous) { throw 'Ambiguous service identity; refusing start.' }
+    if ($observations[$Service].unidentified) { throw 'Service process cannot be identified (command line unreadable); refusing start.' }
     if (-not $observations[$Service].alive) { Start-ScheduledTask -TaskName $names[$Service] }
     @{requested='start';service=$Service} | ConvertTo-Json -Compress
     exit 0

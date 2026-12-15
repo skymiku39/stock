@@ -53,7 +53,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         try:
             if args.follow_up:
-                pack = engine.follow_up(args.follow_up)
+                try:
+                    pack = engine.follow_up(args.follow_up)
+                except ValueError as exc:  # 找不到 trace、plan 無法解析：講清楚原因，不印 traceback
+                    print(f"error: {exc}", file=sys.stderr)
+                    return 2
                 if args.json:
                     print(json.dumps(pack.to_dict(), ensure_ascii=False, indent=2, default=str))
                 else:

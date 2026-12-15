@@ -9,8 +9,10 @@
 - 對 MIS 自我節流：一次請求最多 50 檔、兩次請求至少間隔 2 秒（社群回報的上限是 5 秒 3 次）；
   失敗就退避 30 → 60 → 120 … 秒，退避期間不再打 MIS，直接走後備。
 - 後備順序：MIS → 富果（有金鑰才用，受它自己的額度管）→ 資料庫最近一個交易日的收盤價。
-- 每一筆報價都帶來源、報價時間、年齡與品質：``live``（盤中、夠新）、``indicative``（試撮時段，
-  不能當成交價）、``delayed``（盤中但太舊）、``close``（收盤後或後備的收盤價）、``none``。
+- 每一筆報價都帶來源、報價時間、年齡與品質：``live``（盤中、夠新）、``indicative``（試撮價，
+  或買賣價差太寬、收盤後才拿到的委買委賣中間價，不能當成交價）、``delayed``（盤中但太舊）、
+  ``close``（收盤後或後備的收盤價）、``none``。``is_trade_price`` 另外標出價格是不是真的成交價：
+  MIS 只有在最新一筆更新是成交時才給成交價，其餘時候拿到的是委買委賣中間價。
 
 只讀公開資料，不登入券商、不下單。
 """
@@ -31,6 +33,9 @@ BATCH = 50                                            # 一次 MIS 請求最多�
 MIN_INTERVAL = 2.0                                    # 兩次 MIS 請求的最短間隔（秒），跨行程
 BACKOFF = (30, 60, 120, 300, 600)                     # MIS 連續失敗時的退避秒數
 STALE_AFTER = 300                                     # 盤中報價超過這個秒數算過期
+MID_MAX_SPREAD_TICKS = 2                              # 中間價只有在買賣價差不超過這麼多檔時才算 live
+CLOCK_SKEW = 5                                        # 快取時間比現在還晚超過這個秒數，當成時鐘被調過
+LOCK_TRIES = 20                                       # 等快取鎖的次數，每次 0.05 秒
 CACHE_REL = "data/quotes/cache.json"
 
 PRE_OPEN = (dt.time(8, 30), dt.time(9, 0))            # 開盤前試撮
@@ -54,6 +59,8 @@ def session_phase(now: dt.datetime) -> str:
 
 
 def _no_session_between(start: dt.datetime, end: dt.datetime) -> bool:
+    """兩個時間點之間是不是完全沒有交易時段。不查行事曆：國定假日的平日一律當成有開盤，
+    結果只是多查一次（拿到的仍是前一個交易日的報價，grade 會標成 close），不會把舊報價當成新的。"""
     if end < start or (end - start).days > 5:
         return False
     day = start.date()
@@ -74,6 +81,17 @@ def _quote_at(quote_date: str, quote_time: str, tz) -> Optional[dt.datetime]:
         return None
 
 
+def _num(value: Any) -> float:
+    """快取檔裡的數字欄位：壞掉的值（字串、NaN、布林）一律當 0，不讓查價壞掉。"""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number == number and abs(number) != float("inf") else 0.0
+
+
 def _limit(raw: dict, key: str) -> Optional[float]:
     try:
         value = float(str(raw.get(key) or "").replace(",", ""))
@@ -89,7 +107,8 @@ def grade(quote: dict, now: dt.datetime) -> dict:
     at = _quote_at(str(out.get("quote_date") or ""), str(out.get("quote_time") or ""), now.tzinfo)
     age = None if at is None else max(0, int((now - at).total_seconds()))
     today = out.get("quote_date") == now.date().isoformat()
-    usable = out.get("price") is not None and (out.get("price_basis") or "last_trade") in USABLE_BASIS
+    basis = out.get("price_basis") or "last_trade"
+    usable = out.get("price") is not None and basis in USABLE_BASIS
     out.update(age_seconds=age, phase=phase, is_trial=False, stale=False)
     if out.get("source") == "db_close":
         out.update(quality="close", stale=phase != "closed")
@@ -97,13 +116,24 @@ def grade(quote: dict, now: dt.datetime) -> dict:
         out.update(quality="none", stale=True)
     elif not today:
         out.update(quality="close", stale=phase != "closed")          # 假日或來源還沒換日
-    elif phase in ("pre_open", "closing_auction"):
+    elif out.get("mis_trial") or phase in ("pre_open", "closing_auction"):
+        # 來源自己標了試算（延後開盤、盤中暫緩撮合也會有），或時鐘落在試撮時段
         out.update(quality="indicative", is_trial=True)
     elif phase == "regular":
         old = age is None or age > STALE_AFTER
         out.update(quality="delayed" if old else "live", stale=old)
     else:
         out.update(quality="close")
+    out["is_trade_price"] = usable and basis == "last_trade" and not out["is_trial"]
+    out["spread_ticks"] = None
+    if usable and basis == "bid_ask_mid":
+        bid, ask = out.get("best_bid"), out.get("best_ask")
+        if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and ask >= bid > 0:
+            out["spread_ticks"] = round((ask - bid) / tick_size(float(out["price"])), 1)
+        tight = out["spread_ticks"] is not None and out["spread_ticks"] <= MID_MAX_SPREAD_TICKS
+        # 中間價不是成交價：盤中價差夠窄才當現價；價差寬、或收盤後還只有中間價（整天沒成交），都只能參考
+        if (out["quality"] == "live" and not tight) or out["quality"] == "close":
+            out["quality"] = "indicative"
     price, up, down = out.get("price"), out.get("limit_up"), out.get("limit_down")
     out["at_limit"] = ("up" if price is not None and up and price >= up
                        else "down" if price is not None and down and price <= down else "")
@@ -113,20 +143,40 @@ def grade(quote: dict, now: dt.datetime) -> dict:
 def _slim(quote: dict) -> dict:
     raw = quote.get("raw") if isinstance(quote.get("raw"), dict) else {}
     keep = ("symbol", "name", "price", "prev_close", "pct_chg", "volume", "best_bid", "best_ask", "price_basis",
-            "quote_date", "quote_time", "exchange", "fetched_at", "source", "open", "last_trade", "note", "board")
+            "quote_date", "quote_time", "exchange", "fetched_at", "source", "open", "last_trade", "note", "board",
+            "source_document_id", "mis_trial")
     out = {k: quote.get(k) for k in keep}
     out["limit_up"] = quote.get("limit_up") or _limit(raw, "u")
     out["limit_down"] = quote.get("limit_down") or _limit(raw, "w")
     return out
 
 
-def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float, odd_lot: bool = False) -> Dict[str, dict]:
-    from bot.market_source import TwsePublicMarketSource
-    source = TwsePublicMarketSource(symbols, poll_seconds=0, root=root, request_timeout=timeout)
+class MisUnavailable(RuntimeError):
+    """MIS 這次沒有給可用的回應（連線失敗、逾時、格式不對）。和「回應正常但沒有這檔」不同。"""
+
+
+def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float, odd_lot: bool = False,
+               logger=None) -> Dict[str, dict]:
+    import bot.market_source as market_source
+    # 每次呼叫才取類別：既有測試是替換 bot.market_source.TwsePublicMarketSource
+    kwargs: Dict[str, Any] = {"poll_seconds": 0, "root": root, "request_timeout": timeout}
+    if logger is not None:
+        kwargs["logger"] = logger
+    source = market_source.TwsePublicMarketSource(symbols, **kwargs)
     if odd_lot:
         # 盤中零股是另一個端點，欄位相同（2026-12-10 實測）；零股 09:10 才第一次撮合
         source.MIS_API_URL = "https://mis.twse.com.tw/stock/api/getOddInfo.jsp"
-    return source.get_quotes()
+    got = dict(source.get_quotes() or {})
+    ok = getattr(source, "last_fetch_ok", None)
+    if ok is False:
+        raise MisUnavailable("MIS 沒有可用的回應")
+    if ok is True:
+        # 回應正常但沒有這幾檔（代號不存在、已下市）：補一筆沒有價格的紀錄，
+        # 不要讓「查了一檔不存在的代號」被當成 MIS 故障而讓所有行程一起退避。
+        for symbol in symbols:
+            got.setdefault(symbol, {"symbol": symbol, "price": None, "source": "twse_mis",
+                                    "note": "MIS 沒有這檔的報價"})
+    return got
 
 
 def _db_closes(root: Path, symbols: Iterable[str]) -> Dict[str, dict]:
@@ -161,33 +211,48 @@ class QuoteService:
                  timeout: float = 10.0, logger=None):
         self.root = Path(root)
         self.path = self.root / CACHE_REL
-        self._mis = mis or (lambda symbols: _mis_fetch(symbols, self.root, timeout))
-        self._mis_odd = mis_odd or (lambda symbols: _mis_fetch(symbols, self.root, timeout, odd_lot=True))
+        self._mis = mis or (lambda symbols: _mis_fetch(symbols, self.root, timeout, logger=logger))
+        self._mis_odd = mis_odd or (
+            lambda symbols: _mis_fetch(symbols, self.root, timeout, odd_lot=True, logger=logger))
         self._fugle = fugle
         self._closes = closes or (lambda symbols: _db_closes(self.root, symbols))
         self._now, self._sleep = now, sleep
         self.logger = logger or get_logger("quotes", log_dir=self.root / "log")
-        self.stats = {"cache_hits": 0, "mis_requests": 0, "mis_skipped_backoff": 0, "fugle": 0, "db_close": 0}
+        self.stats = {"cache_hits": 0, "mis_requests": 0, "mis_skipped_backoff": 0, "fugle": 0, "db_close": 0,
+                      "lock_misses": 0}
+        self.last_claim_registered = True       # 最近一次排時槽有沒有寫進共用檔（False＝別的行程看不到這一次）
 
     # ---- 快取與節流（跨行程共用一個檔案）----
     def _load(self) -> dict:
         state = read_json(self.path, {})
         return state if isinstance(state, dict) and isinstance(state.get("quotes", {}), dict) else {}
 
-    def _save(self, mutate: Callable[[dict], None]) -> None:
+    def _save(self, mutate: Callable[[dict], None]) -> bool:
+        """在檔案鎖裡讀最新狀態、改、寫回。拿不到鎖或寫檔失敗回 False（這次的結果仍然回傳給呼叫端）。"""
         lock = FileLock(self.path.with_suffix(".lock"))
-        for _ in range(20):
-            if lock.acquire():
-                break
-            self._sleep(0.05)
-        else:
-            return                      # 拿不到鎖就不寫，這次的結果仍然回傳
+        try:
+            for _ in range(LOCK_TRIES):
+                if lock.acquire():
+                    break
+                self._sleep(0.05)
+            else:
+                self.stats["lock_misses"] += 1
+                self.logger.warning("報價快取的鎖拿不到，這次的狀態沒有寫進共用快取")
+                return False
+        except OSError as exc:
+            self.stats["lock_misses"] += 1
+            self.logger.warning("報價快取的鎖無法建立：%s", type(exc).__name__)
+            return False
         try:
             state = self._load()
             state.setdefault("quotes", {})
             mutate(state)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(self.path, state)
+            return True
+        except (OSError, ValueError) as exc:
+            self.logger.warning("報價快取寫入失敗：%s", type(exc).__name__)
+            return False
         finally:
             lock.release()
 
@@ -198,16 +263,50 @@ class QuoteService:
             return False
         if fetched.tzinfo is None:
             fetched = fetched.replace(tzinfo=now.tzinfo)
-        if session_phase(now) == "closed" and session_phase(fetched) == "closed":
+        age = (now - fetched).total_seconds()
+        if age < -CLOCK_SKEW:
+            return False                # 快取時間在未來：時鐘被調過，不能一直當成新的
+        then, phase = session_phase(fetched), session_phase(now)
+        if phase == "closed" and then == "closed" and not cached.get("mis_trial"):
             # 兩個時間點之間沒有交易時段，報價不會變（收盤後抓到的就是定案的收盤價），不必再查
             return _no_session_between(fetched, now)
-        return (now - fetched).total_seconds() <= max_age
+        if phase != then:
+            return False                # 跨過開盤、收盤前試撮或收盤：試撮價不能沿用成現價或收盤價
+        return age <= max_age
 
-    def _wait_turn(self, state: dict, now: dt.datetime) -> None:
-        last = float(state.get("mis_last_request_epoch") or 0)
-        wait = MIN_INTERVAL - (now.timestamp() - last)
-        if 0 < wait <= MIN_INTERVAL:
-            self._sleep(wait)
+    @staticmethod
+    def _blocked_seconds(state: dict, now_epoch: float) -> float:
+        """還要退避幾秒。超過最長退避的值只可能來自時鐘回撥或壞掉的檔案，當成沒有退避。"""
+        left = _num(state.get("mis_blocked_until_epoch")) - now_epoch
+        return left if 0 < left <= max(BACKOFF) else 0.0
+
+    def _claim_slot(self) -> bool:
+        """排隊等下一個可以打 MIS 的時間。在鎖裡讀最新狀態並把時間往後登記，所以多個行程同時查也會錯開。
+
+        回傳 False＝別的行程剛讓 MIS 進入退避，這次不要打。拿不到鎖時照讀到的狀態等，只是沒辦法登記。
+        """
+        result = {"wait": 0.0, "blocked": False}
+
+        def claim(state: dict) -> None:
+            now = self._now().timestamp()
+            if self._blocked_seconds(state, now) > 0:
+                result["blocked"] = True
+                return
+            last = _num(state.get("mis_last_request_epoch"))
+            if last - now > MIN_INTERVAL * 5:       # 登記的時間遠在未來：時鐘回撥，重新起算
+                last = 0.0
+            slot = max(now, last + MIN_INTERVAL)
+            result["wait"] = slot - now
+            state["mis_last_request_epoch"] = slot
+
+        self.last_claim_registered = self._save(claim)
+        if not self.last_claim_registered:
+            claim(self._load())
+        if result["blocked"]:
+            return False
+        if result["wait"] > 0:
+            self._sleep(result["wait"])
+        return True
 
     # ---- 主流程 ----
     def get(self, symbols: Sequence[str], *, tier: str = "watch", max_age: Optional[float] = None,
@@ -223,22 +322,24 @@ class QuoteService:
         found: Dict[str, dict] = {}
         for s in wanted:
             cached = cache.get(prefix + s)
-            if isinstance(cached, dict) and cached.get("price") is not None and self._fresh_enough(cached, age, now):
+            if (isinstance(cached, dict) and isinstance(cached.get("price"), (int, float))
+                    and not isinstance(cached.get("price"), bool) and self._fresh_enough(cached, age, now)):
                 found[s] = cached
                 self.stats["cache_hits"] += 1
         missing = [s for s in wanted if s not in found]
         fetched: Dict[str, dict] = {}
         if missing:
-            if now.timestamp() < float(state.get("mis_blocked_until_epoch") or 0):
+            if self._blocked_seconds(state, now.timestamp()) > 0:
                 self.stats["mis_skipped_backoff"] += 1
             else:
-                fetched = self._from_mis(missing, state, self._mis_odd if odd_lot else self._mis)
+                fetched = self._from_mis(missing, self._mis_odd if odd_lot else self._mis)
                 for quote in fetched.values():
                     quote["board"] = "odd_lot" if odd_lot else "regular"
         for s, q in fetched.items():
             found[s] = q
         if fallback:
-            for s in [s for s in wanted if found.get(s, {}).get("price") is None]:
+            # 只有單邊掛單（漲跌停鎖住時常見）也算沒有可用價格，要問富果有沒有當日成交價
+            for s in [s for s in wanted if not _has_usable_price(found.get(s))]:
                 got = self._from_fugle(s, now)
                 if got:
                     found[s] = fetched[s] = got
@@ -256,11 +357,13 @@ class QuoteService:
                 grade({"symbol": s, "price": None, "source": "", "note": "所有來源都沒有價格"}, now)
                 for s in wanted}
 
-    def _from_mis(self, symbols: List[str], state: dict, fetch: Callable) -> Dict[str, dict]:
+    def _from_mis(self, symbols: List[str], fetch: Callable) -> Dict[str, dict]:
         out: Dict[str, dict] = {}
         for i in range(0, len(symbols), BATCH):
             chunk = symbols[i:i + BATCH]
-            self._wait_turn(state, self._now())
+            if not self._claim_slot():
+                self.stats["mis_skipped_backoff"] += 1
+                break
             self.stats["mis_requests"] += 1
             stamp = self._now().timestamp()
             try:
@@ -268,19 +371,54 @@ class QuoteService:
             except Exception as exc:  # noqa: BLE001 - 來源失敗走後備，不讓呼叫端壞掉
                 self.logger.warning("MIS 查詢失敗：%s", type(exc).__name__)
                 got = {}
-            state["mis_last_request_epoch"] = stamp
             if not got:
-                fails = int(state.get("mis_failures") or 0) + 1
-                wait = BACKOFF[min(fails, len(BACKOFF)) - 1]
-                state.update(mis_failures=fails, mis_blocked_until_epoch=stamp + wait)
-                self._save(lambda st: st.update(mis_failures=fails, mis_last_request_epoch=stamp,
-                                                mis_blocked_until_epoch=stamp + wait))
-                self.logger.warning("MIS 沒有回資料（連續第 %d 次），%d 秒內改用後備來源", fails, wait)
+                outcome = {"fails": 1, "wait": BACKOFF[0]}
+
+                def failed(state: dict) -> None:
+                    # 連續失敗次數以檔案裡最新的為準：別的行程也可能剛失敗過
+                    outcome["fails"] = int(_num(state.get("mis_failures"))) + 1
+                    outcome["wait"] = BACKOFF[min(outcome["fails"], len(BACKOFF)) - 1]
+                    state.update(mis_failures=outcome["fails"], mis_blocked_until_epoch=stamp + outcome["wait"])
+
+                self._save(failed)
+                self.logger.warning("MIS 沒有回資料（連續第 %d 次），%d 秒內改用後備來源",
+                                    outcome["fails"], outcome["wait"])
                 break
-            state.update(mis_failures=0, mis_blocked_until_epoch=0)
-            self._save(lambda st: st.update(mis_failures=0, mis_last_request_epoch=stamp, mis_blocked_until_epoch=0))
-            out.update({s: _slim(q) for s, q in got.items() if s in chunk})
+            def succeeded(state: dict) -> None:
+                # 這次請求進行中別的行程登記了退避，就留著：不能因為自己剛好成功就把它清掉
+                if self._blocked_seconds(state, self._now().timestamp()) <= 0:
+                    state.update(mis_failures=0, mis_blocked_until_epoch=0)
+
+            self._save(succeeded)
+            out.update({s: _slim(q) for s, q in got.items() if s in chunk and isinstance(q, dict)})
         return out
+
+    # ---- 給不經過 get() 的 MIS 使用者（全市場掃描）共用同一份節流與退避狀態 ----
+    def claim_mis_slot(self) -> bool:
+        """送出一個 MIS 請求之前呼叫：和 get() 排同一列時槽（兩個請求至少隔 MIN_INTERVAL 秒，跨行程），等到輪到自己才回來。
+
+        回傳 False＝MIS 在退避，這個請求不要送。時槽沒有優先權，先登記的先送；所以掃描要等到「真的要送」
+        才來登記（不要預先佔位），這樣它等自己的批次間隔時，別的行程的查價可以排在它前面。
+        ``last_claim_registered`` 是 False 代表這次沒辦法寫進共用檔（鎖或寫檔失敗），別的行程看不到這一次。
+        """
+        return self._claim_slot()
+
+    def mis_backoff_seconds(self) -> float:
+        """MIS 還在退避的秒數；0＝可以查。"""
+        return self._blocked_seconds(self._load(), self._now().timestamp())
+
+    def report_mis_failure(self) -> int:
+        """登記一次 MIS 失敗，回傳這次要退避的秒數。所有經過報價層的查詢在這段時間都不打 MIS。"""
+        stamp = self._now().timestamp()
+        outcome = {"wait": BACKOFF[0]}
+
+        def failed(state: dict) -> None:
+            fails = int(_num(state.get("mis_failures"))) + 1
+            outcome["wait"] = BACKOFF[min(fails, len(BACKOFF)) - 1]
+            state.update(mis_failures=fails, mis_blocked_until_epoch=stamp + outcome["wait"])
+
+        self._save(failed)
+        return outcome["wait"]
 
     def cross_check(self, quotes: Dict[str, dict], *, max_ticks: int = 2, max_gap_seconds: int = 60) -> List[dict]:
         """拿富果的成交價核對主來源。只比兩邊都是當日成交價、時間差在容許範圍內的；差超過 max_ticks 檔就記警告。
@@ -290,8 +428,9 @@ class QuoteService:
         out: List[dict] = []
         now = self._now()
         for symbol, quote in quotes.items():
-            if quote.get("source") != "twse_mis" or quote.get("price_basis") != "last_trade" \
-                    or quote.get("quality") not in ("live", "close"):
+            if not isinstance(quote, dict) or quote.get("source") != "twse_mis" \
+                    or quote.get("price_basis") != "last_trade" or quote.get("quality") not in ("live", "close") \
+                    or not isinstance(quote.get("price"), (int, float)) or quote["price"] <= 0:
                 continue
             other = self._from_fugle(symbol, now)
             if not other:
@@ -315,18 +454,37 @@ class QuoteService:
             return None
         from bot.free_sources.fugle import describe_quote
         try:
-            got = describe_quote(self._fugle.intraday_quote(symbol), now.date())
+            raw = self._fugle.intraday_quote(symbol)
+            got = describe_quote(raw, now.date())
         except Exception as exc:  # noqa: BLE001 - 額度、網路、金鑰問題都只記警告
             self.logger.warning("%s 富果備援查詢失敗：%s", symbol, type(exc).__name__)
             return None
         if not got:
             return None
         self.stats["fugle"] += 1
+        # describe_quote 的 time 是 "HH:MM:SS" 字串（最後一筆成交的時間）。鎖漲跌停時可能是幾小時前，
+        # 要照實帶出去，年齡與品質才會對；不能填成現在。
         at = got.get("time")
-        return {"symbol": symbol, "price": float(got["price"]), "price_basis": "last_trade", "source": "fugle",
+        if isinstance(at, dt.datetime):
+            at = at.strftime("%H:%M:%S")
+        price = float(got["price"])
+        prev_close = None
+        for key in ("previousClose", "referencePrice"):
+            value = raw.get(key) if isinstance(raw, dict) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                prev_close = float(value)
+                break
+        return {"symbol": symbol, "price": price, "price_basis": "last_trade", "source": "fugle",
+                "prev_close": prev_close,
+                "pct_chg": None if prev_close is None else round(100 * (price - prev_close) / prev_close, 2),
                 "quote_date": now.date().isoformat(),
-                "quote_time": at.strftime("%H:%M:%S") if isinstance(at, dt.datetime) else now.strftime("%H:%M:%S"),
+                "quote_time": at if isinstance(at, str) and at else now.strftime("%H:%M:%S"),
                 "fetched_at": now.isoformat(timespec="seconds"), "note": got.get("note") or ""}
+
+
+def _has_usable_price(quote: Optional[dict]) -> bool:
+    return bool(quote) and quote.get("price") is not None and (
+        quote.get("price_basis") or "last_trade") in USABLE_BASIS
 
 
 def tick_size(price: float) -> float:
@@ -345,16 +503,17 @@ def plan_tiers(*, held: Iterable[str] = (), near_trigger: Iterable[str] = (),
     return {"live": live, "watch": watch}
 
 
-def build_service(root: Path) -> QuoteService:
+def build_service(root: Path, logger=None) -> QuoteService:
     """正式環境用：有富果金鑰就把它接成後備。"""
     fugle = None
     try:
         from bot.config import Settings
         from bot.smile_watch import build_fugle_client
         fugle = build_fugle_client(Settings())
-    except Exception:  # noqa: BLE001 - 沒有設定就不用後備
+    except Exception as exc:  # noqa: BLE001 - 沒有設定就不用後備
+        (logger or get_logger("quotes")).warning("富果後備沒有接上：%s", type(exc).__name__)
         fugle = None
-    return QuoteService(root, fugle=fugle)
+    return QuoteService(root, fugle=fugle, logger=logger)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

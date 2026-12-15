@@ -251,6 +251,23 @@ Sheets 是同步介面；SQLite 是本機持久狀態，JSON 是可重建快照�
 - `get_logger(name)` -- 建立 Logger（同時輸出到檔案與終端）
 - `mk_folder(path)` -- 建立資料夾
 
+### 研究與資料收集模組（2026-12 新增）
+
+這些模組都在交易路徑之外：只讀公開資料或本機資料庫，不登入券商、不下單。操作方式見 [operations.md](operations.md)。
+
+- `quotes.py` -- 統一的現價查詢層。`QuoteService.get(代號, tier=...)` 依用途分級快取（`live`／`watch`／`browse`），
+  跨行程共用 `data/quotes/cache.json` 與 MIS 節流；後備順序 MIS → 富果 → 資料庫收盤價；
+  每筆報價帶來源、年齡與品質（`live`／`indicative`／`delayed`／`close`／`none`）。設計緣由見 [quote-strategy.md](quote-strategy.md)
+- `odd_lot.py` -- 盤中零股每日行情（上市、上櫃），存 `odd_lot_daily`；每日收集自動補最近 7 天
+- `balance_sheet.py` -- 季報的資產負債表與現金流量（MOPS 全市場彙總），存 `quarterly_balance`，不動 `quarterly_report`
+- `research_notify.py` -- 每日研究跑完後送一則進度摘要到 Telegram 與 Discord；只接在 `daily_research` 的命令列進入點
+- `revenue_rule.py` -- 營收年增率規則（前瞻追蹤的 `revgrowth`）：凍結名單、參數決定與驗證，只跑回測
+- `crash_classify.py` -- 個股大跌分成「大盤一起跌」與「個股自己跌」的事件研究，唯讀開啟資料庫
+
+模型提供者由 `LLM_PROVIDER` 選擇：`gemini`（預設）、`codex_app_server`（`codex_app_server.py`）、
+`gemini_gateway`（`gemini_gateway.py`）、`claude`（`claude_client.py`，計費）。分流在 `llm_analyzer.py` 的 `GeminiClient`，
+呼叫端不必知道用的是哪一個；Codex、閘道與 Claude 共用同一套熔斷與排隊（`data/llm_availability.json`）。
+
 ## 執行緒模型
 
 ```

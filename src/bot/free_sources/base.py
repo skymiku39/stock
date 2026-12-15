@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import re
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 import requests
@@ -104,6 +105,18 @@ class BaseClient:
             raise self._err(status, "response is not valid JSON", "bad_response") from None
         self._check_body(data)
         return data
+
+
+def load_settings(root: Any) -> Any:
+    """讀 <root>/.env 的設定；沒有那個檔才退回目前目錄的 .env。
+
+    為什麼：收集程式都有 --root，但 Settings() 只讀目前目錄的 .env。從別的目錄執行時
+    （例如工作樹）會讀不到金鑰而回報「沒有金鑰、略過」，看起來像正常結束。
+    """
+    from bot.config import Settings
+
+    env_file = Path(root) / ".env"
+    return Settings(_env_file=str(env_file)) if env_file.exists() else Settings()
 
 
 def iso_utc(value: "datetime.datetime") -> str:

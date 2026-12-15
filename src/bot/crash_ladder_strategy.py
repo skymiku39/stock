@@ -24,7 +24,7 @@ from bot.config import Settings
 from bot.crash_ladder import CrashLadderBacktester, CrashLadderParams, crash_entry_rate
 from bot.random_entry import DEFAULT_SEED, strategy_random_baseline
 from bot.smile_execution import SmileExecution
-from bot.stock_db import StockDB, default_db_path
+from bot.swing_backtest import open_readonly_db
 from bot.strategy_comparison import (BOOTSTRAP_RUNS, COMMON, EXECUTION, INITIAL_CASH, RANDOM_RUNS,
                                      SWING_WARMUP_START, TRAIN, VALIDATION, _public, evaluate, rejudge,
                                      validation_index_mdd)
@@ -101,7 +101,7 @@ def compare_crash(data: dict, *, validate: bool = True, runs: int = RANDOM_RUNS,
 def run(root: Path, *, validate: bool = True, runs: int = RANDOM_RUNS, log=lambda m: None,
         variant: str = "base") -> dict:
     symbols = list(load_universe(root / "config" / "backtest_universe.json"))
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         data = dict(train=load_histories(db, symbols, start=TRAIN[0], end=TRAIN[1]),
                     warm=load_histories(db, symbols, start=SWING_WARMUP_START, end=VALIDATION[1]))

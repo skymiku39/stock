@@ -469,7 +469,9 @@ def test_research_passes_english_name(monkeypatch, tmp_path: Path):
 
 def test_rss_feed_catalog():
     names = [f.name for f in ws.RSS_FEEDS]
-    assert len(names) == len(set(names)) == 93
+    assert len(names) == len(set(names)) == 90          # 另有 3 個停用（DISABLED_RSS_FEEDS），設定保留
+    all_names = [f.name for f in ws.ALL_RSS_FEEDS]
+    assert len(all_names) == len(set(all_names)) == 93
     assert all(f.region in {"tw", "us", "uk", "eu", "asia", "cn"} and f.lang in {"zh", "en"}
                for f in ws.RSS_FEEDS)
     official = {f.name for f in ws.RSS_FEEDS if f.stance == "official"}

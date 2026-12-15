@@ -29,6 +29,7 @@ from bot.fundamentals_fetcher import (
     _parse_tpex_dividend_csv,
     _parse_valuation,
 )
+from bot.db_write_pacer import WriterPacer as _WriterPacer, _PACER as _SHARED_PACER
 from bot.dividend_research import materialize_dividend_slice
 from bot.monthly_revenue_research import (
     materialize_monthly_revenue_slice,
@@ -77,6 +78,17 @@ class BatchStats:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+# 整批具體化是一筆接一筆的短寫入交易，中間幾乎沒有空檔，會把其他行程的寫入餓死（2026-12-10
+# 的 daily_inputs）。讓出的實作已移到共用的 bot.db_write_pacer，StockDB.transaction() 也會在
+# 交易邊界自動讓出；這裡保留原本的名稱與顯式讓出點，行為不變。
+_PACER = _SHARED_PACER
+
+
+def yield_to_other_writers() -> None:
+    """相容的薄包裝：別處仍從這裡 import。實作在 bot.db_write_pacer。"""
+    _PACER.tick()
 
 
 def _latest_documents(db: StockDB, source_prefix: str, *, include_history: bool = False) -> List[SourceDocumentRow]:
@@ -257,6 +269,7 @@ def _materialize_dividend(
         db.upsert_dividend_history(canonical)
         result = materialize_dividend_slice(root=root, dividend=canonical, db=db)
         stats.absorb(result.status, error=result.error)
+        _PACER.tick()
     logger.info("full-market dividend materialize: %s", stats.to_dict())
     return stats
 
@@ -337,6 +350,7 @@ def _materialize_monthly_revenue(
                 db=db,
             )
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market monthly revenue materialize: %s", stats.to_dict())
     return stats
 
@@ -391,6 +405,7 @@ def _materialize_valuation(
             db.upsert_valuation(canonical)
             result = materialize_valuation_slice(root=root, valuation=canonical, db=db)
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market valuation materialize: %s", stats.to_dict())
     return stats
 
@@ -464,6 +479,7 @@ def _materialize_quarterly(
             db.upsert_quarterly_report(report)
             result = materialize_quarterly_slice(root=root, report=report, db=db)
             stats.absorb(result.status, error=result.error)
+            _PACER.tick()
     logger.info("full-market quarterly materialize: %s", stats.to_dict())
     return stats
 

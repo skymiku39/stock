@@ -32,6 +32,10 @@ MAX_CANDIDATES = 40
 SIMILARITY = 0.4
 STALE_ARCHIVE_MINUTES = 90
 BRIEF_INDICES = ("^GSPC", "^IXIC", "^DJI", "^SOX", "^VIX")
+# 行情缺漏的警告最多列幾個名稱，其餘只寫總數
+MISSING_QUOTE_NAMES_SHOWN = 4
+MISSING_QUOTES_PREFIX = "美股行情缺少："
+_MISSING_NOTE_RE = re.compile(r"^(index|stock) (\S+) 抓不到$")
 
 # 隔夜重點產生前要先跑的 API 新聞收集器：來源名 -> 模組（須有 collect(root, *, now) -> dict）。
 # 其他來源接線時各加一行。
@@ -286,10 +290,39 @@ def _quote_row(q: Any, extra: tuple = ()) -> dict:
     return row
 
 
+def _missing_quotes(snap: Any) -> list:
+    """從 snap.notes（market_macro 寫的「index／stock <代號> 抓不到」）找出隔夜重點會顯示、這次卻沒抓到的名稱。"""
+    from bot.market_macro import DEFAULT_INDICES, DEFAULT_STOCKS
+
+    names = {row[0]: row[1] for row in list(DEFAULT_INDICES) + list(DEFAULT_STOCKS)}
+    out: list = []
+    for note in getattr(snap, "notes", None) or []:
+        m = _MISSING_NOTE_RE.match(str(note))
+        if not m:
+            continue
+        kind, sym = m.groups()
+        if kind == "index" and sym not in BRIEF_INDICES:  # 例如加權指數：隔夜重點不顯示
+            continue
+        if sym in snap.indices or sym in snap.stocks:
+            continue
+        name = names.get(sym, sym)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def missing_quotes_warning(names: list) -> str:
+    if not names:
+        return ""
+    shown = "、".join(names[:MISSING_QUOTE_NAMES_SHOWN])
+    more = f" 等 {len(names)} 項" if len(names) > MISSING_QUOTE_NAMES_SHOWN else ""
+    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有回應，通知上會少這幾行）"
+
+
 def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str):
     warnings: list = []
     market = {"status": "ok", "error": "", "fetched_at": "", "usdtwd": None,
-              "indices": [], "stocks": [], "adr_premiums": []}
+              "indices": [], "stocks": [], "adr_premiums": [], "missing": []}
     try:
         snap = macro_loader()
         market["fetched_at"] = snap.fetched_at
@@ -302,6 +335,7 @@ def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str
             for a in snap.adr_premiums]
         if not market["indices"]:
             raise RuntimeError("沒有拿到任何美股指數")
+        market["missing"] = _missing_quotes(snap)  # 警告由 build_brief 排在其他警告之後
         gspc = snap.indices.get("^GSPC")
         if gspc is not None and gspc.source_date != expected_date:
             warnings.append(
@@ -452,6 +486,10 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     else:
         night = {"status": "skipped", "error": "", "fetched_at": "", "spot_close": None,
                  "front": None}
+    # 部分行情缺漏：排在所有既有警告之後。本機通知的「注意」只顯示第一則，不搶掉更重要的
+    missing_warning = missing_quotes_warning(market.get("missing") or [])
+    if missing_warning:
+        warnings.append(missing_warning)
 
     day = now.date().isoformat()
     out_dir = root / "data" / "overnight_brief"
@@ -500,63 +538,84 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     from bot import overnight_brief_rich as rich
 
     has_summary = rich.summary_ok(brief)
-    first_notice = notify and slot == "morning" and not brief["notified_at"]
+    # morning 整個沒跑（08:00～08:49 電腦沒開）：preopen 這次當成第一則來發。
+    # morning 有跑過（不論送出成功或失敗）就不走這條路，交給下面的補送邏輯。
+    morning_ran = any(isinstance(r, dict) and r.get("slot") == "morning"
+                      for r in existing.get("runs") or [])
+    never_sent = not brief["notified_at"] and "ok" not in brief["notify_results"].values()
+    first_slot = slot == "morning" or (slot == "preopen" and never_sent and not morning_ran)
+    first_notice = notify and first_slot and not brief["notified_at"]
     # 早上那則送出時還沒有摘要、之後才產生：補送一則只有摘要的
     followup = (notify and not first_notice and bool(brief["notified_at"]) and has_summary
                 and not brief["summary_notified_at"])
-    # 早上那則已經送出，但 Telegram 或 Discord 當時失敗：之後的時段只補送失敗的頻道
-    retry = ([] if first_notice or followup or not notify or not brief["notified_at"]
-             else [c for c in REMOTE_CHANNELS if brief["notify_results"].get(c) == "failed"])
-    if first_notice or followup or retry:
-        text = notification_text(brief)
-        long_text = rich.detail_text(brief, followup=followup)
-        results = brief["summary_notify_results"] if followup else brief["notify_results"]
-        wanted = set(retry) if retry else set(REMOTE_CHANNELS)
+    # 早上那則當時沒送到的頻道（Telegram 或 Discord 失敗）：之後的時段補送完整的那一則。
+    # 不看 notified_at：早上所有頻道都失敗時 notified_at 是空的，更需要補送。
+    missed = ([] if first_notice or not notify
+              else [c for c in REMOTE_CHANNELS if brief["notify_results"].get(c) == "failed"])
+    if first_notice or followup or missed:
+        wanted = set(REMOTE_CHANNELS) if first_notice or followup else set(missed)
+        outcome: dict = {}  # 這一次各頻道的結果
+
+        def record(channel: str, result: str) -> None:
+            outcome[channel] = result
+            full = first_notice or channel in missed  # 這個頻道這次收到的是完整的那一則
+            if full:
+                brief["notify_results"][channel] = result
+            if followup:
+                brief["summary_notify_results"][channel] = result
+
         if first_notice:
             try:  # 本機通知
                 if notifier is None:
                     from bot.config import Settings
                     from bot.local_notify import LocalNotifier
                     notifier = LocalNotifier(Settings().local_notify_enabled)
-                notifier.send(text)
-                results["local"] = "ok"
+                if getattr(notifier, "enabled", True):
+                    notifier.send(notification_text(brief))
+                    record("local", "ok")
+                else:  # 停用（或不是 Windows）時 send 什麼都不做，不能記成已送出
+                    record("local", "skipped")
             except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗
-                results["local"] = "failed"
-        if "telegram" in wanted:
-            try:  # Telegram：與本機通知互不影響；沒設定就略過
-                if telegram_notifier is None and default_telegram:
-                    from bot.config import Settings
-                    from bot.notifier import TelegramNotifier
-                    s = Settings()
-                    telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
-                if telegram_notifier is not None and telegram_notifier.enabled:
-                    results["telegram"] = "ok" if telegram_notifier.send_plain(long_text) else "failed"
+                record("local", "failed")
+        for channel in REMOTE_CHANNELS:
+            if channel not in wanted:
+                continue
+            # 早上沒送到的頻道補完整的一則；其餘頻道在補送摘要時只收摘要
+            only_summary = followup and channel not in missed
+            try:  # 各頻道互不影響；沒設定就略過。組文字也放在裡面：出錯只算這個頻道失敗
+                long_text = rich.detail_text(brief, followup=only_summary)
+                if channel == "telegram":
+                    if telegram_notifier is None and default_telegram:
+                        from bot.config import Settings
+                        from bot.notifier import TelegramNotifier
+                        s = Settings()
+                        telegram_notifier = TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id)
+                    if telegram_notifier is not None and telegram_notifier.enabled:
+                        record(channel, "ok" if telegram_notifier.send_plain(long_text) else "failed")
+                    else:
+                        record(channel, "skipped")
                 else:
-                    results["telegram"] = "skipped"
+                    if discord_notifier is None and default_telegram:
+                        from bot.config import Settings
+                        from bot.discord_notify import DiscordNotifier
+                        s = Settings()
+                        discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
+                    if discord_notifier is not None and discord_notifier.enabled:
+                        ok = _send_discord(discord_notifier, brief, long_text, out_dir,
+                                           followup=only_summary)
+                        record(channel, "ok" if ok else "failed")
+                    else:
+                        record(channel, "skipped")
             except Exception:  # noqa: BLE001
-                results["telegram"] = "failed"
-        if "discord" in wanted:
-            try:  # Discord 私訊：同樣互不影響；沒設定就略過
-                if discord_notifier is None and default_telegram:
-                    from bot.config import Settings
-                    from bot.discord_notify import DiscordNotifier
-                    s = Settings()
-                    discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
-                if discord_notifier is not None and discord_notifier.enabled:
-                    ok = _send_discord(discord_notifier, brief, long_text, out_dir, followup=followup)
-                    results["discord"] = "ok" if ok else "failed"
-                else:
-                    results["discord"] = "skipped"
-            except Exception:  # noqa: BLE001
-                results["discord"] = "failed"
-        failed = [c for c in ("local", *REMOTE_CHANNELS) if c in wanted | {"local"} and results.get(c) == "failed"]
+                record(channel, "failed")
+        failed = [c for c in ("local", *REMOTE_CHANNELS) if outcome.get(c) == "failed"]
         if failed:  # 原本失敗完全沒有紀錄，事後查不出哪個頻道沒送到
             get_logger("overnight_brief", log_dir=root / "log").warning(
-                "隔夜重點通知沒送出的頻道：%s（Telegram、Discord 會在下一個時段補送）", "、".join(failed))
-        if any(results.get(c) == "ok" for c in ("local", *REMOTE_CHANNELS)):
-            if first_notice:
+                "隔夜重點通知沒送出的頻道：%s（Telegram、Discord 會在當天下一次執行時補送）", "、".join(failed))
+        if "ok" in outcome.values():
+            if not brief["notified_at"] and (first_notice or missed):
                 brief["notified_at"] = at
-            if has_summary and not retry:
+            if has_summary and not brief["summary_notified_at"]:
                 brief["summary_notified_at"] = at
 
     atomic_json(out_dir / f"{day}.json", brief)

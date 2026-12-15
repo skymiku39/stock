@@ -13,6 +13,31 @@ from bot.runtime_state import FileLock, StateBusy, atomic_json, read_json
 from bot.utils import now_tw
 
 SERVICES = ('model', 'scheduler')
+# 'model' 這個服務是本機的 Codex app-server；只有這個提供者在用它。
+CODEX_PROVIDER = 'codex_app_server'
+UNIDENTIFIED_REASON = '無法辨識：讀不到程序的命令列（權限不足或查詢失敗），不能確定是否在執行；不啟動也不重啟'
+# 這些狀態不算異常：healthy 之外，skipped 是設定上沒有使用的服務。
+_OK_STATUSES = {'healthy', 'skipped'}
+
+
+def configured_provider(root):
+    """現在 .env 設定的 LLM_PROVIDER；讀不到設定時回 None（呼叫端照舊檢查 Codex）。
+
+    看門狗每次執行都重新讀，所以改了 .env 下一輪就生效。只取提供者名稱，不輸出其他設定。
+    """
+    try:
+        from bot.config import Settings
+        return str(Settings(_env_file=str(Path(root) / '.env')).llm_provider)  # type: ignore[call-arg]
+    except Exception:
+        return None
+
+
+def skipped_model_state(prior, provider, now):
+    """提供者不是 Codex：不檢查、不重啟 Codex 服務，也不讓它影響整體狀態。重啟額度的紀錄保留。"""
+    state = {key: prior[key] for key in ('restart_history', 'cooldown_until', 'last_start_request') if key in prior}
+    state.update(checked_at_epoch=now, action='none', status='skipped', stale_checks=0,
+                 reason=f'未使用，略過（LLM_PROVIDER={provider}，不是 {CODEX_PROVIDER}）')
+    return state
 
 
 def epoch(value):
@@ -29,6 +54,10 @@ def decide(observation, prior, now):
     state['action'] = 'none'
     if observation.get('ambiguous') or observation.get('identity_error'):
         state.update(status='blocked', reason='process identity could not be established')
+        return state
+    if observation.get('unidentified') and not observation.get('alive'):
+        # 讀不到命令列（權限不足或查詢失敗）不等於程序不存在：不啟動、不重啟，也不動用重啟額度。
+        state.update(status='unidentified', reason=UNIDENTIFIED_REASON)
         return state
     if now < float(state.get('cooldown_until', 0)):
         state.update(status='cooldown', reason='recovery budget exhausted')
@@ -95,8 +124,10 @@ def run(root, *, observe_only=False):
                 atomic_json(path, result)
             return result
         observations = driver(root, 'inspect')
+        provider = configured_provider(root)
+        model_in_use = provider is None or provider == CODEX_PROVIDER
         model = observations.get('model', {})
-        if model.get('alive') and not model.get('identity_error'):
+        if model_in_use and model.get('alive') and not model.get('identity_error'):
             from bot.codex_app_server import CodexAppServerClient
             try:
                 health = CodexAppServerClient(url='ws://127.0.0.1:4500').health(timeout=8, full=False)
@@ -106,6 +137,9 @@ def run(root, *, observe_only=False):
         services = dict(previous.get('services', {}))
         events = []
         for name in SERVICES:
+            if name == 'model' and not model_in_use:
+                services[name] = skipped_model_state(previous.get('services', {}).get(name, {}), provider, time.time())
+                continue
             observation = observations.get(name, {})
             state = decide(observation, previous.get('services', {}).get(name, {}), time.time())
             state['observation'] = observation
@@ -122,8 +156,14 @@ def run(root, *, observe_only=False):
                 except Exception as exc:
                     state.update(status='blocked', error=str(exc), reason='recovery could not be confirmed')
                     events.append({'service': name, 'at': stamp, 'error': str(exc)})
-        result = {'checked_at': stamp, 'status': 'ok' if all(s['status'] == 'healthy' for s in services.values()) else 'degraded',
-                  'services': services, 'observe_only': observe_only}
+        statuses = {s['status'] for s in services.values()}
+        if statuses <= _OK_STATUSES:
+            overall = 'ok'
+        elif statuses <= _OK_STATUSES | {'unidentified'}:
+            overall = 'unidentified'    # 沒有確定的異常，只是有服務無法辨識
+        else:
+            overall = 'degraded'
+        result = {'checked_at': stamp, 'status': overall, 'services': services, 'observe_only': observe_only}
         if not observe_only:
             atomic_json(path, result)
             if events:

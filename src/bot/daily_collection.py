@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -298,8 +299,16 @@ def collect_balance_sheet(root):
     return collect_latest(root)
 
 
+def collect_revenue_refresh(root):
+    """月營收更正重抓：每月申報期限過後（12 日起）第一次執行時，重抓前兩個月的全市場月營收彙總檔，
+    覆寫資料庫裡被公司事後更正的舊月份。同一期做完就不再連線（標記檔 data/daily_research/revenue-refresh.json）。"""
+    from bot.financial_history import refresh_revenue_corrections
+    return refresh_revenue_corrections(root)
+
+
 # 一天收一次的步驟：成功後當天不再重收；失敗下一輪再試，不影響 complete。
-ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet")
+# revenue_refresh 實際上一個申報期只連線一次（自己有標記檔），放在這裡是共用「失敗下一輪再試」的寫法。
+ONCE_A_DAY = ("shareholding", "trading_alerts", "odd_lot", "balance_sheet", "revenue_refresh")
 
 
 def collect_daily_inputs(root, settings, *, force=False):
@@ -417,6 +426,16 @@ def write_daily_summary(root, state):
         lock.release()
 
 
+def _llm_usage_line(root, date):
+    """當天模型呼叫次數與 token 加總（直接讀資料庫，研究以外的模型工作也算在內）。"""
+    try:
+        from bot.llm_log import add_cost, format_usage, load_prices, usage_for_date
+        # 有設定價格才會多出「估計約 US$…」；沒設定時這一行和以前一樣只有 token。
+        return format_usage(add_cost(usage_for_date(root, date), load_prices(root)))
+    except Exception as exc:
+        return f"模型用量：讀取失敗（{type(exc).__name__}: {exc}）"
+
+
 def _write_daily_summary(root, state):
     date = state["date"]
     inputs = state.get("daily_inputs", {})
@@ -428,7 +447,16 @@ def _write_daily_summary(root, state):
              f"資料摘要：{state.get('completed', 0)} / {state.get('requested', 0)}；"
              f"排除 {len(state.get('excluded', []))}，待完成 {len(state.get('pending', []))}。",
              f"研究條件齊備：{state.get('research_completed', 0)} / {state.get('requested', 0)}；"
-             f"不同資料組：{state.get('unique_input_sets', 0)}。", "",
+             f"不同資料組：{state.get('unique_input_sets', 0)}。"]
+    capped = state.get("rejected_capped") or []
+    if capped:
+        lines.append(f"{len(capped)} 檔當天拒收已達上限（停到隔天或資料更新，不再送模型）："
+                     + "、".join(str(t) for t in capped[:20]) + ("…" if len(capped) > 20 else ""))
+    failed_capped = state.get("failed_capped") or []
+    if failed_capped:
+        lines.append(f"{len(failed_capped)} 檔當天失敗（拒答、截斷或執行例外）已達上限（停到隔天或資料更新，不再送模型）："
+                     + "、".join(str(t) for t in failed_capped[:20]) + ("…" if len(failed_capped) > 20 else ""))
+    lines += [_llm_usage_line(root, date), "",
              f"新聞：{news.get('status', 'pending')}；本次快取 {news.get('cached_count', 0)} 則，"
              f"今天發布 {news.get('today_count', 0)} 則。"]
     for item in news.get("headlines", []):
@@ -460,6 +488,14 @@ def _write_daily_summary(root, state):
     if exr:
         lines += ["", "除權息事件：" + (f"今年 {exr.get('stored_this_year', 0)} 筆，最後一筆 {exr.get('latest_ex_date')}"
                                     if exr.get("status") == "ok" else f"未完成，{exr.get('error', 'unknown')}")]
+    refresh = inputs.get("revenue_refresh") or {}
+    if refresh.get("status") == "failed" or (refresh.get("overwritten") and not refresh.get("skipped")):
+        months = "、".join(refresh.get("months") or [])
+        if refresh.get("status") == "failed":
+            lines += ["", f"月營收更正重抓（{months}）：未完成，{refresh.get('error', 'unknown')}"]
+        else:
+            lines += ["", f"月營收更正重抓（{months}）：覆寫 {refresh['overwritten']} 列被更正的舊月份"
+                          + ("：" + "；".join(refresh["sample"]) if refresh.get("sample") else "")]
     forward = read_json(Path(root) / "data/forward_tracking/latest.json")
     if forward.get("strategies"):
         lines += ["", f"前瞻追蹤（凍結參數，{forward.get('forward_start')}～{forward.get('as_of')}，"
@@ -534,20 +570,21 @@ def main(argv=None):
             # 工作成功不代表資料有更新；每輪都把各類資料的最新日期寫下來，摘要會引用。
             from bot.data_freshness import check_data_freshness
             atomic_json(root / 'data/freshness_status.json', check_data_freshness(root, settings=settings))
-        except Exception:
-            pass
+        except Exception as exc:
+            # 這三步失敗不影響收集結果，但要留下紀錄：否則新鮮度報告或追蹤悄悄停更也看不出來。
+            print(f'freshness check failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             # 凍結參數的前瞻追蹤：資料日有前進且名單涵蓋率足夠時才重算。
             from bot.forward_tracker import update as update_forward
             update_forward(root)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'forward tracker update failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         try:
             # ETF 關注名單：只讀已存的持股快照，重算很快，每輪都更新。
             from bot.etf_focus import update as update_etf_focus
             update_etf_focus(root)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'etf focus update failed: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
         state = read_json(root / 'data/daily_research' / result['date'] / 'status.json')
         state = state or {'date': result['date'], 'phase': 'awaiting_research', 'complete': False}
         write_daily_summary(root, {**state, 'daily_inputs': result})

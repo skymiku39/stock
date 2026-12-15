@@ -158,11 +158,11 @@ def members_by_date(panel: fr.Panel, eligible_fn) -> dict:
 def load_panel(root: Path, *, start: str = DEFAULT_START, end: str = "") -> tuple:
     """→ (Panel, 名單函式, 中繼資料)。"""
     from bot.smile_curve_backtest import load_ex_rights
-    from bot.stock_db import StockDB, default_db_path
+    from bot.swing_backtest import open_readonly_db
     from bot.swing_backtest import load_revenue
     end = end or dt.date.today().isoformat()
     calendar, bars, markers, volumes = read_cache(root, start, end)
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         events = load_ex_rights(db, sorted(bars))
         revenue = load_revenue(db, sorted(bars))

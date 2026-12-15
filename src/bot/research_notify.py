@@ -3,6 +3,7 @@
 只報進度與缺口，不含買賣建議。同一天的通知分三級：模型被擋（完全沒有新產出）、部分完成、全部完成；
 每一級一天最多送一次，而且只在比上一則「更好」時才送，所以重跑不會洗版。
 各頻道的結果寫在 data/daily_research/<日期>/notify.json；兩個頻道都沒送出時不記錄，下次再試。
+只有一個頻道失敗時，之後同一級的執行只對失敗的那個頻道補送，最多 MAX_RETRIES 次。
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from bot.utils import get_logger, now_tw
 
 RANK = {"blocked": 0, "partial": 1, "complete": 2}
 CHANNELS = ("telegram", "discord")
+MAX_RETRIES = 3  # 單一頻道失敗後最多補送幾次（每日研究一天會跑很多輪）
 _LABEL = {"blocked": "模型無法使用，今天還沒有研究產出", "partial": "部分完成", "complete": "全部完成"}
 
 
@@ -36,6 +38,14 @@ def summary_text(state: dict) -> str:
              f"排除 {len(state.get('excluded') or [])} 檔；待完成 {len(pending)} 檔。"]
     if pending and kind != "blocked":
         lines.append("待完成：" + "、".join(str(t) for t in pending[:8]) + ("…" if len(pending) > 8 else ""))
+    capped = state.get("rejected_capped") or []
+    if capped:
+        lines.append(f"其中 {len(capped)} 檔當天拒收已達上限，停到隔天：" + "、".join(str(t) for t in capped[:8])
+                     + ("…" if len(capped) > 8 else ""))
+    failed_capped = state.get("failed_capped") or []
+    if failed_capped:
+        lines.append(f"其中 {len(failed_capped)} 檔當天失敗（拒答、截斷或執行例外）已達上限，停到隔天："
+                     + "、".join(str(t) for t in failed_capped[:8]) + ("…" if len(failed_capped) > 8 else ""))
     if state.get("error"):
         lines.append("原因：" + str(state["error"])[:200])
     gaps = [name for name, ok in (("資料收集", state.get("collection_complete")),
@@ -44,6 +54,13 @@ def summary_text(state: dict) -> str:
             if ok is False]
     if gaps:
         lines.append("資料缺口：" + "、".join(gaps))
+    usage = state.get("llm_usage") if isinstance(state.get("llm_usage"), dict) else {}
+    if usage.get("estimated_cost_usd") is not None:
+        # 只有設定了價格才有這個欄位；沒設定時通知不提用量。
+        from bot.llm_log import format_cost
+        cost = format_cost(usage["estimated_cost_usd"])
+        if cost:
+            lines.append(f"模型用量：當天 {int(usage.get('calls') or 0)} 次呼叫，{cost}（實際帳單以供應商為準）。")
     lines.append("明細在儀表板與 data/daily_research/" + str(state.get("date", "")) + "/summary.txt。這是進度通知，不是買賣建議。")
     return "\n".join(lines)
 
@@ -61,8 +78,16 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
         if not state.get("date"):
             return None
         path = Path(root) / "data/daily_research" / str(state["date"]) / "notify.json"
-        if not should_send(read_json(path, {}), state):
-            return None
+        previous = read_json(path, {})
+        previous = previous if isinstance(previous, dict) else {}
+        earlier = previous.get("results") if isinstance(previous.get("results"), dict) else {}
+        retry: list = []
+        if not should_send(previous, state):
+            # 同一級已送過，但當時有頻道失敗：只對那些頻道補送
+            if previous.get("kind") == kind_of(state) and int(previous.get("retries") or 0) < MAX_RETRIES:
+                retry = [n for n in CHANNELS if earlier.get(n) == "failed"]
+            if not retry:
+                return None
         if telegram is None or discord is None:
             if settings is None:
                 from bot.config import Settings
@@ -76,6 +101,9 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
         text = summary_text(state)
         results = {}
         for name, channel in zip(CHANNELS, (telegram, discord)):
+            if retry and name not in retry:
+                results[name] = earlier.get(name, "skipped")
+                continue
             try:
                 if not getattr(channel, "enabled", False):
                     results[name] = "skipped"
@@ -85,6 +113,9 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 results[name] = "failed"
         record = {"date": state["date"], "kind": kind_of(state), "completed": int(state.get("completed") or 0),
                   "results": results, "sent_at": now_tw().isoformat()}
+        if retry:
+            record.update(sent_at=previous.get("sent_at", record["sent_at"]),
+                          retries=int(previous.get("retries") or 0) + 1, retried_at=now_tw().isoformat())
         failed = [n for n in CHANNELS if results[n] == "failed"]
         if failed:
             get_logger("research_notify", log_dir=Path(root) / "log").warning(

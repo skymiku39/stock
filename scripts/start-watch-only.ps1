@@ -1,4 +1,4 @@
-# 只看不買：啟動背景蒐集 + 儀表板（不會下單）
+﻿# 只看不買：啟動背景蒐集 + 儀表板（不會下單）
 # 用法: .\scripts\start-watch-only.ps1
 Set-Location $PSScriptRoot\..
 

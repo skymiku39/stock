@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import json
 import pkgutil
+import sys
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -572,18 +573,32 @@ def _memory_checks(root: Path) -> List[SystemCheck]:
     return checks
 
 
+_IMPORT_SWEEP_SCRIPTS = frozenset({"bot.smile_dashboard"})
+
+
 def _import_checks() -> List[SystemCheck]:
     import bot
 
     failures: List[Dict[str, str]] = []
     module_names: List[str] = []
     for module_info in pkgutil.walk_packages(bot.__path__, bot.__name__ + "."):
+        # import 就會執行的腳本不載入：__main__（python -m 的入口，會直接啟動程式，例如系統匣）
+        # 與 Streamlit 腳本（import 時就畫頁面、讀資料）。它們的入口由 --help 與各自的測試涵蓋。
+        if module_info.name.endswith(".__main__") or module_info.name in _IMPORT_SWEEP_SCRIPTS:
+            continue
         module_names.append(module_info.name)
-    for name in sorted(module_names):
-        try:
-            importlib.import_module(name)
-        except Exception as exc:  # noqa: BLE001 - report module boundary only
-            failures.append({"module": name, "error": f"{type(exc).__name__}: {exc}"})
+    # 有些模組是 import 時就解析命令列的腳本（例如 Streamlit 的 smile_dashboard）；
+    # 不清掉 argv 的話，它會把本指令的 --skip-audit、--imports 當成自己的參數而結束整個行程。
+    saved_argv = sys.argv
+    sys.argv = [saved_argv[0] if saved_argv else ""]
+    try:
+        for name in sorted(module_names):
+            try:
+                importlib.import_module(name)
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 - report module boundary only
+                failures.append({"module": name, "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        sys.argv = saved_argv
     if failures:
         return [SystemCheck(
             "bot 模組 import sweep",
@@ -605,8 +620,12 @@ def run_system_preflight(
     settings: Optional[Any] = None,
     check_imports: bool = False,
     check_audit: bool = True,
+    audit_progress: Optional[Any] = None,
 ) -> SystemPreflightReport:
-    """執行整合檢查；預設不碰網路、不呼叫 LLM、不寫入 DB。"""
+    """執行整合檢查；預設不碰網路、不呼叫 LLM、不寫入 DB。
+
+    audit_progress：完整資料稽核每個階段開始與結束時各收到一行文字；不給就不輸出。
+    """
     project_root = Path(root).resolve()
     if settings is None:
         settings = Settings(_env_file=str(project_root / ".env"))  # type: ignore[call-arg]
@@ -617,12 +636,16 @@ def run_system_preflight(
     if not check_audit:
         result.checks.append(SystemCheck(
             "本地資料稽核", "info",
-            "本次略過（--skip-audit）；完整稽核要逐檔核對 raw hash，正式資料約 5 分鐘",
+            "本次略過（--skip-audit）；完整稽核要逐檔核對 raw hash，正式資料空閒時數分鐘、"
+            "有其他行程寫入資料庫時可能到 40 分鐘",
             "需要時另跑 stock-data-audit",
         ))
     else:
         try:
-            audit = audit_project(project_root)
+            if audit_progress is None:  # 測試會把 audit_project 換成只收 root 的假函式
+                audit = audit_project(project_root)
+            else:
+                audit = audit_project(project_root, progress=audit_progress)
             result.checks.extend(_audit_checks(project_root, audit))
         except Exception as exc:  # noqa: BLE001 - the check must explain its boundary
             result.checks.append(SystemCheck(
@@ -674,3 +697,10 @@ __all__ = [
     "run_system_preflight",
     "report_to_dict",
 ]
+
+
+if __name__ == "__main__":
+    # 命令列入口在 bot.system_preflight_cli；直接執行這個模組時轉過去，不要沒有任何輸出就結束。
+    from bot.system_preflight_cli import main
+
+    raise SystemExit(main())

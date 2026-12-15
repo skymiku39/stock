@@ -3,12 +3,37 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
+import time
 from typing import Optional
 
 import requests
 
 from bot.utils import get_logger
+
+MAX_TEXT = 4096  # Telegram 單則訊息上限；超過會整則被拒絕（400 message is too long）
+MAX_RETRY_AFTER = 5.0  # 被限流時最多等幾秒重試一次；更久就放棄這則
+SERVER_ERROR_WAIT = 1.0  # 5xx 時等這麼久重試一次
+_TAG = re.compile(r"</?(?:b|i|u|s|pre|code)>", re.IGNORECASE)
+
+
+def to_plain_text(text: str) -> str:
+    """拿掉簡單的 HTML 標記並還原跳脫字元；HTML 解析失敗時改送這個。"""
+    plain = _TAG.sub("", str(text))
+    return plain.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def _retry_wait(resp) -> Optional[float]:
+    """這個回應值得重試時回傳要等的秒數，否則回 None。"""
+    status = getattr(resp, "status_code", 0) or 0
+    if status == 429:
+        try:
+            wait = float(resp.json()["parameters"]["retry_after"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return wait if 0 <= wait <= MAX_RETRY_AFTER else None
+    return SERVER_ERROR_WAIT if 500 <= status < 600 else None
 
 
 class TelegramNotifier:
@@ -21,10 +46,12 @@ class TelegramNotifier:
         bot_token: str = "",
         chat_id: str = "",
         logger: Optional[logging.Logger] = None,
+        sleep=time.sleep,
     ):
         self.bot_token = bot_token
         self.chat_id = chat_id
         self.logger = logger or get_logger("notifier")
+        self._sleep = sleep
         self._enabled = bool(bot_token and chat_id)
 
         if not self._enabled:
@@ -55,16 +82,41 @@ class TelegramNotifier:
         self._post({"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"})
 
     def _post(self, payload: dict) -> bool:
+        """送出一則；不拋例外。
+
+        過長的訊息先截到上限；HTML 解析失敗時改用純文字再送一次；
+        被限流（等待時間短）或伺服器錯誤時重試一次。
+        """
         url = self.SEND_URL.format(token=self.bot_token)
+        payload = dict(payload)
+        text = str(payload.get("text", ""))
+        if len(text) > MAX_TEXT:
+            self.logger.warning("Telegram 訊息過長（%d 字），已截到 %d 字", len(text), MAX_TEXT)
+            payload["text"] = text[: MAX_TEXT - 1] + "…"
+        retried = False
         try:
-            resp = requests.post(url, json=payload, timeout=10)
-            if not resp.ok:
+            for _ in range(3):  # 最多：原本一次＋改純文字一次＋重試一次
+                resp = requests.post(url, json=payload, timeout=10)
+                if resp.ok:
+                    return True
+                if (payload.get("parse_mode") and getattr(resp, "status_code", 0) == 400
+                        and "parse entities" in str(resp.text)):
+                    # 內容含未跳脫的 < 或 &（例如錯誤訊息）：改純文字，不要整則丟掉
+                    self.logger.warning("Telegram HTML 解析失敗，改用純文字重送")
+                    payload = {"chat_id": payload.get("chat_id"),
+                               "text": to_plain_text(payload["text"])}
+                    continue
+                wait = None if retried else _retry_wait(resp)
+                if wait is not None:
+                    retried = True
+                    self._sleep(wait)
+                    continue
                 self.logger.warning("Telegram 發送失敗: %s", resp.text)
                 return False
-            return True
-        except Exception:
-            # 例外訊息可能含 token 的 URL，不記內容
-            self.logger.warning("Telegram 發送例外")
+            return False
+        except Exception as exc:
+            # 例外訊息可能含 token 的 URL，不記內容，只記類別
+            self.logger.warning("Telegram 發送例外：%s", type(exc).__name__)
             return False
 
     # ------------------------------------------------------------------

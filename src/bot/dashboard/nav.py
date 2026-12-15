@@ -20,7 +20,7 @@ from bot.dashboard.common import (
 from bot.dashboard import pages as dash_pages
 from bot.dashboard.workspace import apply_theme, brand, page_updates
 from bot.dashboard.tasks import task_indicator, page_tasks
-from bot.dashboard.cache_helpers import cached_env_values, cached_llm_today_stats
+from bot.dashboard.cache_helpers import cached_env_values, cached_llm_today_cost, cached_llm_today_stats
 from bot.env_io import env_path, llm_provider_ready
 from bot.process_runner import get_runner, get_scheduler_runner
 from bot.prompt_registry import get_registry
@@ -304,7 +304,9 @@ def main_app() -> None:
             st.caption("LLM 已設定" if llm_provider_ready(env) else "LLM 尚未設定")
             try:
                 calls, tokens_in, tokens_out = cached_llm_today_stats(str(PROJECT_ROOT))
-                st.caption(f"今日 LLM：{calls} 次 · {tokens_in:,} → {tokens_out:,} tokens")
+                cost = cached_llm_today_cost(str(PROJECT_ROOT))  # 沒設定價格時是空字串
+                st.caption(f"今日 LLM：{calls} 次 · {tokens_in:,} → {tokens_out:,} tokens"
+                           + (f" · {cost}（實際帳單以供應商為準）" if cost else ""))
             except Exception:
                 st.caption("暫時無法讀取 LLM 統計")
         st.caption(f"{DASHBOARD_UI_BUILD} · 本次更新可從上方查看")

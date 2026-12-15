@@ -32,12 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from bot.config import Settings
+from bot.config import (
+    WATCH_SNAPSHOT_MIN_INTERVAL_MIN,
+    Settings,
+    effective_watch_snapshot_interval_min,
+)
 from bot.events import SchedulerJobCompleted, SchedulerStarted
 from bot.events.protocols import EventPublisher
 from bot.events.wiring import publish_if_bus
 from bot.job_process import run_with_deadline
-from bot.runtime_state import read_json, code_identity
+from bot.runtime_state import read_json, code_identity, git_head, loaded_bot_modules
 from bot.utils import get_logger, now_tw
 
 # 台股交易時段 (含盤前/盤後緩衝)，用於 market_hours_only 判斷。
@@ -163,9 +167,44 @@ class Scheduler:
         self.status_path = self.project_root / "data" / "scheduler_status.json"
         self._stop = threading.Event()
         self._status_lock = threading.RLock()
+        # 設定只在啟動時讀一次；.env 之後有沒有被改過要看得出來（見 _live_settings）。
+        self._started_epoch = time.time()
+        self._env_mtime_at_start = self._env_mtime()
+        self._env_mtime_seen = self._env_mtime_at_start
+        self._reloaded_settings: Optional[Settings] = None
         self.jobs: List[Job] = self._build_jobs()
         self._restore_job_state()
         self._monitor_runner = None  # 延遲建立，避免無謂 import
+
+    def _env_mtime(self) -> float:
+        try:
+            return (self.project_root / ".env").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _env_changed_since_start(self) -> bool:
+        return self._env_mtime() != self._env_mtime_at_start
+
+    def _live_settings(self):
+        """.env 在啟動後改過時回傳重新讀取的設定，否則回傳啟動時的設定。
+
+        只給「每次都該看現況」的判斷用（模型恢復探測）。工作清單、間隔、時間窗仍要重啟才生效；
+        狀態檔的 config.env_changed_since_start 與資料新鮮度檢查會標示出來。
+        """
+        if getattr(self, "_env_mtime_seen", None) is None:
+            return self.settings
+        mtime = self._env_mtime()
+        if mtime != self._env_mtime_seen:
+            self._env_mtime_seen = mtime
+            try:
+                self._reloaded_settings = type(self.settings)(  # type: ignore[call-arg]
+                    _env_file=str(self.project_root / ".env"))
+                self.logger.warning(
+                    ".env 在排程器啟動後有修改：模型恢復探測改用新設定；"
+                    "工作清單、間隔、時間窗、逾時與重試設定要重啟排程器才生效")
+            except Exception:
+                self.logger.warning(".env 修改後重新讀取失敗，沿用原本的設定", exc_info=True)
+        return self._reloaded_settings or self.settings
 
     def _restore_job_state(self) -> None:
         try:
@@ -185,6 +224,8 @@ class Scheduler:
 
     def _write_status(self, state: str, **kwargs) -> None:
         # Heartbeat and concurrent job completions must not lose each other's updates.
+        if getattr(self, "_status_readonly", False):
+            return
         with self._status_lock:
             self._write_status_unlocked(state, **kwargs)
 
@@ -219,6 +260,19 @@ class Scheduler:
                 "run_once": run_once if run_once is not None else previous.get("run_once", False),
                 "runtime": getattr(self, 'runtime_identity', previous.get('runtime', {})),
             }
+            if getattr(self, 'runtime_identity', None) is not None:
+                # 這個程序實際載入的 bot.* 模組（含之後才延遲載入的）與載入時的指紋：
+                # 新鮮度檢查用它判斷程式變更要不要重啟排程器，沒載入的模組變了不必重啟。
+                self._loaded_modules = loaded_bot_modules(
+                    self.project_root, getattr(self, '_loaded_modules', None))
+                payload["runtime"] = {**payload["runtime"], "loaded": self._loaded_modules}
+            if getattr(self, "_started_epoch", None) is not None:
+                payload["config"] = {
+                    "started_epoch": self._started_epoch,
+                    "started_at": dt.datetime.fromtimestamp(
+                        self._started_epoch, now_tw().tzinfo).isoformat(timespec="seconds"),
+                    "env_changed_since_start": self._env_changed_since_start(),
+                }
             if last_job is not None:
                 payload["last_job"] = last_job
                 payload["last_job_at"] = heartbeat
@@ -479,12 +533,23 @@ class Scheduler:
                 market_hours_only=False,
                 extra_args=["--root", str(self.project_root)],
             ))
-        if getattr(s, "scheduler_watch_snapshot_interval_min", 0) > 0:
+        snapshot_configured = getattr(s, "scheduler_watch_snapshot_interval_min", 0)
+        snapshot_interval = effective_watch_snapshot_interval_min(snapshot_configured)
+        if snapshot_interval > 0:
+            if snapshot_interval != snapshot_configured:
+                # 工作清單只在啟動時組一次，所以這行警告每次啟動只會出現一次。
+                # 資料新鮮度檢查借用這個函式組清單時沒有 logger，不重複警告。
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        "SCHEDULER_WATCH_SNAPSHOT_INTERVAL_MIN=%s 小於下限，改用 %d 分鐘"
+                        "（一次全市場掃描要 75～90 秒，間隔太短會變成不間斷地掃）",
+                        snapshot_configured, WATCH_SNAPSHOT_MIN_INTERVAL_MIN)
             jobs.append(Job(
                 name="watch_snapshot",
                 console_script="stock-watch-snapshot",
                 module="bot.watch_snapshot",
-                interval_min=s.scheduler_watch_snapshot_interval_min,
+                interval_min=snapshot_interval,
                 market_hours_only=True,
             ))
         smile_watch_config = Path(self.project_root) / "config" / "smile_watch.json"
@@ -565,7 +630,15 @@ class Scheduler:
                 return False
         if job.name == "research":
             from bot.model_recovery import refresh_blocked_model
-            recovered_at = refresh_blocked_model(self.project_root, self.settings)
+            # 用現在的 .env：拿啟動時的舊提供者去探測，會把新提供者的「被擋」紀錄蓋掉。
+            try:
+                recovered_at = refresh_blocked_model(self.project_root, self._live_settings())
+            except Exception as exc:  # 探測壞掉不能讓研究與排在後面的工作都停擺
+                recovered_at = 0.0
+                message = f"{type(exc).__name__}: {exc}"
+                if message != getattr(self, "_model_probe_error", ""):
+                    self._model_probe_error = message
+                    self.logger.warning("模型恢復探測失敗，照原本的重試時間繼續：%s", message)
             if recovered_at > job.last_run_epoch:
                 job.last_run_epoch = 0
                 job.next_retry_epoch = 0
@@ -653,6 +726,9 @@ class Scheduler:
         job_state = "failed"
         retryable = True
         next_retry = 0
+        # 子工作跑的是工作目錄上的程式；途中被切換分支會載入到不同版本的模組。
+        head_at_start = git_head(self.project_root)
+        code_note = ""
         def started(proc):
             from bot.job_process import process_created_at
             self._write_status('running', last_job=job.name, job_state='running', job_details={
@@ -669,19 +745,35 @@ class Scheduler:
                     on_start=started,
                 )
                 fp.write(f"\n# ---\n# exit_code: {rc}\n")
+                job_state = "succeeded" if rc == 0 else "failed"
+                if job.name in {'research', 'daily_inputs', 'collection'} and rc == 4:
+                    job_state, retryable = 'busy', False
+                    next_retry = time.time() + 60
+                    error = f"busy（exit_code=4）：{self._busy_reason(job)}"
+                elif job.name == 'collection' and rc == 3:
+                    job_state, retryable = 'partial', False
+                    error = "partial（exit_code=3）：當天的收集還沒全部完成，下一輪再補"
+                elif job.name == 'research' and rc == 3:
+                    state = read_json(self.project_root / 'data/daily_research' / now_tw().date().isoformat() / 'status.json')
+                    job_state = 'blocked' if state.get('outcome') == 'blocked' else 'partial'
+                    retryable = False
+                    next_retry = float(state.get('next_retry_epoch') or 0)
+                    detail = str(state.get('error') or '').strip()[:300]
+                    error = f"{job_state}（exit_code=3）" + (f"：{detail}" if detail else "")
+                if error:
+                    fp.write(f"# {error}\n")
+            if rc != 0 and not error:
+                tail = _log_tail(log_path)
+                error = f"exit_code={rc}" + (f"：{tail}" if tail else "")
+            head_at_end = git_head(self.project_root)
+            if head_at_start and head_at_end and head_at_start != head_at_end:
+                code_note = (f"執行途中工作目錄的程式版本改變（{head_at_start[:7]}→{head_at_end[:7]}），"
+                             "這一輪可能載入到混用的模組")
+                self.logger.warning("任務 %s：%s", job.name, code_note)
+                if rc != 0:
+                    error = f"{error}；{code_note}"
             level = self.logger.info if rc == 0 else self.logger.warning
-            level("■ 任務 %s 結束 (exit=%s)", job.name, rc)
-            job_state = "succeeded" if rc == 0 else "failed"
-            if job.name in {'research', 'daily_inputs', 'collection'} and rc == 4:
-                job_state, retryable = 'busy', False
-                next_retry = time.time() + 60
-            elif job.name == 'collection' and rc == 3:
-                job_state, retryable = 'partial', False
-            elif job.name == 'research' and rc == 3:
-                state = read_json(self.project_root / 'data/daily_research' / now_tw().date().isoformat() / 'status.json')
-                job_state = 'blocked' if state.get('outcome') == 'blocked' else 'partial'
-                retryable = False
-                next_retry = float(state.get('next_retry_epoch') or 0)
+            level("■ 任務 %s 結束 (exit=%s)%s", job.name, rc, f"：{error}" if error else "")
         except subprocess.TimeoutExpired:
             rc = 124
             job_state = "timed_out"
@@ -723,9 +815,22 @@ class Scheduler:
                 job_state=job_state,
                 job_exit_code=rc,
                 job_details={'retryable': retryable and rc != 0, 'next_retry_epoch': job.next_retry_epoch,
+                             'code_head': head_at_start, 'code_changed_during_run': bool(code_note),
                              'next_retry_at': dt.datetime.fromtimestamp(job.next_retry_epoch, now_tw().tzinfo).isoformat()},
             )
         return rc
+
+    def _busy_reason(self, job: Job) -> str:
+        """結束碼 4 的原因：子工作拿不到哪個鎖、排程器這邊看到誰正在跑。"""
+        if job.name == "daily_inputs":
+            lock = "data/.daily-inputs.lock（每日輸入收集）"
+        else:
+            lock = "data/daily_research/data/.scheduler.lock（每日研究與 --collect-only 共用）"
+        holders = [j.name for j in self.jobs
+                   if j is not job and j.name in {"research", "collection", "daily_inputs"} and j.is_running()]
+        who = (f"排程器正在執行 {'、'.join(holders)}" if holders
+               else "排程器沒有相關工作在跑，可能是手動或系統匣啟動的收集")
+        return f"拿不到鎖 {lock}；{who}；這次略過，60 秒後再試"
 
     def _dispatch(self, job: Job, now: dt.datetime) -> None:
         if not self._job_eligible(job, now, once=False):
@@ -852,13 +957,18 @@ class Scheduler:
         last_status_at = 0.0
         while not self._stop.is_set():
             now = now_tw()
-            try:
-                for job in self.jobs:
+            for job in self.jobs:
+                try:
                     self._dispatch(job, now)
+                except Exception as exc:  # 單一工作的判斷出錯，不能擋住排在後面的工作
+                    self.logger.exception("派送任務 %s 時發生例外，繼續其他任務", job.name)
+                    self._write_status("degraded", last_error=(
+                        f"scheduler tick 失敗（{job.name}）：{type(exc).__name__}: {exc}"))
+            try:
                 self._supervise_monitor(now)
-            except Exception:
+            except Exception as exc:
                 self.logger.exception("排程主迴圈發生例外，繼續執行")
-                self._write_status("degraded", last_error="scheduler tick 失敗")
+                self._write_status("degraded", last_error=f"scheduler tick 失敗：{type(exc).__name__}: {exc}")
             if time.time() - last_status_at >= 15:
                 self._write_status("running")
                 last_status_at = time.time()
@@ -876,6 +986,22 @@ def _is_data_window(now: dt.datetime) -> bool:
     return _is_weekday(now.date()) and _in_window(
         now.time(), _DATA_WINDOW_START, _DATA_WINDOW_END
     )
+
+
+def _log_tail(log_path: Path, limit: int = 300) -> str:
+    """工作日誌最後一行有內容的輸出（通常是例外訊息），寫進狀態檔當失敗原因。"""
+    try:
+        with open(log_path, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            fp.seek(max(0, fp.tell() - 8192))
+            lines = fp.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line[:limit]
+    return ""
 
 
 def _child_env(project_root: Optional[Path] = None) -> dict:
@@ -923,6 +1049,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             "已有另一個 scheduler 程序持有單例鎖，略過重複啟動。"
         )
         return 75
+    # dry-run 不佔單例鎖；但同一個 root 已有排程器在跑時不能改它的狀態檔：
+    # 那會把執行中的工作標成 interrupted、把 pid 換成自己的，看門狗會誤判排程器沒有心跳。
+    live_scheduler = False
+    if args.dry_run:
+        live_scheduler = not process_lock.acquire()
+        process_lock.release()
 
     try:
         publisher = get_or_create_bus(project_root=project_root)
@@ -932,6 +1064,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             dry_run=args.dry_run,
             publisher=publisher,
         )
+        if live_scheduler:
+            scheduler._status_readonly = True
+            scheduler.logger.info("已有排程器在執行；這次 dry-run 不寫 data/scheduler_status.json")
 
         def _shutdown(signum: int, frame: object) -> None:
             scheduler.logger.info("收到信號 %d，準備關閉 ...", signum)

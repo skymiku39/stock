@@ -120,3 +120,17 @@ def test_queue_refuses_relative_directory(tmp_path):
     with pytest.raises(RuntimeError):
         NotificationQueue(Path("C") / "skymiku" / "notifications").add("t", "b")
     assert NotificationQueue(tmp_path / "n").add("t", "b").exists()
+
+
+def test_flush_treats_timestamp_without_timezone_as_invalid(tmp_path):
+    """ts 沒帶時區時不能讓 flush 丟例外：那一則記成 invalid，後面的照常顯示。"""
+    queue = NotificationQueue(tmp_path)
+    queue.pending_dir.mkdir(parents=True)
+    (queue.pending_dir / "0-naive.json").write_text(
+        json.dumps({"ts": "2026-11-20T09:59:00", "title": "沒有時區", "body": ""}), encoding="utf-8")
+    queue.add("正常的", "", NOW)
+    shown = []
+    counts = queue.flush(lambda t, b: shown.append(t), now=NOW)
+    assert shown == ["正常的"]
+    assert counts == {"shown": 1, "expired": 0, "failed": 0, "invalid": 1}
+    assert queue.pending() == []

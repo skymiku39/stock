@@ -31,6 +31,7 @@ from shioaji.constant import Action, OrderState, OrderType, StockPriceType
 from bot.events import (
     BotStarted,
     ClosureCompleted,
+    NotifyRequested,
     RiskEntryBlocked,
     TickReceived,
     TradeBuyFilled,
@@ -68,6 +69,12 @@ if TYPE_CHECKING:
     from bot.broker import SjBroker
     from bot.config import Settings
     from bot.market_source import TwsePublicMarketSource
+
+
+# 逾時委託的取消請求送出失敗時的重試：最多幾次、兩次之間至少隔幾秒
+# （委託狀態每 3 秒輪詢一次，不隔開會連發）。成功送出後不重送。
+ORDER_CANCEL_MAX_ATTEMPTS = 3
+ORDER_CANCEL_RETRY_SECONDS = 15.0
 
 
 @dataclass
@@ -988,19 +995,55 @@ class BaseStrategy(ABC):
             meta = self._order_meta.get(key)
             if meta is None or meta.get("cancel_requested"):
                 return
-            elapsed = time.monotonic() - meta.get("submitted_at", time.monotonic())
+            now = time.monotonic()
+            elapsed = now - meta.get("submitted_at", now)
             if elapsed < timeout:
                 return
-            meta["cancel_requested"] = True
+            # 取消請求成功送出後只送一次；只有送出失敗（broker 回 None 或丟例外）才重試，
+            # 每次至少間隔 ORDER_CANCEL_RETRY_SECONDS，最多 ORDER_CANCEL_MAX_ATTEMPTS 次。
+            attempts = int(meta.get("cancel_attempts", 0))
+            if attempts >= ORDER_CANCEL_MAX_ATTEMPTS:
+                return
+            last_attempt = meta.get("cancel_attempt_at")
+            if last_attempt is not None and now - last_attempt < ORDER_CANCEL_RETRY_SECONDS:
+                return
+            attempts += 1
+            meta["cancel_attempts"] = attempts
+            meta["cancel_attempt_at"] = now
             self.logger.warning(
-                "委託逾時取消: %s %s 已成交/委託=%s/%s 已等待 %.0f 秒",
-                symbol, action, meta.get("filled_quantity", 0),
-                meta.get("quantity", 0), elapsed,
+                "委託逾時取消（第 %d/%d 次）: %s %s 已成交/委託=%s/%s 已等待 %.0f 秒",
+                attempts, ORDER_CANCEL_MAX_ATTEMPTS, symbol, action,
+                meta.get("filled_quantity", 0), meta.get("quantity", 0), elapsed,
             )
             try:
-                self.broker.cancel_order(trade)
+                sent = self.broker.cancel_order(trade) is not None
             except Exception:
                 self.logger.exception("逾時取消委託失敗: %s %s", symbol, action)
+                sent = False
+            if sent:
+                meta["cancel_requested"] = True
+                return
+            if attempts < ORDER_CANCEL_MAX_ATTEMPTS:
+                self.logger.warning(
+                    "逾時取消委託未送出: %s %s，%.0f 秒後重試",
+                    symbol, action, ORDER_CANCEL_RETRY_SECONDS,
+                )
+                return
+            # 不拉 Kill Switch：那只擋進場，幫不上忙；這裡要的是有人去券商端處理這張委託。
+            self.logger.error(
+                "逾時取消委託連續 %d 次失敗，不再重試: %s %s。"
+                "這張委託還掛著，該檔今天不會再送買單或賣單，請到券商端手動取消",
+                attempts, symbol, action,
+            )
+        publish_if_bus(
+            self._publisher,
+            NotifyRequested(
+                text=(
+                    f"⚠️ 逾時取消委託連續 {ORDER_CANCEL_MAX_ATTEMPTS} 次失敗 {symbol} {action}："
+                    "委託還掛著，該檔今天不會再送買單或賣單（含停損），請到券商端手動取消"
+                ),
+            ),
+        )
 
     def _refresh_order_state(self, trade):
         with self._submission_lock:

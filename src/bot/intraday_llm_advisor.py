@@ -225,6 +225,13 @@ class IntradayLlmAdvisor:
                 float(self.risk.state.realized_pnl_twd) if self.risk else 0.0
             ),
         }
+        if info.get("truncated"):
+            # 這份檢視是純文字，截斷了仍會存檔；在內文與 payload 都標示，讀的人才知道後半段不見了。
+            from bot.llm_analyzer import TRUNCATED_WARNING
+            self.logger.warning("intraday_live_review：%s", TRUNCATED_WARNING)
+            raw = raw.rstrip() + f"\n\n> ⚠️ {TRUNCATED_WARNING}\n"
+            payload["truncated"] = True
+            payload["warnings"] = [TRUNCATED_WARNING]
         save_live_review(
             root=self.project_root,
             report_date=today,

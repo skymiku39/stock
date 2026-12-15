@@ -179,6 +179,13 @@ MOPS_FILE_DOWNLOAD_PATH = "/server-java/FileDownLoad"
 MOPS_FILE_DOWNLOAD_DIR = "/home/html/nas/STR/"
 
 
+class ConferenceFetchError(RuntimeError):
+    """法說會行事曆這次沒有抓到可信的結果（連線失敗、非 200、被擋、或解析不出任何一筆）。"""
+
+
+MOPS_CONF_EMPTY_MARKER = "查無資料"     # 該月確實沒有法說會時，MOPS 回的頁面只有這一句
+
+
 def fetch_conference_schedule(
     year_roc: int,
     month: int,
@@ -186,12 +193,16 @@ def fetch_conference_schedule(
     session: Optional[requests.Session] = None,
     *,
     root: Optional[Path] = None,
+    strict: bool = False,
 ) -> List[ConferenceEntry]:
     """抓 MOPS 法說會行事曆 (民國年 + 月)。
 
     Args:
         year_roc: 民國年，例如 2026 西元 → 115
         month: 月份 1-12
+        strict: False（預設）維持原行為，任何失敗都回空清單。True 時失敗會丟 ConferenceFetchError，
+            只有「HTTP 200、沒有被擋、而且頁面寫明查無資料」才回空清單——呼叫端才分得出
+            「沒抓到」和「這個月沒有法說會」。
     """
     log = logger or get_logger("mops")
     sess = session or _new_session()
@@ -226,10 +237,22 @@ def fetch_conference_schedule(
                 "MOPS 法說會行事曆被安全性阻擋 (%s)；可設定 MOPS_HOST 覆寫主機",
                 MOPS_CONF_URL,
             )
+            if strict:
+                raise ConferenceFetchError("MOPS 安全性阻擋頁")
             return []
-        return _parse_conference_html(resp.text, year_roc, month, log)
-    except Exception:
+        status = getattr(resp, "status_code", 200)
+        if strict and isinstance(status, int) and status != 200:
+            raise ConferenceFetchError(f"HTTP {status}")
+        entries = _parse_conference_html(resp.text, year_roc, month, log)
+        if strict and not entries and MOPS_CONF_EMPTY_MARKER not in resp.text:
+            raise ConferenceFetchError("回應不是「查無資料」，但解析不出任何一筆")
+        return entries
+    except ConferenceFetchError:
+        raise
+    except Exception as exc:
         log.exception("MOPS 法說會行事曆抓取失敗")
+        if strict:
+            raise ConferenceFetchError(f"{type(exc).__name__}: {exc}") from exc
         return []
 
 
@@ -450,7 +473,9 @@ def _parse_conference_html(
         if not date_str:
             continue
         try:
-            parts = date_str.split("/")
+            # 多日的場次寫成「116/01/04 至 116/01/05」：取開始日（原本整列被丟掉，
+            # 2027-01 唯一一場因此變成 0 筆）。
+            parts = re.match(r"(\d{2,4})/(\d{1,2})/(\d{1,2})", date_str).groups()
             if len(parts) != 3:
                 continue
             y = int(parts[0])

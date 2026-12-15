@@ -1,5 +1,5 @@
 id: verified_research_batch
-version: "1.5"
+version: "1.6"
 description: 僅依可重放官方原始資料進行批次個股研究
 max_output_tokens: 12000
 temperature: 0.1
@@ -31,4 +31,5 @@ template: |
   summary 必須以 observations 支持，不得添加未提供的數值、事件或產業背景。
   回傳且只回傳 JSON：{{"reports":[{{"ticker":"代碼","summary":"研究摘要",
   "limitations":["資料限制"],"observations":[{{"evidence_id":"id","field":"欄位","value":"原值"}}]}}]}}
+  回覆的第一個字元必須是 {{，最後一個字元必須是 }}；不要用 ``` 或 ```json 包住，前後不要加任何說明文字。
   輸入：{inputs_json}

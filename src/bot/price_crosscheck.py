@@ -84,14 +84,20 @@ def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict]
         ("tpex", TPEX_URL.format(y=day.year, m=day.month, d=day.day), parse_tpex_quotes),
     ):
         path = cache / f"{market}-{day.isoformat()}.json"
+        payload = None
         if path.exists():
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        else:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # 寫到一半中斷的快取讀不出來：當成沒有，重新下載後覆寫；否則那一天永遠核對不了。
+                payload = None
+        cached = payload is not None
+        if not cached:
             payload = fetcher(url)
         parsed = parser(payload)
         if len(parsed) < MIN_QUOTES:
             raise ValueError(f"{market} 全市場行情只有 {len(parsed)} 檔，可能尚未公布")
-        if not path.exists() and final:
+        if not cached and final:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         quotes.update(parsed)

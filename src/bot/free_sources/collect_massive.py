@@ -60,8 +60,8 @@ def collect_massive(
     dry_run: bool = False,
 ) -> dict:
     if settings is None:
-        from bot.config import Settings
-        settings = Settings()
+        from bot.free_sources.base import load_settings
+        settings = load_settings(root)
     key = (getattr(settings, "massive_api_key", "") or "").strip()
     now = now or dt.datetime.now(TAIPEI)
     date = now.astimezone(TAIPEI).date().isoformat()

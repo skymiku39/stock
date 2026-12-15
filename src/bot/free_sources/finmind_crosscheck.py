@@ -44,7 +44,11 @@ MATCH, MISMATCH, DB_MISSING, SOURCE_MISSING = "match", "mismatch", "db_missing",
 # 不可比：累計 EPS 不一致但營收、營益率都一致（推測股數變動）；不適用：金融業資料庫刻意不存營收（見文件）。
 # 兩者都不算不一致、也不算缺資料。
 NOT_COMPARABLE, NOT_APPLICABLE = "not_comparable", "not_applicable"
-STATUSES = (MATCH, MISMATCH, DB_MISSING, SOURCE_MISSING, NOT_COMPARABLE, NOT_APPLICABLE)
+# 尚未到期：資料庫沒有那個月的營收，但申報期限（次月 10 日）加緩衝還沒過（規則與新鮮度檢查共用：
+# data_freshness.latest_due_revenue_month）。FinMind 會先有提早申報的公司，這不是資料庫缺資料。
+NOT_YET_DUE = "not_yet_due"
+STATUSES = (MATCH, MISMATCH, DB_MISSING, SOURCE_MISSING, NOT_COMPARABLE, NOT_APPLICABLE, NOT_YET_DUE)
+NOT_YET_DUE_NOTE = "申報期限（次月 10 日）加緩衝還沒過，資料庫還沒有不算缺資料"
 SHARE_CHANGE_NOTE = "營收與營業利益一致，EPS 差異推測為股數變動"
 FINANCIAL_INDUSTRY_KEYWORDS = ("金融", "保險")   # stock_info.industry，例：金融保險業（company_info 產業別 17）
 
@@ -97,8 +101,13 @@ def _item(kind: str, symbol: str, period: str, field: str, db: Optional[float],
             "unit": unit, "status": status}
 
 
-def compare_revenue(symbol: str, rows: List[dict], db_rows: Dict[str, float]) -> List[dict]:
-    """FinMind 月營收（元）對資料庫 monthly_revenue（千元）；取 FinMind 最新 MONTHS 個月。"""
+def compare_revenue(symbol: str, rows: List[dict], db_rows: Dict[str, float],
+                    due_through: Optional[str] = None) -> List[dict]:
+    """FinMind 月營收（元）對資料庫 monthly_revenue（千元）；取 FinMind 最新 MONTHS 個月。
+
+    due_through：申報期限已過的最新月份（YYYY-MM）。比它新的月份資料庫沒有時標 not_yet_due，不算 db_missing；
+    資料庫有值就照常比。沒給（None）時維持原行為。
+    """
     by_month: Dict[str, float] = {}
     for r in rows:
         try:
@@ -111,8 +120,11 @@ def compare_revenue(symbol: str, rows: List[dict], db_rows: Dict[str, float]) ->
     out = []
     for ym in sorted(by_month, reverse=True)[:MONTHS]:
         fm = by_month[ym] / 1000.0   # 元 -> 千元
-        out.append(_item("monthly_revenue", symbol, ym, "revenue", db_rows.get(ym), fm,
-                         0.0, "千元", REVENUE_REL_TOL))
+        item = _item("monthly_revenue", symbol, ym, "revenue", db_rows.get(ym), fm,
+                     0.0, "千元", REVENUE_REL_TOL)
+        if item["status"] == DB_MISSING and due_through and ym > due_through:
+            item.update(status=NOT_YET_DUE, note=NOT_YET_DUE_NOTE)
+        out.append(item)
     return out
 
 
@@ -302,6 +314,8 @@ def run_crosscheck(
     path = report_path(root, today)
     start_rev = (today.replace(day=1) - dt.timedelta(days=MONTHS * 31 + 31)).replace(day=1)
     start_stmt = dt.date(today.year - 2, 1, 1)
+    from bot.data_freshness import latest_due_revenue_month
+    due_through = latest_due_revenue_month(today)
     batched = symbols is None
     limit = int(max_requests if max_requests is not None
                 else _setting(settings, "finmind_crosscheck_max_requests", DEFAULT_MAX_REQUESTS))
@@ -365,7 +379,8 @@ def run_crosscheck(
             industry = _db_rows(con, "SELECT industry FROM stock_info WHERE symbol=?", (sym,))
             financial = is_financial(industry[0][0] if industry else "")
             plan_steps = (
-                ("revenue", REVENUE_DATASET, start_rev, lambda rows: compare_revenue(sym, rows, db_rev)),
+                ("revenue", REVENUE_DATASET, start_rev,
+                 lambda rows: compare_revenue(sym, rows, db_rev, due_through)),
                 ("statements", STATEMENT_DATASET, start_stmt,
                  lambda rows: compare_statements(sym, rows, db_q, financial)),
             )
@@ -426,6 +441,8 @@ def run_crosscheck(
         "summary": counts,
         "inconsistent": counts[MISMATCH] > 0,
         "has_db_missing": counts[DB_MISSING] > 0,
+        "not_yet_due": counts[NOT_YET_DUE],          # 尚未到申報期限的月營收筆數（不算缺資料）
+        "revenue_due_through": due_through,
         "errors": errors,
         "batch": batch,
         "outstanding": outstanding,

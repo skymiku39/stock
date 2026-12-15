@@ -173,10 +173,10 @@ def universe_symbols(root: Path, universe: str) -> list:
 
 
 def load_panel(root: Path, *, universe: str = "backtest", start: str = TRAIN[0], end: str = "") -> Panel:
-    from bot.stock_db import StockDB, default_db_path
+    from bot.swing_backtest import open_readonly_db
     from bot.swing_backtest import load_histories, load_revenue
     symbols = universe_symbols(root, universe)
-    db = StockDB.open(path=default_db_path(root))
+    db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:
         histories, events = load_histories(db, symbols, start=start, end=end)
         revenue = load_revenue(db, symbols)

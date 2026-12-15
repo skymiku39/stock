@@ -36,6 +36,8 @@ from bot.utils import TW_TZ, get_logger, mk_folder, now_tw
 
 
 CNYES_TW_STOCK = "https://api.cnyes.com/media/api/v1/newslist/category/tw_stock"
+CNYES_PAGE_ATTEMPTS = 2            # 每頁最多嘗試幾次（逾時、5xx 才重試）
+CNYES_RETRY_DELAY_SECONDS = 2.0
 CNYES_TW_HEADLINE = "https://api.cnyes.com/media/api/v1/newslist/category/headline"
 
 REQ_HEADERS = {
@@ -147,18 +149,31 @@ def fetch_cnyes(
     per_page = min(50, limit)
     pages = (limit + per_page - 1) // per_page
     for p in range(1, pages + 1):
-        try:
-            resp = requests.get(
-                CNYES_TW_STOCK,
-                params={"limit": per_page, "page": p},
-                headers=REQ_HEADERS, timeout=timeout,
-            )
-            if resp.status_code != 200:
-                log.warning("cnyes p%d HTTP %d", p, resp.status_code)
+        data = None
+        # 逾時與 5xx 幾乎每天都有，多半下一次就好：同一頁重試一次；仍失敗就留給下一輪收集。
+        for attempt in range(CNYES_PAGE_ATTEMPTS):
+            if attempt:
+                time.sleep(CNYES_RETRY_DELAY_SECONDS)
+            try:
+                resp = requests.get(
+                    CNYES_TW_STOCK,
+                    params={"limit": per_page, "page": p},
+                    headers=REQ_HEADERS, timeout=timeout,
+                )
+                if resp.status_code != 200:
+                    log.warning("cnyes p%d HTTP %d", p, resp.status_code)
+                    if resp.status_code >= 500:
+                        continue
+                    break
+                data = resp.json().get("items", {}).get("data") or []
                 break
-            data = resp.json().get("items", {}).get("data") or []
-        except Exception:
-            log.exception("cnyes p%d 失敗", p)
+            except requests.RequestException as exc:
+                # 連線層的錯誤是預期內的降級，一行就夠，不印 traceback。
+                log.warning("cnyes p%d 失敗：%s: %s", p, type(exc).__name__, str(exc)[:200])
+            except Exception:
+                log.exception("cnyes p%d 失敗", p)
+                break
+        if data is None:
             break
         for d in data:
             item = _parse_cnyes_item(d)

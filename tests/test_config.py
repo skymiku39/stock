@@ -45,6 +45,43 @@ class TestRunModeDefaults:
             )
 
 
+class TestSafetyGateSettings:
+    """擋住真實下單的設定：缺漏時要落在「擋下」的預設值，寫錯時要直接報錯而不是猜一個值。"""
+
+    NAMES = ("RUN_MODE", "SIMULATION", "DAY_TRADING_ARCHIVED", "DAY_TRADING_UNFREEZE")
+
+    def _clear(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in self.NAMES:
+            monkeypatch.delenv(name, raising=False)
+
+    def test_missing_env_file_falls_back_to_blocked_defaults(self, tmp_path, monkeypatch) -> None:
+        self._clear(monkeypatch)
+        s = Settings(_env_file=str(tmp_path / "missing.env"))  # type: ignore[call-arg]
+        assert (s.run_mode, s.simulation, s.day_trading_archived, s.day_trading_unfreeze) == (
+            "watch", True, True, False)
+
+    def test_env_file_without_gate_keys_falls_back_to_blocked_defaults(self, tmp_path, monkeypatch) -> None:
+        self._clear(monkeypatch)
+        env = tmp_path / ".env"
+        env.write_text("SYMBOLS=2330\n", encoding="utf-8")
+        s = Settings(_env_file=str(env))  # type: ignore[call-arg]
+        assert (s.run_mode, s.simulation, s.day_trading_archived, s.day_trading_unfreeze) == (
+            "watch", True, True, False)
+
+    @pytest.mark.parametrize("line", [
+        "SIMULATION=", "SIMULATION=maybe", "RUN_MODE=live", "RUN_MODE=", "RUN_MODE=TRADE",
+        "DAY_TRADING_UNFREEZE=", "DAY_TRADING_UNFREEZE=sure", "DAY_TRADING_ARCHIVED=maybe",
+    ])
+    def test_malformed_gate_value_raises_instead_of_guessing(self, tmp_path, monkeypatch, line) -> None:
+        from pydantic import ValidationError
+
+        self._clear(monkeypatch)
+        env = tmp_path / ".env"
+        env.write_text(line + "\n", encoding="utf-8")
+        with pytest.raises(ValidationError):
+            Settings(_env_file=str(env))  # type: ignore[call-arg]
+
+
 class TestReportSettings:
     def test_poll_seconds_default(self) -> None:
         s = Settings(run_mode="report", symbols=["2330"], _env_file=None)  # type: ignore[call-arg]

@@ -133,3 +133,19 @@ def test_fetch_trend_skips_failures():
     assert list(out) == ["OK"]
     assert [p["close"] for p in out["OK"]] == [25.0, 26.0, 27.0, 28.0, 29.0]
     assert out["OK"][-1]["date"] == "2026-11-30"
+
+
+def test_summary_points_with_long_links_spill_into_more_fields_instead_of_being_dropped():
+    """五個重點各帶三個長連結會超過單一欄位上限；要接著開欄位，不能只剩前兩個重點。"""
+    urls = ["https://finnhub.io/api/news?id=" + "a" * 90 + str(n) for n in range(3)]
+    summary = {"status": "ok", "headline": "h", "outlook": "o",
+               "points": [{"text": f"重點{i}" + "字" * 60, "impact": "利多", "tw": ["2330"], "urls": urls}
+                          for i in range(1, 6)]}
+    brief = _brief(summary=summary, warnings=[])
+    for embed in (rich.build_embed(brief), rich.summary_followup_embed(brief)):
+        fields = [f for f in embed["fields"] if "模型整理的重點" in f["name"]]
+        assert len(fields) > 1 and fields[1]["name"].endswith("（續）")
+        joined = "\n".join(f["value"] for f in fields)
+        assert all(f"重點{i}" in joined for i in range(1, 6))
+        assert all(len(f["value"]) <= rich.FIELD_LIMIT for f in fields)
+        assert joined.count("[來源3](") == 5          # 連結沒有被切一半或丟掉

@@ -268,3 +268,61 @@ def test_load_global_tech_events_from_cache(tmp_path: Path) -> None:
     assert events[0].title == "WWDC 2026 Keynote"
     assert "2317" in events[0].tickers
     assert CATEGORY_LABELS["global_tech"] == "全球科技"
+
+
+class _NoNetwork:
+    """任何連線都算錯：cache_only 的路徑不得碰到它。"""
+
+    def get(self, *_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("cache_only 不得連網")
+
+
+def _write_dividend_cache(root: Path, name: str, rows: List[Dict[str, Any]], fetched_at: str) -> Path:
+    path = root / "data" / "calendar" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"fetched_at": fetched_at, "entries": rows}, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_cache_only_reads_local_dividend_cache_and_never_connects(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    import bot.market_calendar as mc
+
+    monkeypatch.setattr(mc.requests, "Session", _NoNetwork)
+    june = (dt.date(2026, 6, 1), dt.date(2026, 6, 30))
+    # 沒有快取：空的，不連網
+    assert fetch_ex_dividend_events(*june, root=tmp_path, cache_only=True) == []
+    assert mc.build_market_calendar(*june, root=tmp_path, include_conferences=False, include_exhibitions=False,
+                                    include_global_tech=False, cache_only=True) == []
+    # 快取很舊（超過 6 小時的有效期）：照樣用，不連網
+    path = _write_dividend_cache(tmp_path, mc.TWSE_EX_DIVIDEND_CACHE, [
+        {"Date": "1150618", "Code": "2330", "Name": "台積電", "Exdividend": "息", "CashDividend": "16"}],
+        "2026-06-01T08:00:00+08:00")
+    old = path.stat().st_mtime - 3 * 86400
+    os.utime(path, (old, old))
+    events = mc.build_market_calendar(*june, root=tmp_path, include_conferences=False, include_exhibitions=False,
+                                      include_global_tech=False, cache_only=True)
+    assert [e.ticker for e in events] == ["2330"]
+
+
+def test_calendar_source_status_reports_last_update_per_source(tmp_path: Path) -> None:
+    import bot.market_calendar as mc
+
+    by_source = lambda: {row["source"]: row for row in mc.calendar_source_status(tmp_path)}  # noqa: E731
+    empty = by_source()
+    assert set(empty) == {"法說會（MOPS）", "除權息（TWSE 上市）", "除權息（TPEx 上櫃）", "全球科技事件", "國際展覽"}
+    assert all(row["updated_at"] == "" for row in empty.values())           # 沒有快取＝尚未取得
+    assert not (tmp_path / "data" / "calendar").exists()                    # 只讀，不會順手建檔
+
+    _write_dividend_cache(tmp_path, mc.TWSE_EX_DIVIDEND_CACHE, [], "2026-12-10T08:05:00+08:00")
+    (tmp_path / "data" / "calendar" / "calendar_state.json").write_text(json.dumps({
+        "last_full_refresh_at": "2026-12-09T07:30:00+08:00", "last_attempt_at": "2026-12-11T07:30:00+08:00",
+        "last_failed_months": ["2027-01"], "global_events": {"last_refresh_at": "2026-12-11T06:00:00+08:00"},
+    }), encoding="utf-8")
+    got = by_source()
+    assert got["除權息（TWSE 上市）"]["updated_at"] == "2026-12-10 08:05:00"
+    assert got["除權息（TPEx 上櫃）"]["updated_at"] == ""
+    assert got["法說會（MOPS）"]["updated_at"] == "2026-12-09 07:30:00"
+    assert "2027-01" in got["法說會（MOPS）"]["note"] and "2026-12-11 07:30:00" in got["法說會（MOPS）"]["note"]
+    assert got["全球科技事件"]["updated_at"] == "2026-12-11 06:00:00"

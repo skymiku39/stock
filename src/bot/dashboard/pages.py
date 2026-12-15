@@ -366,6 +366,82 @@ def release_all_kill_switches(live_guard: Any, sim_guard: Any) -> None:
     sim_guard.release_kill_switch()
 
 
+_RISK_CENTER_CHECK_KEY = "risk_center_position_check"
+
+
+def _run_position_safety_check(settings: Any) -> Dict[str, Any]:
+    """登入券商查一次庫存（唯讀），重疊稽核與對帳共用同一份快照。"""
+    from bot.position_safety import (  # noqa: E402
+        audit_manual_overlap,
+        reconcile_broker_vs_bot_records,
+    )
+
+    result: Dict[str, Any] = {
+        "checked_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "symbol_count": len(settings.symbols),
+        "error": "",
+        "overlap": [],
+        "reconcile": [],
+    }
+    try:
+        broker_snapshot = fetch_broker_positions(settings)
+        fetch_error = str(getattr(broker_snapshot, "error", "") or "")
+        if fetch_error:
+            # 兩個檢查遇到讀取失敗的快照都會回傳空清單，不能當成「沒有問題」。
+            result["error"] = fetch_error
+            return result
+        result["overlap"] = [
+            i.message for i in audit_manual_overlap(
+                settings, project_root=PROJECT_ROOT, broker_snapshot=broker_snapshot,
+            )
+        ]
+        result["reconcile"] = [
+            i.message for i in reconcile_broker_vs_bot_records(
+                settings, project_root=PROJECT_ROOT, broker_snapshot=broker_snapshot,
+            )
+        ]
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def _render_position_safety_check(settings: Any) -> None:
+    """持倉安全快檢：按按鈕才登入券商，結果留在 session_state。"""
+    with st.container(border=True):
+        st.markdown("#### 🔍 持倉安全快檢（監控標的 vs 券商庫存）")
+        result = st.session_state.get(_RISK_CENTER_CHECK_KEY)
+        label = "重新查詢" if result else "向券商查詢庫存並對帳"
+        if st.button(label, key="risk_center_position_check_run"):
+            with st.spinner("登入券商讀取庫存（唯讀，不送出任何委託）…"):
+                result = _run_position_safety_check(settings)
+            st.session_state[_RISK_CENTER_CHECK_KEY] = result
+
+        if not result:
+            st.info(
+                "尚未查詢。這項檢查要登入券商讀取庫存（唯讀，不下單），"
+                "所以不會在開啟或重新整理頁面時自動執行；需要時再按上方按鈕。"
+            )
+            return
+
+        st.caption(f"上次查詢時間：{result['checked_at']}（重新整理頁面不會重新登入券商）")
+        if result["error"]:
+            st.error(f"持倉安全快檢失敗，沒有取得券商庫存：{result['error']}")
+        elif not result["overlap"] and not result["reconcile"]:
+            st.success(
+                f"監控 {result['symbol_count']} 檔：無手動持股重疊、對帳一致。"
+                "（與 preflight / bot 啟動檢查相同邏輯）"
+            )
+        else:
+            for message in result["overlap"]:
+                st.error(message)
+            for message in result["reconcile"]:
+                st.warning(message)
+            st.caption(
+                "有混倉風險時請調整 SYMBOLS 或設 MANUAL_HOLD_SYMBOLS；"
+                "bot 啟動時會自動拉 Kill Switch。"
+            )
+
+
 def page_risk_center() -> None:
     st.title("風控中心 (Risk Center)")
     st.caption("看一眼今天的資金/部位/虧損狀態，必要時拉下「緊急 Kill Switch」立刻關掉所有新進場。")
@@ -405,33 +481,7 @@ def page_risk_center() -> None:
 
     # ============ 持倉安全（混倉警示）============
     if settings.api_key and settings.symbols:
-        from bot.position_safety import (  # noqa: E402
-            audit_manual_overlap,
-            reconcile_broker_vs_bot_records,
-        )
-
-        with st.expander("🔍 持倉安全快檢（監控標的 vs 券商庫存）", expanded=False):
-            try:
-                overlap = audit_manual_overlap(settings, project_root=PROJECT_ROOT)
-                reconcile = reconcile_broker_vs_bot_records(
-                    settings, project_root=PROJECT_ROOT,
-                )
-                if not overlap and not reconcile:
-                    st.success(
-                        f"監控 {len(settings.symbols)} 檔：無手動持股重疊、對帳一致。"
-                        "（與 preflight / bot 啟動檢查相同邏輯）"
-                    )
-                else:
-                    for issue in overlap:
-                        st.error(issue.message)
-                    for issue in reconcile:
-                        st.warning(issue.message)
-                    st.caption(
-                        "有混倉風險時請調整 SYMBOLS 或設 MANUAL_HOLD_SYMBOLS；"
-                        "bot 啟動時會自動拉 Kill Switch。"
-                    )
-            except Exception as exc:
-                st.warning(f"持倉安全快檢失敗: {exc}")
+        _render_position_safety_check(settings)
 
     # ============ 即時概況 =============
     st.markdown("### 📊 今日即時概況")
@@ -1985,6 +2035,8 @@ def page_llm_analysis() -> None:
         with sub_tab_conf:
             from bot.conference_calendar import (
                 load_calendar,
+                missing_calendar_months,
+                missing_months_note,
                 recent_conferences,
                 update_calendar,
                 upcoming_conferences,
@@ -2002,12 +2054,21 @@ def page_llm_analysis() -> None:
             up = upcoming_conferences(days=int(days_up), root=PROJECT_ROOT)
             back = recent_conferences(days=int(days_back), root=PROJECT_ROOT)
             all_items = load_calendar(root=PROJECT_ROOT)
+            # 月檔不存在＝資料未取得（抓取失敗或沒抓過），要和「這個月沒有法說會」分開顯示。
+            from bot.utils import now_tw
+            cal_today = now_tw().date()
+            missing_up = missing_calendar_months(
+                cal_today, cal_today + dt.timedelta(days=int(days_up)), PROJECT_ROOT)
+            missing_back = missing_calendar_months(
+                cal_today - dt.timedelta(days=int(days_back)), cal_today, PROJECT_ROOT)
+            if missing_up:
+                st.warning(missing_months_note(missing_up) + "。可按「立即重抓」再試。")
 
             st.markdown(f"#### 🔮 未來 {int(days_up)} 天 ({len(up)} 場)")
             if up:
                 df_up = pd.DataFrame([_conference_row_dict(e) for e in up])
                 st.dataframe(df_up, hide_index=True, use_container_width=True)
-                for e in up:
+                for up_idx, e in enumerate(up):
                     if getattr(e, "presentation_url", ""):
                         with st.expander(
                             f"📎 {e.ticker} {e.company} — {e.date.isoformat()} 簡報",
@@ -2027,7 +2088,8 @@ def page_llm_analysis() -> None:
                                 st.text(str(cached_pdf)[:8000])
                             if st.button(
                                 "下載並抽字 (PDF)",
-                                key=f"cal_dl_{e.ticker}_{e.date.isoformat()}",
+                                # 同一家公司同一天可能有兩場（上午、下午），key 要含列序才不會重複
+                                key=f"cal_dl_{up_idx}_{e.ticker}_{e.date.isoformat()}",
                             ):
                                 from bot.mops_scraper import download_presentation
                                 dest = (
@@ -2043,6 +2105,8 @@ def page_llm_analysis() -> None:
                                     st.rerun()
                                 else:
                                     st.warning("下載或抽字失敗（可能非 PDF 或未安裝 pypdf）。")
+            elif missing_up:
+                st.info("資料未取得，無法判斷未來窗口內有沒有法說會。")
             else:
                 st.info("未來窗口內目前沒有法說會。")
 
@@ -2050,6 +2114,8 @@ def page_llm_analysis() -> None:
             if back:
                 df_back = pd.DataFrame([_conference_row_dict(e) for e in back])
                 st.dataframe(df_back, hide_index=True, use_container_width=True)
+            elif missing_back:
+                st.info(missing_months_note(missing_back) + "。")
             else:
                 st.info("過去窗口內沒有法說會紀錄。")
 
@@ -6443,6 +6509,7 @@ def page_market_movers() -> None:
         "TWSE MIS 全市場掃描 → 依即時漲跌幅排序。"
         "搜尋結果會保存；切換頁面不會重新掃描。需要最新報價時請再次搜尋。"
     )
+    st.caption("全市場掃描約需 90～100 秒（和其他查價排同一列時槽，約 2 秒送一批，避免被證交所封鎖）；不會自動更新。")
 
     from bot.intraday_live import extract_llm_mentions
     from bot.intraday_pipeline import load_intraday_by_date
@@ -6550,6 +6617,31 @@ def page_market_movers() -> None:
             st.rerun()
 
 
+def _quote_quality_label(row: Dict[str, Any]) -> str:
+    """報價品質的短標籤（試撮／過期／收盤價／無報價／中間價）；盤中夠新的成交價回空字串。
+
+    欄位來自 bot.quotes.grade：quote_quality、quote_age_seconds、quote_is_trial。
+    舊快取的列沒有這三個欄位時也回空字串，不猜。
+    """
+    quality = str(row.get("quote_quality") or "")
+    parts: List[str] = []
+    if row.get("quote_is_trial") or quality == "indicative":
+        parts.append("試撮")
+    elif quality == "delayed":
+        age = row.get("quote_age_seconds")
+        try:
+            parts.append(f"過期 {int(age) // 60} 分")
+        except (TypeError, ValueError):
+            parts.append("過期")
+    elif quality == "close":
+        parts.append("收盤價")
+    elif quality == "none":
+        parts.append("無報價")
+    if row.get("quote_price_basis") == "bid_ask_mid":
+        parts.append("中間價")
+    return "・".join(parts)
+
+
 def _render_intraday_live_tracking_table(
     report: Dict[str, Any],
     today: dt.date,
@@ -6602,6 +6694,12 @@ def _render_intraday_live_tracking_table(
         st.info(f"{missing_quote_count} 檔尚未取得 TWSE 即時報價；不會用日 K 快照假裝盤中數值。")
     if estimated_quote_count:
         st.caption(f"{estimated_quote_count} 檔 MIS 未提供最新成交價，已用前揭示價或買賣中間價估算。")
+    flagged_quote_count = sum(
+        1 for row in rows
+        if row.get("quote_is_trial") or row.get("quote_quality") in ("indicative", "delayed")
+    )
+    if flagged_quote_count:
+        st.caption(f"{flagged_quote_count} 檔是試撮價或過期報價，見「報價狀態」欄；試撮價不是成交價。")
 
     table_rows = []
     basis_labels = {
@@ -6620,6 +6718,7 @@ def _render_intraday_live_tracking_table(
             "即時%": row.get("quote_pct_change"),
             "即時量": row.get("quote_volume"),
             "價格基準": basis_labels.get(row.get("quote_price_basis", ""), row.get("quote_price_basis", "")),
+            "報價狀態": _quote_quality_label(row),
             "買一": row.get("quote_best_bid"),
             "賣一": row.get("quote_best_ask"),
             "報價日": row.get("quote_date", ""),
@@ -7196,15 +7295,37 @@ def page_hot_stock_futures() -> None:
             st.rerun()
 
     st.markdown("---")
+    _render_price_band_heat()
+
+
+def _price_band_watch_symbols() -> List[str]:
+    from bot.price_band_heat import DEFAULT_WATCH_SYMBOLS
+
+    symbols = [s.strip() for s in str(load_env().get("SYMBOLS", "")).split(",") if s.strip()]
+    return symbols or list(DEFAULT_WATCH_SYMBOLS)
+
+
+def _render_price_band_heat() -> None:
+    """約 10 元成交熱度：整份全市場掃描結果快取 5 分鐘，價格區間／檔數／排除 DR 都對快取結果在本地算。"""
     st.markdown("#### 📍 約 10 元現貨 · 成交熱度位置")
     st.caption(
         "TWSE MIS 全市場掃描 → 篩選價格區間 → 依成交量排名。"
         "「區間熱度」為該價帶內排名；「全市場量排名」為全體有量股票的成交量名次。"
         "兩檔% 反映 10 元附近每兩檔約 1% 的刻度適配度。"
     )
+    st.caption(
+        "全市場掃描約需 90～100 秒（和其他查價排同一列時槽，約 2 秒送一批，避免被證交所封鎖）；"
+        "整份掃描結果快取 5 分鐘，不會自動更新。"
+        "更改價格區間、檔數或排除條件只是重新篩選同一份結果，不會重新掃描；要新的報價請按「重新掃描」。"
+    )
 
-    from bot.dashboard.cache_helpers import cached_price_band_heat
-    from bot.price_band_heat import DEFAULT_PRICE_HIGH, DEFAULT_PRICE_LOW
+    from bot.dashboard.cache_helpers import cached_price_band_scan
+    from bot.price_band_heat import (
+        DEFAULT_PRICE_HIGH,
+        DEFAULT_PRICE_LOW,
+        MarketScanResult,
+        rank_price_band,
+    )
 
     f1, f2, f3, f4 = st.columns([1, 1, 1, 1])
     price_low = float(f1.number_input(
@@ -7232,20 +7353,28 @@ def page_hot_stock_futures() -> None:
         key="pbh_top_n",
     ))
     exclude_dr = f4.toggle("排除 DR", value=True, key="pbh_exclude_dr")
-    band_force = st.button("🔄 重掃成交熱度", key="pbh_refresh")
+    scan_col, scan_time_col = st.columns([1, 3])
+    band_force = scan_col.button("🔄 重新掃描", key="pbh_refresh")
 
     if band_force:
-        cached_price_band_heat.clear()
+        cached_price_band_scan.clear()
         st.rerun()
 
-    with st.spinner("掃描全市場 MIS（約 10–20 秒）..."):
-        band_payload = cached_price_band_heat(
-            price_low,
-            price_high,
-            band_top_n,
-            exclude_dr,
-            str(PROJECT_ROOT),
-        )
+    # 掃描請求只跟「要不要掃 ETF」有關（這一頁固定不掃）；其餘條件都不進快取鍵。
+    with st.spinner("掃描全市場 MIS（約 90～100 秒；5 分鐘內已掃過就直接用上次的結果）..."):
+        scan_payload = cached_price_band_scan(True, str(PROJECT_ROOT))
+    scan_time_col.caption(
+        f"上次掃描時間：{str(scan_payload.get('asof') or '-').replace('T', ' ')}"
+        "（改條件不會重新掃描）"
+    )
+    band_payload = rank_price_band(
+        MarketScanResult.from_dict(scan_payload),
+        price_low=price_low,
+        price_high=price_high,
+        limit=band_top_n,
+        exclude_dr=exclude_dr,
+        watch_symbols=_price_band_watch_symbols(),
+    ).to_dict()
 
     band_rows = band_payload.get("rows") or []
     b1, b2, b3, b4 = st.columns(4)
@@ -7643,6 +7772,7 @@ def page_market_calendar() -> None:
 
     from bot.market_calendar import (
         build_market_calendar,
+        calendar_source_status,
         fetch_ex_dividend_events,
     )
 
@@ -7685,8 +7815,9 @@ def page_market_calendar() -> None:
     include_global = "全球科技" in selected_groups
     dividend_scope = "all" if dividend_scope_label == "全部商品" else "stock"
 
+    # 開頁與重新整理只讀本機快取（不連網）；連網更新只在按下這個按鈕時做一次。
     c_refresh, c_hint = st.columns([1, 4])
-    if c_refresh.button("重新整理資料", key="market_cal_refresh"):
+    if c_refresh.button("連網更新資料", key="market_cal_refresh"):
         try:
             from bot.conference_calendar import update_calendar
             status = st.status("更新市場行事曆資料", expanded=True)
@@ -7713,32 +7844,34 @@ def page_market_calendar() -> None:
         except Exception as exc:  # noqa: BLE001
             st.error(f"更新失敗: {exc}")
     c_hint.caption(
+        "本頁開啟或重新整理時只讀本機快取，不會連網；要最新資料請按左邊的按鈕（按一次更新一次，"
+        "會連 MOPS、證交所、櫃買與多個科技活動網頁，需要一些時間）。排程器每天的自動更新不受影響。"
         "展覽：`data/calendar/exhibitions.json`；全球科技：`data/calendar/global_tech_events.json`。"
     )
 
-    status = st.status("載入市場行事曆", expanded=False)
     try:
-        status.write(
-            "載入類別："
-            + " / ".join(
-                label
-                for label, enabled in (
-                    ("法說會", include_conf),
-                    ("除權息", include_div),
-                    ("國際展覽", include_expo),
-                    ("全球科技", include_global),
-                )
-                if enabled
-            )
+        source_status = calendar_source_status(PROJECT_ROOT)
+    except Exception as exc:  # noqa: BLE001 - 狀態表只是輔助，讀不到不擋行事曆
+        source_status = []
+        st.caption(f"讀取各來源的更新時間失敗：{type(exc).__name__}")
+    never_updated = [row["source"] for row in source_status if not row["updated_at"]]
+    if never_updated:
+        st.warning(
+            "這些來源還沒有本機資料（資料未取得，不代表沒有事件）：" + "、".join(never_updated)
+            + "。請按「連網更新資料」。"
         )
-        if include_conf:
-            from bot.conference_calendar import ensure_calendar_fresh
-            status.write("檢查 MOPS 法說會快取是否在 24 小時內。")
-            ensure_calendar_fresh(root=PROJECT_ROOT, max_age_hours=24)
-        if include_global:
-            from bot.global_event_calendar import ensure_global_events_fresh
-            status.write("檢查全球科技事件快取是否在 12 小時內。")
-            ensure_global_events_fresh(root=PROJECT_ROOT, max_age_hours=12)
+    with st.expander("各來源上次更新時間", expanded=bool(never_updated)):
+        st.dataframe(
+            pd.DataFrame([{
+                "來源": row["source"],
+                "上次更新": row["updated_at"] or "尚未取得",
+                "說明": row["note"],
+            } for row in source_status]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    try:
         events = build_market_calendar(
             grid_start,
             grid_end,
@@ -7748,12 +7881,19 @@ def page_market_calendar() -> None:
             include_exhibitions=include_expo,
             include_global_tech=include_global,
             dividend_security_scope=dividend_scope,
+            cache_only=True,
         )
-        status.update(label=f"行事曆載入完成：{len(events)} 筆事件", state="complete", expanded=False)
     except Exception as exc:  # noqa: BLE001
-        status.update(label="行事曆載入失敗", state="error", expanded=True)
         st.error(f"載入行事曆失敗: {exc}")
         events = []
+    if include_conf:
+        from bot.conference_calendar import WINDOW_MONTHS, missing_calendar_months, missing_months_note
+        conference_gap = missing_months_note(missing_calendar_months(month_start, month_end, PROJECT_ROOT))
+        if conference_gap:
+            fetchable = month_start in [_shift_month_for_ui(today, delta) for delta in WINDOW_MONTHS]
+            st.warning(conference_gap + (
+                "。可按「連網更新資料」再試。" if fetchable
+                else "。法說會只抓上月到後兩個月，這個月份不在抓取範圍內。"))
 
     if query.strip():
         terms = [t.lower() for t in query.split() if t.strip()]

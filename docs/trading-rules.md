@@ -247,9 +247,13 @@ ConfigurableStrategy 的回落買回窗口延伸至 `EXIT_TIME` 前。
 
 `_fund_used` 追蹤**同時占用額度**：買進時 `+= buy_cash_required`（含手續費），賣出時 `-= buy_cash_required(成本價, 賣出數量)`；完全平倉後應歸零（無其他持倉時）。`RiskGuard` 與策略共用 `effective_fund_cap()`；trade 模式送單後另有 `pending_exposure` 暫扣，成交或取消後釋放。狀態持久化於 `data/risk_state_*.json`。
 
+狀態檔讀不出來時 fail closed：今日狀態檔存在但讀不出來，或今日還沒有狀態檔而最近一個前一日狀態檔存在但讀不出來（隔夜持倉成本不明），都會拉 Kill Switch、原檔另存 `.corrupt`、記 ERROR；出場不受影響。前一日狀態檔不存在是正常情況，不拉。確認與解除見 [operations.md](operations.md) 4.8。
+
 ### 6.4 委託狀態輪詢
 
 獨立 Thread 每 3 秒清理已完成 pending orders。
+
+微笑策略的未成交限價單超過 `SMILE_ORDER_TIMEOUT_SECONDS`（預設 120，0 停用）會送取消。取消請求成功送出後不重送；送出失敗才重試，每次至少隔 15 秒，最多 3 次。3 次都失敗：記 ERROR、發一則通知，不拉 Kill Switch；那張委託還掛著，該檔當天不再送買單或賣單，要到券商端手動取消（見 [operations.md](operations.md) 4.9）。
 
 ### 6.5 啟動安全檢查（trade 模式）
 
