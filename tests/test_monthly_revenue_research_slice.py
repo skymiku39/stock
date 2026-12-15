@@ -291,6 +291,47 @@ def test_stale_data_does_not_overwrite_newer(tmp_path: Path) -> None:
         db.close()
 
 
+def test_openapi_does_not_overwrite_mops_corrected_value(tmp_path: Path) -> None:
+    """MOPS 彙總檔（含更正）寫入的值，不被較晚抓到、但仍是原始申報值的 OpenAPI 蓋掉。"""
+    mops_url = "https://mopsov.twse.com.tw/nas/t21/sii/t21sc03_114_10.csv"
+    db = StockDB.open(root=tmp_path)
+    try:
+        db.upsert_monthly_revenue(MonthlyRevenue(
+            symbol="2330", year_month="2025-10", revenue=290000.0, yoy_pct=1.0, mom_pct=1.0,
+            source_url=mops_url, retrieved_at="2026-09-18T08:00:00+08:00", quality_status="ok",
+        ))
+    finally:
+        db.close()
+    doc, _ = _register_raw(tmp_path, retrieved_at="2026-09-18T12:00:00+08:00")
+
+    skipped = ingest_monthly_revenue_from_source_document(
+        root=tmp_path, source_document_id=doc.document_id, ticker="2330",
+    )
+
+    assert skipped.status == "stale_skipped"
+    assert "MOPS" in skipped.error
+    db = StockDB.open(root=tmp_path)
+    try:
+        row = db.get_monthly_revenue("2330", "2025-10")[0]
+        assert row.revenue == 290000.0
+        assert row.source_url == mops_url
+    finally:
+        db.close()
+
+
+def test_openapi_same_value_or_non_mops_existing_still_writes() -> None:
+    from bot.monthly_revenue_research import should_keep_mops_value
+    openapi = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+    mops = MonthlyRevenue(symbol="1", year_month="2025-10", revenue=100.0,
+                          source_url="https://mopsov.twse.com.tw/nas/t21/sii/x.csv")
+    other = MonthlyRevenue(symbol="1", year_month="2025-10", revenue=100.0, source_url=openapi)
+    assert should_keep_mops_value(mops, incoming_source_url=openapi, incoming_revenue=120.0)
+    assert not should_keep_mops_value(mops, incoming_source_url=openapi, incoming_revenue=100.0)
+    assert not should_keep_mops_value(other, incoming_source_url=openapi, incoming_revenue=120.0)
+    assert not should_keep_mops_value(mops, incoming_source_url=mops.source_url, incoming_revenue=120.0)
+    assert not should_keep_mops_value(None, incoming_source_url=openapi, incoming_revenue=120.0)
+
+
 def test_adapter_reuses_existing_evidence(tmp_path: Path) -> None:
     doc, _ = _register_raw(tmp_path)
     slice_row = ingest_monthly_revenue_from_source_document(
