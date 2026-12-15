@@ -1,6 +1,6 @@
 # PROGRESS
 
-最後更新：2026-12-16（PR #96 全專案體檢已合併、#95 已關，體檢的分支與 worktree 已清掉；新查到兩個資料錯誤：#97 季報口徑混雜（分支 `fix/quarterly-report-ytd-basis`）、#98 月營收更正被 OpenAPI 蓋回（分支 `fix/monthly-revenue-keep-mops-correction`），開 PR 待使用者確認；模型用 Claude API（`claude-opus-5-5`），研究每天約 56 次呼叫、持續計費；策略方向待使用者決定）
+最後更新：2026-12-16（PR #96 全專案體檢、#99（#97 季報口徑）、#100（#98 月營收更正）都已合併，分支與 worktree 已清掉；模型用 Claude API（`claude-opus-5-5`），研究每天約 56 次呼叫、持續計費；策略方向待使用者決定）
 
 ## 專案目標
 Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財務、籌碼、ETF 持股、新聞與法說資料存入 SQLite，保留原始來源與引用，提供查詢、AI 研究問答、圖表、回測與模擬交易。目前 `RUN_MODE=watch`、`SIMULATION=true`；當沖實單模組已封存（2026-06-11）。
@@ -137,9 +137,15 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 其他 FinMind 缺資料（2597、5903、7711、9917 只有 2026Q2 起的季報；2207 是「其他業」表、營收空白）要回補正式資料，和前面「待使用者同意的正式資料寫入」同一類，沒做。
   - 研究輸入的組成（12-15 的 56 次呼叫、383 萬字）：`analysis.comparisons` 32.5%（月營收月增、年增各 1,000 筆，與 row 裡的增減欄重複）、evidence ID 重複約 13%、SEC 的 `accn`／`CIK`／`taxonomy` 約 5%。確定沒用的欄位（accn、CIK、taxonomy、input_fingerprint，change_pct 取兩位）只省約 7%，會改變模型看到的內容，列為候選、沒做。
   - `log/llm_calls/*.jsonl` 的 `tokens_in`／`tokens_out` 都是 0：#96 已修（`llm_analyzer` 改用 `usage`），切到 master 後生效。
+  - 使用者要求後開 PR #99（關 #97）、#100（關 #98）並合併；合併後的 master 全套 2,528 passed（排除 3 個依賴 worktree 環境的 CLI 測試）。
+  - **主工作目錄已切到 master、排程器已重啟（12-16 04:24）**：等到沒有工作在跑（研究 04:21 結束）才停排程工作；舊 pid 19268 結束後 `git switch master`、`git pull --ff-only`（`uv.lock`／`pyproject.toml` 與舊分支相同，不需 `uv sync`），新 pid 41016。`integration/2026-12-10` 已完整併入 master，本地與遠端分支都已刪除；遠端現在只剩 master。
+  - 夜間觀察（12-16 00:26–04:21 的研究）：
+    - 00:26 那輪跑到 02:26 期限被停（舊程式的 2 小時期限；master 是 4 小時）。
+    - 02:45、02:59 兩輪 exit 1：寫 `evidence_items` 時 `database is locked`，時間都落在 `daily_inputs`（每 5 分鐘一輪）寫入期間；busy_timeout 已是 30 秒，代表另一邊的寫入交易超過 30 秒。之前的寫入節流（第 164 行）沒擋住這個組合，**待查**（未修）。
+    - 研究的 exit 3（partial）是常態：`pending` 把 excluded 也算進去，`complete` 又要求每檔都 `research_ready`，65 檔 excluded（歐股、日韓股沒有官方來源轉接器、SEC 解析失敗）讓它永遠到不了 complete，研究的 `last_success_at` 停在 10-16。重試時已完成的報告會重用、不再送模型，所以不多花錢，只是每 30 分鐘重跑一次收集與驗證。要不要把「排除」視為完成，是設計決定，沒改。
 - **2026-12-15 狀態盤點與整合（使用者要求「檢查有什麼問題」）**：
   - 分支：12-10 的七個功能分支已進 master。`integration/audit-2026-12-10`（PR #96，關 #95）原本缺兩批，12-15 併入：`fix/db-writer-yield-shared-layer` 與 `integration/2026-12-10` 的 12-11 研究修正。併入後還沒跑全套測試（使用者要求先整理衝突與過時內容）。
-  - 正式執行：主工作目錄停在 `integration/2026-12-10`，排程器 pid 21700 是 12-02 啟動，所以體檢修正（含停用 Guardian／Euronews RSS）都還沒生效。**下一步：跑全套測試 → 合併 #96 → 主工作目錄切到 master、`uv sync` → 重啟排程器**；之後清掉 `.claude/worktrees/` 底下已合併分支的 worktree。
+  - 正式執行：主工作目錄停在 `integration/2026-12-10`，排程器 pid 21700 是 12-02 啟動，所以體檢修正（含停用 Guardian／Euronews RSS）都還沒生效。**下一步：跑全套測試 → 合併 #96 → 主工作目錄切到 master、`uv sync` → 重啟排程器**；之後清掉 `.claude/worktrees/` 底下已合併分支的 worktree。（12-16 全部做完，見上一段。）
   - 執行狀態（12-15 11:45）：排程器、看門狗、模型服務心跳正常；每日收集已完成，日 K 到 12-14；模型 `claude-opus-5-5` 可用。日誌裡大量 Timeout／ConnectionError 都是 RSS 來源（Guardian 403、yonhap、euronews）的 DEBUG 訊息，已被處理。
   - **待查**：新鮮度 warn——FinMind 12-14 核對 2,250 項，16 項不一致（1215、1216 的 2025Q4 營收、EPS、營業利益率等）、27 項缺資料、1409 仍有問題。這次連營收都不一致，不像 11 月查過的 EPS 口徑差異，原因未查。
   - 花費：Claude Opus 研究每天約 56 次呼叫；12-11 的輸入瘦身之後的實際金額沒有量（只記 token）。PROGRESS 記的 Ultra 額度到 12-19。
@@ -628,7 +634,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 為什麼從夜盤分支拉出：正式排程直接跑工作目錄，切回 master 會讓夜盤功能消失。
   - 為什麼不用套件：只用既有的 requests，不需要 discord.py 與常駐的 gateway 連線。
   - 11-30 已實測：使用者建好 bot 並填入 `.env`，`python -m bot.discord_notify --test` 回「Discord 已送出」。第一次失敗是 HTTP 403、代碼 50278（bot 和使用者沒有共同伺服器）；用邀請連結（`scope=bot`、`permissions=0`）把 bot 加進使用者的伺服器後成功。設定步驟在 `docs/operations.md` 4.4.1。
-  - 未驗證：由排程觸發的盯盤提醒與隔夜重點還沒有實際經 Discord 送出過（最快是 12-01 早上的隔夜重點）。（12-16 查：隔夜重點已確認有送出，例如 12-15 08:01 日誌「Discord 已送出（卡片＋圖）」；12-14 早上網路斷線，08:12 與 09:02 兩頻道都失敗，屬網路問題。盯盤提醒沒查。）
+  - 未驗證：由排程觸發的盯盤提醒與隔夜重點還沒有實際經 Discord 送出過（最快是 12-01 早上的隔夜重點）。（12-16 查：隔夜重點已確認有送出，例如 12-15 08:01 日誌「Discord 已送出（卡片＋圖）」；12-14 早上網路斷線，08:12 與 09:02 兩頻道都失敗，屬網路問題。盯盤提醒也確認過：12-15 10:02 1514「接近單檔停損」日誌「Discord 已送出」。）
 - **2026-11-30 提醒異常的後續調查與防護（使用者要求把其他事項做完；子任務唯讀調查、主對話補防護）**：
   - 本機通知不見的原因已查到：11-25 與 11-30 的 09:00 那輪把通知寫到 `C:\skymiku\stock\C\skymiku\stock\data
 otifications\pending\`（磁碟代號少了冒號的相對路徑），共 4 則從沒顯示；排程工作在正確的佇列找不到東西，67 毫秒就結束。為什麼只有 09:00 那輪拿到這個路徑**未查明**。那 4 則與 `C:\skymiku\stock\C\` 資料夾已於 11-30 刪除（使用者決定；刪前確認裡面只有這 4 個檔）。
