@@ -1557,7 +1557,13 @@ def fetch_quarterly_financials(
 
         database = StockDB.open(root=root)
         try:
-            for item in quarterlies:
+            # quarterly_report 存年初至當季的累計值（financial_history、研究批次、factor_research、
+            # lowprice_screen、FinMind 核對都依這個口徑）。回傳給呼叫端的 quarterlies 是單季值，
+            # 不能直接寫進去：逐筆以累計原始值轉換，和 financial_history 寫入的值與註記一致。
+            for rec in history:
+                if rec.get("year") is None or rec.get("quarter") is None:
+                    continue
+                item = _decumulate_quarterlies(ticker, [rec])[0]
                 report = QuarterlyReport(
                     symbol=item.ticker,
                     period=f"{item.year}Q{item.quarter}",

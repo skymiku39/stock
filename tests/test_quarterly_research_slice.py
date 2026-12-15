@@ -78,6 +78,33 @@ def test_quarterly_refresh_is_idempotent_with_cached_raw_metadata(tmp_path: Path
     ).fetchone()[0] == 1
 
 
+def test_canonical_keeps_year_to_date_when_prior_quarter_is_cached(tmp_path: Path):
+    """快取裡有同年 Q1 時，回傳值是單季，但 quarterly_report 仍要存累計值。"""
+    cache = tmp_path / "data" / "fundamentals" / "2330"
+    cache.mkdir(parents=True)
+    q1 = {"year": 2026, "quarter": 1, "sector": "", "cum_revenue": 400000.0,
+          "cum_gross": 160000.0, "cum_op_income": 80000.0, "cum_net_income": 60000.0,
+          "cum_eps": 2.0, "source_document_id": "", "source_url": "",
+          "retrieved_at": "", "quality_status": "ok"}
+    (cache / "quarterlies_raw.json").write_text(json.dumps([q1]), encoding="utf-8")
+
+    rows = fetch_quarterly_financials("2330", root=tmp_path, session=FakeSession())
+
+    by_period = {f"{r.year}Q{r.quarter}": r for r in rows}
+    assert by_period["2026Q2"].revenue == 600000.0      # 回傳：單季
+    assert by_period["2026Q2"].eps == 3.0
+    db = StockDB.open(root=tmp_path)
+    try:
+        q2 = db.get_quarterly_report("2330", "2026Q2")[0]
+        assert q2.revenue == 1000000.0                   # 資料庫：年初至當季累計
+        assert q2.eps == 5.0
+        assert q2.op_margin == 20.0
+        assert "累計" in q2.note
+        assert db.get_quarterly_report("2330", "2026Q1")[0].revenue == 400000.0
+    finally:
+        db.close()
+
+
 def test_quarterly_published_at_does_not_fallback_to_period(tmp_path: Path) -> None:
     """季報期間只能寫在 as_of；缺發布時間時 published_at 必須空白。"""
     from bot.quarterly_research import materialize_quarterly_slice
