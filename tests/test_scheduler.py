@@ -42,6 +42,7 @@ def test_scheduler_skips_disabled_jobs() -> None:
             scheduler_company_interval_min=0,
             scheduler_history_fetch_interval_min=0,
             scheduler_smile_watch_enabled=False,
+            scheduler_quote_stream_enabled=False,
             scheduler_overnight_brief_enabled=False,
             scheduler_finmind_crosscheck_enabled=False,
             scheduler_fmp_enabled=False,

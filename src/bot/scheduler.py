@@ -146,6 +146,7 @@ class Job:
 
 
 _DAILY_FAILURE_RETRY_SECONDS = 5 * 60
+QUOTE_STREAM_TIMEOUT_SECONDS = 6 * 3600  # 串流從 08:30 跑到 13:35，約 5 小時；留餘裕
 
 
 class Scheduler:
@@ -566,6 +567,21 @@ class Scheduler:
                 window_start=dt.time(9, 0),
                 window_end=dt.time(13, 30),
             ))
+        quote_stream_config = Path(self.project_root) / "config" / "quote_stream.json"
+        if getattr(s, "scheduler_quote_stream_enabled", True) and quote_stream_config.exists():
+            # 永豐串流行情（只訂閱行情、不下單）：整個交易時段只跑一個行程，中途重啟會漏 tick，
+            # 所以不像盯盤那樣每 50 分鐘輪一次，改用自己的逾時（QUOTE_STREAM_TIMEOUT_SECONDS）。
+            # 已經有一個在跑時新啟動的會立刻以 0 結束。
+            jobs.append(Job(
+                name="quote_stream",
+                console_script="",
+                module="bot.quote_stream",
+                interval_min=1,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root), "--until", "13:35"],
+                window_start=dt.time(8, 30),
+                window_end=dt.time(13, 30),
+            ))
         if getattr(s, "scheduler_smile_mood_log_enabled", True):
             # 微笑情緒分數每日紀錄（只記錄、不下單）：09:30 與 13:00 各一個時段視窗。
             for name, start, end in (
@@ -720,6 +736,7 @@ class Scheduler:
             return 0
 
         timeout = (self.settings.scheduler_research_timeout_seconds if job.name == "research"
+                   else QUOTE_STREAM_TIMEOUT_SECONDS if job.name == "quote_stream"
                    else self.settings.scheduler_job_timeout_seconds)
         env = _child_env(self.project_root)
         error = ""

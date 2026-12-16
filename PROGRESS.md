@@ -47,7 +47,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
 
 ### 待使用者決定
 - ~~策略方向~~：2026-12-16 已定為「當沖優先、微笑當退路」（見已定決策）。
-- 當沖路線的 issue 還沒開（待使用者同意後開）：規則定義、永豐串流、tick 存檔與回測、模擬盤連續運行、真實委託準備。
+- #102 當沖規則定義（`decision-needed`）：進出場、什麼算沒沖掉、轉微笑後的加碼與停損、名單、通過標準。
 
 ### 2026-11-16 issue 盤點結果
 - 關閉 #14、#11：修正早在 2026-10-14 就進 master（`c04209c`、`c4170fd`），當時沒關。正式資料已有 80,020 份登錄收據、1,674 筆 LLM 未驗證標記。未確認：`stock-source-recovery` 預覽在正式資料上跑數分鐘未完成，沒取得 unresolved 筆數；`stock-data-audit` 沒有重跑。
@@ -136,7 +136,16 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 真實委託的閘門：當沖策略是 `RUN_MODE=trade` + `SIMULATION=false` + 解除封存三個設定；微笑策略另有四處寫死的檢查（`docs/broker-fill-acceptance-plan.md` 第二節），要改程式才送得出去。
   - 即時性：模擬盤策略走永豐 tick；盯盤（MIS，約 20 秒）與盤中追蹤表（報價層，5 秒快取）還是輪詢，永豐串流後端還沒做（上限 200 檔）。
   - 資料完整性（15:40 `bot.data_freshness`）：每日收集、日 K、籌碼、月營收等都正常；警告三項——research 為 partial（exit_code=3，原因沒有查）、日 K 成交量差異 13 檔、FinMind 先前 12 檔待 #97 的修正自己恢復。
-  - 建議順序（待使用者同意後開 issue）：(1) 寫定「當沖進出場＋沒沖掉轉微笑」的規則與事前通過標準；(2) 永豐串流統一報價並把 tick 落地存檔；(3) 用存下來的 tick 與永豐歷史分 K 回測；(4) 模擬盤每天連續跑並對帳；(5) 真實委託準備（驗收計畫、金額上限、改微笑的四處檢查），由使用者本人啟動。
+  - 使用者 12-16 同意後開的 issue：總計畫 #101；#102 規則定義（`decision-needed`）、#103 永豐串流與 tick 存檔、#104 回測（需 #102、#103）、#105 模擬盤連續運行、#106 真實委託準備（需 #104、#105，由使用者本人啟動）。#103 可與 #102 平行，先做。
+- **2026-12-16 #103 永豐串流第一階段（分支 `feat/103-quote-stream`；`src/bot/quote_stream.py`、`tests/test_quote_stream.py`，說明在 `docs/quote-strategy.md`「永豐串流」）**：
+  - 做了：常駐行程訂閱 tick 與五檔（模擬環境登入、不啟用憑證、沒有下單呼叫）；每秒寫 `data/quotes/stream.json`；tick 存 `data/ticks/<日期>/<代號>.jsonl`（格式同 `observed_stream`，隔天壓成 gz）；盤中 90 秒沒事件就重連；每天寫 `_summary.json`。報價層 `QuoteService` 把串流排在 MIS 前面；排程器多 `quote_stream` 工作（平日 08:30～13:35，自己的 6 小時逾時）；資料新鮮度多一項；系統匣重啟排程器時不被它擋住。
+  - 決策：只讓一個行程登入與訂閱，其他行程讀狀態檔。為什麼：訂閱上限 200 個、連線數有限。
+  - 決策：`config/quote_stream.json` 的 `serve_quotes` 預設 false，報價層先不採用串流。為什麼：盤中還沒驗證過，先只存檔與量測，看過一天的摘要再打開。
+  - 決策：串流不像盯盤每 50 分鐘輪一次。為什麼：每次重啟要重新登入，會漏 tick。
+  - 決策：盯盤與盤中追蹤表這次不搬。為什麼：盯盤會發提醒，要等串流在盤中驗證過。
+  - 實測（12-16 18:19，盤後）：模擬環境登入成功，0050、2002、1513、1514 的 tick 與五檔 8 個訂閱都成功（連線事件代碼 16 共 9 次），沒有事件進來。**盤中收 tick、延遲、重連、存檔大小都還沒驗證。**
+  - 生效條件：合併到 master、主工作目錄更新後**重啟排程器**；下一個交易日 08:30 自動開始。驗證看 `data/ticks/<日期>/_summary.json` 與 `python -m bot.quote_stream --status`。
+  - 下一步：看第一天的摘要 → `serve_quotes` 改 true → 盯盤與盤中追蹤表改用串流 → 模擬盤策略（`SjBroker` 自己訂閱）要不要併進來另外評估。
 - **2026-12-16 合併 #96、查 FinMind 不一致（使用者要求「做一切能完成的工作」）**：
   - 測試：整合分支全套 2,525 passed、3 failed；失敗的三個都在 `tests/test_test_cli.py`（`Failed to spawn: stock-test`），原因是在沒有自己 venv 的 worktree 借主目錄的 venv 跑；同樣三個測試在主目錄用標準指令 20 passed，兩邊的檔案相同。之後 PR #96 以合併 commit 合併，#95 自動關閉。
   - 清理：體檢的 19 個分支（`audit/*`、`fix/*`、`feat/*`、`integration/audit-2026-12-10`）的 worktree、本地與遠端分支都刪了。`feat/89-revenue-growth-rule` 的 worktree 沒刪：裡面有未追蹤的 `work/revenue-rule/`，五個檔案已複製到主目錄的 `work/revenue-rule/`（內容相同），刪 worktree 要 `--force`，待使用者同意。另有 20 個 `worktree-agent-*` 本地分支（沒有 worktree、內容都在 master），不是這次的分支，沒動。
