@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
+import sysconfig
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,9 +158,37 @@ def test_module_execution_help() -> None:
     assert "unit" in completed.stdout
 
 
+def _installed_console_entry(name: str) -> str | None:
+    """Return the console script installed for the *running* interpreter, if any.
+
+    Looks only in this interpreter's scripts dir (not PATH, not ``uv run``):
+    ``uv run`` resolves the venv from cwd, so in a git worktree without its own
+    synced ``.venv`` it would target a different (empty) venv than the one
+    running pytest and fail with ``Failed to spawn: stock-test``.
+    """
+    dirs = {sysconfig.get_path("scripts"), str(Path(sys.executable).parent)}
+    for directory in dirs:
+        if directory:
+            found = shutil.which(name, path=directory)
+            if found:
+                return found
+    return None
+
+
+def _stock_test_cmd() -> list[str]:
+    """Command that runs ``stock-test`` with the same interpreter as pytest."""
+    return [sys.executable, "-m", "bot.test_cli"]
+
+
 def test_console_entry_help() -> None:
+    entry = _installed_console_entry("stock-test")
+    if entry is None:
+        pytest.skip(
+            "stock-test console entry is not installed for this interpreter "
+            "(e.g. borrowed venv / PYTHONPATH=src run); run `uv sync` to test it"
+        )
     completed = subprocess.run(
-        ["uv", "run", "--no-sync", "stock-test", "--help"],
+        [entry, "--help"],
         capture_output=True,
         text=True,
         check=False,
@@ -212,10 +242,7 @@ def test_unit_excludes_marked_via_real_tiny_suite(tmp_path: Path) -> None:
     _write_tiny_suite(tmp_path)
     completed = subprocess.run(
         [
-            "uv",
-            "run",
-            "--no-sync",
-            "stock-test",
+            *_stock_test_cmd(),
             "--root",
             str(tmp_path),
             "unit",
@@ -240,10 +267,7 @@ def test_regression_includes_marked_via_real_tiny_suite(tmp_path: Path) -> None:
     _write_tiny_suite(tmp_path)
     completed = subprocess.run(
         [
-            "uv",
-            "run",
-            "--no-sync",
-            "stock-test",
+            *_stock_test_cmd(),
             "--root",
             str(tmp_path),
             "regression",
