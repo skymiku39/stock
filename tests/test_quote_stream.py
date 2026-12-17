@@ -1,0 +1,326 @@
+"""永豐串流行情服務（bot.quote_stream）：全部用假的券商物件與假時鐘，不登入、不連線。"""
+import datetime as dt
+import json
+from decimal import Decimal
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from bot import quote_stream as qs
+from bot.quotes import QuoteService
+from bot.runtime_state import FileLock, atomic_json
+
+TW = ZoneInfo("Asia/Taipei")
+DAY = dt.date(2026, 12, 16)  # 星期三
+
+
+def at(h, m, s=0):
+    return dt.datetime.combine(DAY, dt.time(h, m, s), tzinfo=TW)
+
+
+def tick(code, when, close, total=100, **kw):
+    base = dict(code=code, datetime=when.replace(tzinfo=None), close=Decimal(str(close)), volume=1,
+                amount=Decimal("1000"), total_volume=total, total_amount=Decimal("100000"),
+                open=Decimal(str(close)), high=Decimal(str(close)), low=Decimal(str(close)), tick_type=1,
+                simtrade=False, intraday_odd=False, suspend=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def bidask(code, when, bid, ask, **kw):
+    base = dict(code=code, datetime=when.replace(tzinfo=None), bid_price=[Decimal(str(bid))], bid_volume=[5],
+                ask_price=[Decimal(str(ask))], ask_volume=[7], simtrade=False, intraday_odd=False, suspend=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+class FakeApi:
+    """只有行情介面；任何下單屬性都不存在，被呼叫就會 AttributeError。"""
+    instances = []
+
+    def __init__(self, fail_login=False, missing=()):
+        self.fail_login, self.calls, self.cb = fail_login, [], {}
+        contracts = _Contracts(missing)
+        self.Contracts = SimpleNamespace(Stocks=contracts)
+        self.quote = SimpleNamespace(subscribe=lambda c, quote_type, version: self.calls.append((c.code, quote_type)),
+                                     on_event=lambda fn: self.cb.__setitem__("event", fn))
+        FakeApi.instances.append(self)
+
+    def login(self):
+        if self.fail_login:
+            raise TimeoutError("secret-token-in-message")
+
+    def on_tick_stk_v1(self):
+        return lambda fn: self.cb.__setitem__("tick", fn)
+
+    def on_bidask_stk_v1(self):
+        return lambda fn: self.cb.__setitem__("bidask", fn)
+
+    def logout(self):
+        self.calls.append(("logout", ""))
+
+
+class _Contracts:
+    def __init__(self, missing):
+        self.missing = set(missing)
+
+    def __getitem__(self, code):
+        if code in self.missing:
+            return None
+        return SimpleNamespace(code=code, name="名" + code, reference=Decimal("100"), limit_up=Decimal("110"),
+                               limit_down=Decimal("90"), exchange=SimpleNamespace(value="TSE"))
+
+
+class Clock:
+    """sleep 會把時鐘往前推，並在指定的時間點把事件送進目前的假券商。"""
+
+    def __init__(self, start, script=()):
+        self.t, self.script = start, sorted(script, key=lambda item: item[0])
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += dt.timedelta(seconds=seconds)
+        while self.script and self.script[0][0] <= self.t:
+            _, kind, event = self.script.pop(0)
+            FakeApi.instances[-1].cb[kind]("TSE", event)
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    FakeApi.instances.clear()
+    yield
+
+
+def test_plan_gives_ticks_first_then_bidask_within_limit():
+    plan = qs.plan_subscriptions([str(i) for i in range(130)] + ["0", " "], limit=200)
+    assert len(plan["tick"]) == 130 and plan["bidask"] == [str(i) for i in range(70)] and plan["dropped"] == []
+    plan = qs.plan_subscriptions([str(i) for i in range(205)], limit=200)
+    assert len(plan["tick"]) == 200 and plan["bidask"] == [] and plan["dropped"] == ["200", "201", "202", "203", "204"]
+    assert qs.plan_subscriptions(["1", "2"], bidask=False)["bidask"] == []
+
+
+def test_load_symbols_order_holdings_before_watchlist_before_config(tmp_path):
+    atomic_json(tmp_path / "data" / "smile_watch" / "holdings.json", {"holdings": [{"symbol": "2002"}, {"x": 1}]}) \
+        if (tmp_path / "data" / "smile_watch").mkdir(parents=True) is None else None
+    (tmp_path / "config").mkdir()
+    atomic_json(tmp_path / "config" / "smile_watch.json", {"targets": [{"symbol": "1514"}, {"symbol": "2002"}]})
+    atomic_json(tmp_path / "config" / "quote_stream.json", {"symbols": ["0050", 1101, True], "bidask": False})
+    assert qs.load_symbols(tmp_path, ["6488"]) == (["6488", "2002", "1514", "0050", "1101"], False)
+    (tmp_path / "config" / "quote_stream.json").write_text("{broken", encoding="utf-8")
+    assert qs.load_symbols(tmp_path) == (["2002", "1514"], True)
+
+
+def test_state_builds_quote_and_flags_trial_and_ignores_odd_lots():
+    state = qs.StreamState({"2002": {"name": "中鋼", "reference": "17.5", "limit_up": "19.25", "limit_down": "15.75"}})
+    assert state.quote("2002") is None
+    received = at(9, 1, 1)
+    assert state.apply(qs.event_row("bidask", bidask("2002", at(9, 1, 0), "17.55", "17.6"), received), received)
+    mid = state.quote("2002")
+    assert mid["price_basis"] == "bid_ask_mid" and mid["price"] == 17.575 and mid["source"] == "sinopac_stream"
+    assert state.apply(qs.event_row("tick", tick("2002", at(9, 1, 0), "17.6", total=321), received), received)
+    later = at(9, 2, 30)
+    state.apply(qs.event_row("bidask", bidask("2002", at(9, 2, 29), "17.6", "17.65"), later), later)
+    q = state.quote("2002")
+    assert (q["price"], q["price_basis"], q["best_bid"], q["best_ask"]) == (17.6, "last_trade", 17.6, 17.65)
+    assert q["quote_time"] == "09:02:29" and q["trade_time"] == "09:01:00" and q["volume"] == 321
+    assert q["prev_close"] == 17.5 and q["pct_chg"] == 0.57 and q["limit_up"] == 19.25 and q["mis_trial"] is False
+    odd = qs.event_row("tick", tick("2002", at(9, 3), "99", intraday_odd=True), at(9, 3))
+    assert state.apply(odd, at(9, 3)) is False and state.quote("2002")["price"] == 17.6
+    trial = qs.event_row("tick", tick("2002", at(13, 26), "17.7", simtrade=True), at(13, 26))
+    state.apply(trial, at(13, 26))
+    assert state.quote("2002")["mis_trial"] is True
+    stats = state.stats()
+    assert stats["ticks"] == 2 and stats["bidasks"] == 2 and stats["ignored"] == 1
+    assert stats["latency_max_seconds"] == 1.0 and stats["longest_gap_seconds"] == 89.0
+
+
+def test_run_archives_in_observed_stream_format_and_publishes_state(tmp_path):
+    clock = Clock(at(9, 0), [(at(9, 0, 2), "bidask", bidask("2002", at(9, 0, 1), "17.55", "17.6")),
+                             (at(9, 0, 3), "tick", tick("2002", at(9, 0, 2), "17.6")),
+                             (at(9, 0, 4), "tick", tick("0050", at(9, 0, 4), "92.5"))])
+    seen = []
+    real_sleep = clock.sleep
+
+    def sleep(seconds):
+        real_sleep(seconds)
+        seen.append(json.loads((tmp_path / qs.STATE_REL).read_text(encoding="utf-8")))
+
+    summary = qs.run(tmp_path, symbols=["2002", "0050", "9999"], until=at(9, 0, 6), serve_quotes=True,
+                     api_factory=lambda: FakeApi(missing=["9999"]), now=clock.now, sleep=sleep)
+    api = FakeApi.instances[0]
+    assert [c for c in api.calls if c[0] != "logout"] == [("2002", "tick"), ("0050", "tick"),
+                                                           ("2002", "bidask"), ("0050", "bidask")]
+    assert api.calls[-1] == ("logout", "") and len(FakeApi.instances) == 1
+    assert summary["ticks"] == 2 and summary["bidasks"] == 1 and summary["reconnects"] == 0
+    assert summary["failed"] == ["9999:tick:KeyError", "9999:bidask:KeyError"] and summary["orders_sent"] == 0
+    assert summary["archive"] == {"written": 3, "errors": 0}
+    rows = list(qs.read_day(tmp_path, DAY.isoformat(), "2002"))
+    assert [r["kind"] for r in rows] == ["bidask", "tick"]
+    assert set(rows[1]) == {"kind", "received_at", "payload"} and rows[1]["payload"]["close"] == "17.6"
+    assert rows[1]["payload"]["datetime"] == "2026-12-16 09:00:02.000000" and rows[1]["payload"]["simtrade"] is False
+    live = seen[-1]
+    assert live["connected"] and live["serve_quotes"] and live["quotes"]["2002"]["price"] == 17.6
+    assert live["subscribed"] == {"tick": 2, "bidask": 2} and live["orders_sent"] == 0
+    final = json.loads((tmp_path / qs.STATE_REL).read_text(encoding="utf-8"))
+    assert final["connected"] is False and final["note"] == "已結束"
+    assert json.loads((tmp_path / "data" / "ticks" / DAY.isoformat() / "_summary.json").read_text("utf-8"))["ticks"] == 2
+    # 活著時報價層讀得到；結束後（connected=False）讀不到
+    atomic_json(tmp_path / qs.STATE_REL, live)
+    assert set(qs.read_stream_quotes(tmp_path, ["2002", "1101"], at(9, 0, 8))) == {"2002"}
+    assert qs.read_stream_quotes(tmp_path, ["2002"], at(9, 0, 30)) == {}            # 心跳太舊
+    atomic_json(tmp_path / qs.STATE_REL, {**live, "serve_quotes": False})
+    assert qs.read_stream_quotes(tmp_path, ["2002"], at(9, 0, 8)) == {}             # 設定不供價
+    assert qs.status(tmp_path, at(9, 0, 8))["running"] is True
+
+
+def test_stall_during_session_reconnects_and_resubscribes(tmp_path):
+    clock = Clock(at(10, 0), [(at(10, 0, 5), "tick", tick("2002", at(10, 0, 5), "17.6"))])
+    summary = qs.run(tmp_path, symbols=["2002"], until=at(10, 2, 0), api_factory=FakeApi, now=clock.now,
+                     sleep=clock.sleep, stall_seconds=60, archive=False)
+    assert summary["reconnects"] == 1 and len(FakeApi.instances) == 2
+    assert ("logout", "") in FakeApi.instances[0].calls and ("2002", "tick") in FakeApi.instances[1].calls
+
+
+def test_quiet_outside_regular_session_does_not_reconnect(tmp_path):
+    clock = Clock(at(8, 30))
+    summary = qs.run(tmp_path, symbols=["2002"], until=at(8, 35), api_factory=FakeApi, now=clock.now,
+                     sleep=clock.sleep, stall_seconds=60, archive=False)
+    assert summary["reconnects"] == 0 and len(FakeApi.instances) == 1
+
+
+def test_login_failure_backs_off_without_leaking_message(tmp_path, caplog):
+    attempts = iter([True, True, False])
+    clock = Clock(at(9, 0))
+    summary = qs.run(tmp_path, symbols=["2002"], until=at(9, 1, 0), now=clock.now, sleep=clock.sleep, archive=False,
+                     api_factory=lambda: FakeApi(fail_login=next(attempts, False)))
+    assert len(FakeApi.instances) == 3 and summary["login_failures"] == 0   # 第三次成功後歸零
+    assert "secret-token" not in caplog.text
+    state = json.loads((tmp_path / qs.STATE_REL).read_text(encoding="utf-8"))
+    assert "secret-token" not in json.dumps(state)
+
+
+def test_second_instance_is_refused(tmp_path):
+    lock = FileLock(tmp_path / qs.LOCK_REL)
+    assert lock.acquire()
+    try:
+        with pytest.raises(qs.StreamBusy):
+            qs.run(tmp_path, symbols=["2002"], until=at(9, 1), api_factory=FakeApi, now=lambda: at(9, 0))
+    finally:
+        lock.release()
+    assert FakeApi.instances == []
+
+
+def test_compress_old_days_keeps_today_and_stays_readable(tmp_path):
+    for day in ("2026-12-15", DAY.isoformat()):
+        folder = tmp_path / "data" / "ticks" / day
+        folder.mkdir(parents=True)
+        (folder / "2002.jsonl").write_text('{"kind": "tick", "payload": {}}\n{broken\n', encoding="utf-8")
+    assert qs.compress_old(tmp_path, DAY) == 1
+    old = tmp_path / "data" / "ticks" / "2026-12-15"
+    assert (old / "2002.jsonl.gz").exists() and not (old / "2002.jsonl").exists()
+    assert (tmp_path / "data" / "ticks" / DAY.isoformat() / "2002.jsonl").exists()
+    assert list(qs.read_day(tmp_path, "2026-12-15", "2002")) == [{"kind": "tick", "payload": {}}]
+    assert list(qs.read_day(tmp_path, "2026-12-15", "nope")) == []
+
+
+def _stream_quote(when, price=17.6, **kw):
+    return {"symbol": "2002", "price": price, "price_basis": "last_trade", "source": "sinopac_stream",
+            "quote_date": when.date().isoformat(), "quote_time": when.strftime("%H:%M:%S"),
+            "fetched_at": when.isoformat(timespec="seconds"), "mis_trial": False, **kw}
+
+
+def test_quote_service_prefers_fresh_stream_and_skips_mis(tmp_path):
+    now = at(10, 0, 0)
+    asked = []
+
+    def mis(symbols):
+        asked.append(list(symbols))
+        return {s: {"symbol": s, "price": 50.0, "price_basis": "last_trade", "source": "twse_mis",
+                    "quote_date": DAY.isoformat(), "quote_time": "09:59:58",
+                    "fetched_at": now.isoformat()} for s in symbols}
+
+    service = QuoteService(tmp_path, mis=mis, now=lambda: now, sleep=lambda s: None,
+                           stream=lambda symbols, moment: {"2002": _stream_quote(at(9, 59, 59))})
+    got = service.get(["2002", "1101"], tier="live")
+    assert got["2002"]["source"] == "sinopac_stream" and got["2002"]["quality"] == "live"
+    assert got["2002"]["is_trade_price"] is True and got["1101"]["source"] == "twse_mis"
+    assert asked == [["1101"]] and service.stats["stream"] == 1
+    cache = json.loads((tmp_path / "data" / "quotes" / "cache.json").read_text(encoding="utf-8"))
+    assert "2002" not in cache["quotes"]                    # 串流報價不寫進共用快取
+    assert service.get(["2002"], tier="live", stream=False)["2002"]["source"] == "twse_mis"
+
+
+def test_quote_service_leaves_stale_or_broken_stream_to_mis(tmp_path):
+    now = at(10, 0, 0)
+    mis = lambda symbols: {s: {"symbol": s, "price": 50.0, "price_basis": "last_trade", "source": "twse_mis",  # noqa: E731
+                               "quote_date": DAY.isoformat(), "quote_time": "09:59:58",
+                               "fetched_at": now.isoformat()} for s in symbols}
+    stale = QuoteService(tmp_path, mis=mis, now=lambda: now, sleep=lambda s: None,
+                         stream=lambda symbols, moment: {"2002": _stream_quote(at(9, 40))})
+    assert stale.get(["2002"])["2002"]["source"] == "twse_mis" and stale.stats["stream"] == 0
+
+    def broken(symbols, moment):
+        raise OSError("boom")
+
+    assert QuoteService(tmp_path / "b", mis=mis, now=lambda: now, sleep=lambda s: None,
+                        stream=broken).get(["2002"])["2002"]["source"] == "twse_mis"
+    trial = QuoteService(tmp_path / "c", mis=mis, now=lambda: now, sleep=lambda s: None,
+                         stream=lambda symbols, moment: {"2002": _stream_quote(at(9, 59, 59), mis_trial=True)})
+    got = trial.get(["2002"])["2002"]
+    assert got["source"] == "sinopac_stream" and got["quality"] == "indicative" and got["is_trial"] is True
+
+
+def test_scheduler_runs_stream_only_with_config_and_with_its_own_timeout(tmp_path):
+    from bot import scheduler
+    from tests.test_scheduler import _settings
+
+    def job(**kw):
+        sch = scheduler.Scheduler(_settings(**kw), project_root=tmp_path, dry_run=True)
+        return next((j for j in sch.jobs if j.name == "quote_stream"), None)
+
+    assert job() is None
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "quote_stream.json").write_text('{"symbols": ["0050"]}', encoding="utf-8")
+    assert job(scheduler_quote_stream_enabled=False) is None
+    found = job()
+    assert found.module == "bot.quote_stream" and found.extra_args == ["--root", str(tmp_path), "--until", "13:35"]
+    assert (found.window_start, found.window_end) == (dt.time(8, 30), dt.time(13, 30))
+    assert scheduler.QUOTE_STREAM_TIMEOUT_SECONDS > 5 * 3600 + 5 * 60
+
+
+def test_stream_job_does_not_block_scheduler_restart(tmp_path, monkeypatch):
+    from bot.tray import control
+    monkeypatch.setattr(control, "running_jobs", lambda root: ["quote_stream", "smile_watch", "research"])
+    assert control.blocking_jobs(tmp_path) == ["research"]
+
+
+def test_module_has_no_order_calls():
+    source = (qs.__file__ and open(qs.__file__, encoding="utf-8").read())
+    for word in ("place_order", "activate_ca", "cancel_order", "update_order", "simulation=False"):
+        assert word not in source
+
+
+def test_freshness_reports_stream_only_when_configured(tmp_path):
+    from bot import data_freshness as fresh
+    assert fresh._quote_stream(tmp_path, at(10, 0)) == []
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "quote_stream.json").write_text("{}", encoding="utf-8")
+    assert fresh._quote_stream(tmp_path, at(10, 0), SimpleNamespace(scheduler_quote_stream_enabled=False)) == []
+    down = fresh._quote_stream(tmp_path, at(10, 0))[0]
+    assert down["status"] == fresh.WARN and "沒有在跑" in down["detail"]
+    atomic_json(tmp_path / qs.STATE_REL, {
+        "heartbeat": at(10, 0).isoformat(), "connected": True, "subscribed": {"tick": 3, "bidask": 3},
+        "reconnects": 0, "archive": {"written": 9, "errors": 0}, "stats": {"ticks": 9, "latency_p95_seconds": 0.4}})
+    up = fresh._quote_stream(tmp_path, at(10, 0, 3))[0]
+    assert up["status"] == fresh.OK and "tick 3 檔" in up["detail"] and "0.4 秒" in up["detail"]
+    assert fresh._quote_stream(tmp_path, at(15, 0))[0]["status"] == fresh.INFO
+    atomic_json(tmp_path / "data" / "ticks" / DAY.isoformat() / "_summary.json", {
+        "date": DAY.isoformat(), "ticks": 120, "bidasks": 300, "latency_p95_seconds": 0.5, "reconnects": 1,
+        "longest_gap_seconds": 12.0, "archive": {"written": 420, "errors": 0}})
+    done = fresh._quote_stream(tmp_path, at(15, 0))[0]
+    assert done["status"] == fresh.OK and "成交 120 筆" in done["detail"] and done["extra"]["latest"] == DAY.isoformat()
+    late = fresh._quote_stream(tmp_path, at(15, 0) + dt.timedelta(days=2))[0]
+    assert late["status"] == fresh.WARN and "沒有摘要" in late["detail"]

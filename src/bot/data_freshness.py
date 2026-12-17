@@ -496,6 +496,53 @@ def _odd_lot(root: Path, now: dt.datetime) -> Dict[str, Any]:
     return check
 
 
+def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
+    """永豐串流行情（bot.quote_stream）：盤中看它是不是活著，其他時間看最近一天的摘要。沒有啟用就不列。"""
+    name = "串流行情（永豐）"
+    if not (root / "config" / "quote_stream.json").exists() or not getattr(
+            settings, "scheduler_quote_stream_enabled", True):
+        return []
+    from bot.quote_stream import TICKS_REL, status
+    clock = now.timetz().replace(tzinfo=None)
+    if now.weekday() < 5 and dt.time(8, 35) <= clock < dt.time(13, 30):
+        live = status(root, now)
+        if not live.get("running"):
+            return [_check(name, WARN, "交易時段內串流沒有在跑：" + str(
+                live.get("reason") or f"心跳 {live.get('heartbeat_age_seconds')} 秒前、connected={live.get('connected')}"))]
+        stats = live.get("stats") or {}
+        archive = live.get("archive") or {}
+        problems = []
+        if archive.get("errors"):
+            problems.append(f"存檔寫入失敗 {archive['errors']} 次")
+        if live.get("dropped"):
+            problems.append(f"超出訂閱額度 {len(live['dropped'])} 檔")
+        if live.get("failed"):
+            problems.append(f"訂閱失敗 {len(live['failed'])} 個")
+        detail = (f"串流中：tick {(live.get('subscribed') or {}).get('tick', 0)} 檔、已收 {stats.get('ticks', 0)} 筆成交、"
+                  f"延遲第 95 百分位 {stats.get('latency_p95_seconds')} 秒、重連 {live.get('reconnects', 0)} 次")
+        return [_check(name, WARN if problems else OK, detail + ("；" + "；".join(problems) if problems else ""))]
+    summaries = sorted((root / TICKS_REL).glob("*/_summary.json")) if (root / TICKS_REL).is_dir() else []
+    if not summaries:
+        return [_check(name, INFO, "還沒有任何一天的串流摘要")]
+    try:
+        last = json.loads(summaries[-1].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [_check(name, WARN, f"{summaries[-1].parent.name} 的摘要無法讀取")]
+    day = str(last.get("date") or summaries[-1].parent.name)
+    lag = weekday_lag(day, expected_market_date(now, ready_hour=14))
+    problems = []
+    if (last.get("archive") or {}).get("errors"):
+        problems.append(f"存檔寫入失敗 {last['archive']['errors']} 次")
+    if lag is None or lag >= 1:
+        problems.append("最近一個交易日沒有摘要")
+    if not last.get("ticks"):
+        problems.append("整天沒有收到成交（休市日屬正常）")
+    detail = (f"最近一次 {day}：成交 {last.get('ticks', 0)} 筆、五檔 {last.get('bidasks', 0)} 筆、"
+              f"延遲第 95 百分位 {last.get('latency_p95_seconds')} 秒、重連 {last.get('reconnects', 0)} 次、"
+              f"盤中最長 {last.get('longest_gap_seconds')} 秒沒有事件")
+    return [_check(name, WARN if problems else OK, detail + ("；" + "；".join(problems) if problems else ""), latest=day)]
+
+
 def _balance_sheet(root: Path, now: dt.datetime) -> Dict[str, Any]:
     """資產負債表與現金流量（#69）：最新已知的一季（法定期限隔天起）應該已經入庫。"""
     import sqlite3
@@ -558,6 +605,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _shareholding(root, now),
         lambda: _trading_alerts(root, now),
         lambda: _odd_lot(root, now),
+        lambda: _quote_stream(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
     ]

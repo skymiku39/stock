@@ -8,7 +8,8 @@
   ``browse``（瀏覽、問答，5 分鐘內）。同一檔在有效期內不重查，所有行程共用同一份快取。
 - 對 MIS 自我節流：一次請求最多 50 檔、兩次請求至少間隔 2 秒（社群回報的上限是 5 秒 3 次）；
   失敗就退避 30 → 60 → 120 … 秒，退避期間不再打 MIS，直接走後備。
-- 後備順序：MIS → 富果（有金鑰才用，受它自己的額度管）→ 資料庫最近一個交易日的收盤價。
+- 來源順序：永豐串流（``bot.quote_stream`` 在跑、設定允許供價、而且這檔的報價夠新才用）→ MIS →
+  富果（有金鑰才用，受它自己的額度管）→ 資料庫最近一個交易日的收盤價。
 - 每一筆報價都帶來源、報價時間、年齡與品質：``live``（盤中、夠新）、``indicative``（試撮價，
   或買賣價差太寬、收盤後才拿到的委買委賣中間價，不能當成交價）、``delayed``（盤中但太舊）、
   ``close``（收盤後或後備的收盤價）、``none``。``is_trade_price`` 另外標出價格是不是真的成交價：
@@ -179,6 +180,11 @@ def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float, odd_lot
     return got
 
 
+def _stream_quotes(root: Path, symbols: List[str], now: dt.datetime) -> Dict[str, dict]:
+    from bot.quote_stream import read_stream_quotes
+    return read_stream_quotes(root, symbols, now)
+
+
 def _db_closes(root: Path, symbols: Iterable[str]) -> Dict[str, dict]:
     import sqlite3
     path = Path(root) / "data" / "stock.db"
@@ -207,6 +213,7 @@ class QuoteService:
     def __init__(self, root: Path, *, mis: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  mis_odd: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  fugle: Any = None, closes: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
+                 stream: Optional[Callable[[List[str], dt.datetime], Dict[str, dict]]] = None,
                  now: Callable[[], dt.datetime] = now_tw, sleep: Callable[[float], None] = time.sleep,
                  timeout: float = 10.0, logger=None):
         self.root = Path(root)
@@ -216,10 +223,11 @@ class QuoteService:
             lambda symbols: _mis_fetch(symbols, self.root, timeout, odd_lot=True, logger=logger))
         self._fugle = fugle
         self._closes = closes or (lambda symbols: _db_closes(self.root, symbols))
+        self._stream = stream or (lambda symbols, now: _stream_quotes(self.root, symbols, now))
         self._now, self._sleep = now, sleep
         self.logger = logger or get_logger("quotes", log_dir=self.root / "log")
         self.stats = {"cache_hits": 0, "mis_requests": 0, "mis_skipped_backoff": 0, "fugle": 0, "db_close": 0,
-                      "lock_misses": 0}
+                      "lock_misses": 0, "stream": 0}
         self.last_claim_registered = True       # 最近一次排時槽有沒有寫進共用檔（False＝別的行程看不到這一次）
 
     # ---- 快取與節流（跨行程共用一個檔案）----
@@ -310,8 +318,10 @@ class QuoteService:
 
     # ---- 主流程 ----
     def get(self, symbols: Sequence[str], *, tier: str = "watch", max_age: Optional[float] = None,
-            fallback: bool = True, odd_lot: bool = False) -> Dict[str, dict]:
-        """odd_lot=True 查盤中零股的報價（另一份快取）；零股沒有後備來源，查不到就是 none。"""
+            fallback: bool = True, odd_lot: bool = False, stream: bool = True) -> Dict[str, dict]:
+        """odd_lot=True 查盤中零股的報價（另一份快取）；零股沒有後備來源，查不到就是 none。
+
+        stream=False 不讀永豐串流（要拿 MIS 來核對串流時用）。"""
         age = float(TIERS[tier] if max_age is None else max_age)
         prefix = "odd:" if odd_lot else ""
         fallback = fallback and not odd_lot
@@ -320,7 +330,20 @@ class QuoteService:
         state = self._load()
         cache = state.get("quotes", {})
         found: Dict[str, dict] = {}
-        for s in wanted:
+        if stream and not odd_lot:
+            # 串流比任何快取都新，所以排在最前面，也不寫進共用快取（串流的狀態檔本身就是共用的）。
+            # 只收盤中夠新、或試撮／收盤的報價；盤中太久沒更新的（冷門股只訂 tick 時）交給 MIS。
+            try:
+                streamed = self._stream(wanted, now) or {}
+            except Exception as exc:  # noqa: BLE001 - 串流狀態檔有問題就當成沒有串流
+                self.logger.warning("串流報價讀取失敗：%s", type(exc).__name__)
+                streamed = {}
+            for s, q in streamed.items():
+                if s in wanted and isinstance(q, dict) and grade(q, now).get("quality") in (
+                        "live", "indicative", "close"):
+                    found[s] = q
+                    self.stats["stream"] += 1
+        for s in [s for s in wanted if s not in found]:
             cached = cache.get(prefix + s)
             if (isinstance(cached, dict) and isinstance(cached.get("price"), (int, float))
                     and not isinstance(cached.get("price"), bool) and self._fresh_enough(cached, age, now)):
