@@ -61,6 +61,22 @@ def test_model_view_drops_monthly_revenue_comparisons_the_row_already_states():
     assert item['analysis']['comparisons'][2]['change_pct'] == 11.111111111   # 存檔的完整版不動
 
 
+def test_report_echoing_the_trimmed_analysis_is_not_rejected():
+    from bot.research_analysis import analyze
+    row = {'資料年月': '11510', '營業收入-當月營收': '110', '營業收入-上月營收': '100',
+           '營業收入-上月比較增減(%)': '10.00'}
+    item = {'ticker': '2330', 'sources': [{'evidence_id': 'd1', 'source_document_id': 'doc', 'row': row}]}
+    item['analysis'] = analyze(item)
+    shown = model_view([item])[0]['analysis']
+    assert shown != item['analysis']
+    report = {'ticker': '2330', 'summary': 's', 'limitations': ['l'], 'analysis': shown,
+              'observations': [{'evidence_id': 'd1', 'field': '資料年月', 'value': '11510'}]}
+    validate_report(report, item)                       # 抄回看到的精簡版：通過
+    validate_report({**report, 'analysis': item['analysis']}, item)   # 完整版：照舊通過
+    with pytest.raises(ValueError):                     # 竄改過的：照舊拒收
+        validate_report({**report, 'analysis': {**shown, 'status': 'ready'}}, item)
+
+
 def test_audit_still_accepts_receipts_saved_with_the_previous_view():
     item = {'ticker': 'TSM', 'analysis': {'version': 1, 'input_fingerprint': 'abc'},
             'sources': [_sec('e1')]}

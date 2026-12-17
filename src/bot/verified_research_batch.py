@@ -293,7 +293,12 @@ def validate_report(report, item):
     from bot.research_analysis import validate_analysis
     if not isinstance(report, dict) or report.get('ticker') != item['ticker']:
         raise ValueError('ticker mismatch')
-    validate_analysis(report, item)
+    # 模型若把看到的 analysis（model_view 的精簡版）原樣抄回，視同沒有改動；
+    # 其餘情況（含存檔的完整版）仍須與重新計算的結果完全一致。
+    echoed = ('analysis' in report and 'analysis' in item
+              and report['analysis'] == _view_analysis(item['analysis'], item['sources']))
+    if not echoed:
+        validate_analysis(report, item)
     if not isinstance(report.get('summary'), str) or not report['summary'].strip():
         raise ValueError('missing summary')
     if not isinstance(report.get('limitations'), list) or not report['limitations']:
