@@ -1,7 +1,9 @@
 """每日研究跑完後，送一則精簡摘要到 Telegram 與 Discord（#83）。
 
 只報進度與缺口，不含買賣建議。同一天的通知分三級：模型被擋（完全沒有新產出）、部分完成、全部完成；
-每一級一天最多送一次，而且只在比上一則「更好」時才送，所以重跑不會洗版。
+只在比上一則「更好」時才送：升級一定送；同一級只有完成檔數比上一則多出名單的 10% 以上才補送一則進度。
+一天最多 MAX_PER_DAY 則，最後一則保留給升級，所以重跑不會洗版。
+「不研究」的標的（沒有財報來源、同公司重複代號）不算待完成；今天抓不到資料的排除會重試，仍算待完成。
 各頻道的結果寫在 data/daily_research/<日期>/notify.json；兩個頻道都沒送出時不記錄，下次再試。
 只有一個頻道失敗時，之後同一級的執行只對失敗的那個頻道補送，最多 MAX_RETRIES 次。
 """
@@ -16,6 +18,8 @@ from bot.utils import get_logger, now_tw
 
 RANK = {"blocked": 0, "partial": 1, "complete": 2}
 CHANNELS = ("telegram", "discord")
+MAX_PER_DAY = 3   # 一天最多幾則（不含對失敗頻道的補送）
+PROGRESS_SHARE = 0.10  # 同一級要多完成名單的幾成才補送進度
 MAX_RETRIES = 3  # 單一頻道失敗後最多補送幾次（每日研究一天會跑很多輪）
 _LABEL = {"blocked": "模型無法使用，今天還沒有研究產出", "partial": "部分完成", "complete": "全部完成"}
 
@@ -32,12 +36,17 @@ def summary_text(state: dict) -> str:
     kind = kind_of(state)
     requested = int(state.get("requested") or 0)
     pending = state.get("pending") or []
+    skipped = state.get("excluded_permanent")
+    skipped = skipped if isinstance(skipped, list) else (state.get("excluded") or [])
     lines = [f"每日研究｜{state.get('date', '')}｜{_LABEL[kind]}",
              f"完成 {int(state.get('completed') or 0)} / {requested} 檔；"
              f"研究條件齊備 {int(state.get('research_completed') or 0)} 檔；"
-             f"排除 {len(state.get('excluded') or [])} 檔；待完成 {len(pending)} 檔。"]
+             f"不研究 {len(skipped)} 檔；待完成 {len(pending)} 檔。"]
+    breakdown = state.get("excluded_breakdown") or {}
+    if breakdown:
+        lines.append("不研究（重跑也不會變）：" + "、".join(f"{label} {count}" for label, count in breakdown.items()))
     if pending and kind != "blocked":
-        lines.append("待完成：" + "、".join(str(t) for t in pending[:8]) + ("…" if len(pending) > 8 else ""))
+        lines.append("待完成（會再重試）：" + "、".join(str(t) for t in pending[:8]) + ("…" if len(pending) > 8 else ""))
     capped = state.get("rejected_capped") or []
     if capped:
         lines.append(f"其中 {len(capped)} 檔當天拒收已達上限，停到隔天：" + "、".join(str(t) for t in capped[:8])
@@ -68,7 +77,14 @@ def summary_text(state: dict) -> str:
 def should_send(previous: dict, state: dict) -> bool:
     if previous.get("date") != state.get("date") or previous.get("kind") not in RANK:
         return True
-    return RANK[kind_of(state)] > RANK[previous["kind"]]
+    kind = kind_of(state)
+    if RANK[kind] != RANK[previous["kind"]]:
+        return RANK[kind] > RANK[previous["kind"]]
+    # 同一級：完成檔數明顯增加才補送一則，並留最後一則給升級（例如 12-12 的 296 → 427）。
+    if kind == "blocked" or int(previous.get("sent") or 1) >= MAX_PER_DAY - 1:
+        return False
+    gain = int(state.get("completed") or 0) - int(previous.get("completed") or 0)
+    return gain >= max(1, PROGRESS_SHARE * int(state.get("requested") or 0))
 
 
 def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None,
@@ -113,9 +129,12 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 results[name] = "failed"
         record = {"date": state["date"], "kind": kind_of(state), "completed": int(state.get("completed") or 0),
                   "results": results, "sent_at": now_tw().isoformat()}
+        record["sent"] = int(previous.get("sent") or 1) if previous.get("date") == state["date"] and previous.get("kind") in RANK else 0
         if retry:
-            record.update(sent_at=previous.get("sent_at", record["sent_at"]),
+            record.update(completed=int(previous.get("completed") or 0), sent_at=previous.get("sent_at", record["sent_at"]),
                           retries=int(previous.get("retries") or 0) + 1, retried_at=now_tw().isoformat())
+        else:
+            record["sent"] += 1
         failed = [n for n in CHANNELS if results[n] == "failed"]
         if failed:
             get_logger("research_notify", log_dir=Path(root) / "log").warning(

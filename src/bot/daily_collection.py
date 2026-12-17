@@ -436,6 +436,12 @@ def _llm_usage_line(root, date):
         return f"模型用量：讀取失敗（{type(exc).__name__}: {exc}）"
 
 
+def _breakdown_text(state):
+    """不研究的標的依原因分類，例如「（同公司重複代號 36、該市場沒有財報來源 28）」。"""
+    parts = [f"{label} {count}" for label, count in (state.get("excluded_breakdown") or {}).items()]
+    return "（" + "、".join(parts) + "）" if parts else ""
+
+
 def _write_daily_summary(root, state):
     date = state["date"]
     inputs = state.get("daily_inputs", {})
@@ -445,7 +451,8 @@ def _write_daily_summary(root, state):
              f"擷取時段：{labels.get(inputs.get('period'), '未確認')}；行情日期依原始來源標示。",
              f"整體狀態：{state.get('phase', 'collecting')}；完整：{state.get('complete', False)}",
              f"資料摘要：{state.get('completed', 0)} / {state.get('requested', 0)}；"
-             f"排除 {len(state.get('excluded', []))}，待完成 {len(state.get('pending', []))}。",
+             f"不研究 {len(state.get('excluded_permanent', state.get('excluded', [])))}"
+             f"{_breakdown_text(state)}，待完成 {len(state.get('pending', []))}。",
              f"研究條件齊備：{state.get('research_completed', 0)} / {state.get('requested', 0)}；"
              f"不同資料組：{state.get('unique_input_sets', 0)}。"]
     capped = state.get("rejected_capped") or []

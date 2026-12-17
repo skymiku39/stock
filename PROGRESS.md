@@ -131,6 +131,13 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-17 每日研究通知：排除不再算待完成（分支 `fix/research-notify-pending-excluded`，已推送；沒有對應 issue，未開 PR）**：
+  - 起因：使用者問 Discord 為什麼又是「部分完成」。12-14 通知的「待完成 78」和「排除 78」是同一批（同公司重複代號、沒有財報來源的市場），重跑不會變少；另外「全部完成」要求每一檔都研究條件齊備，當天 232 檔不齊備，所以永遠到不了。
+  - 排除分兩種（`research_symbols.permanent_exclusion`）：重跑也不會變的（同公司重複代號、該市場沒有財報來源、該公司沒有設定財報來源、代號無法辨識）算「不研究」，寫在 `excluded_permanent`、`excluded_breakdown`；其餘的排除（連線逾時、當天沒收集到、解析失敗）仍算 `pending`。為什麼不把排除全部移出待完成：12-13 對外連線逾時那天 241 檔是「not collected today」的排除，全部移出會把斷線的一天報成完成。
+  - 決策（使用者同意）：`complete` 改成「能做的都做完、資料收集齊全」，不再要求研究條件齊備。為什麼：齊備與否是資料目標湊不湊得齊，重跑不會改變；齊備檔數照樣列在通知與 `summary.txt`。
+  - 通知同一級補送進度：完成檔數比上一則多出名單的 10% 以上才補送，一天最多 3 則、最後一則留給升級（`MAX_PER_DAY`、`PROGRESS_SHARE`）。為什麼：12-12 凌晨送出 296 / 467 後做到 427，同一級不重送所以看不到。
+  - 還沒解決：以 12-14 的狀態檔試算，仍有 6 檔每天都會留在待完成（`009150 KS`、`8750 JP`、`IFX GY` 解析失敗，`ANT`、`ANT US` 沒有會計數字，`REM US` 身分不明），其中 `IFX GY` 是程式錯誤（`'NoneType' object has no attribute 'group'`）。這幾檔修好或歸類之前，通知仍會是「部分完成」。
+  - 測試：全套 2548 通過、1 失敗。失敗的是 `tests/test_overnight_brief.py::test_b8_no_collect_skips_collectors`（測試裡真的去送 Telegram，被 conftest 擋下），在 master 上原本就失敗，與這次修改無關。
 - **2026-12-16 當沖路線盤點（只盤點，沒有改程式、沒有動 `.env`）**：
   - 現況：當沖策略（`ConfigurableStrategy`、`EtfFollowStrategy`）程式碼還在，模擬環境下不用解除封存就能跑，但 06-11 之後沒有實際跑過。微笑模擬盤只在 11-17 跑過約 5 分鐘（`data/simulation/data/`）；每天在跑的只有 1514 的盯盤提醒。`data/intraday/` 只有 09-20、10-12 兩天，沒有可供當沖回測的連續 tick 存檔。
   - 真實委託的閘門：當沖策略是 `RUN_MODE=trade` + `SIMULATION=false` + 解除封存三個設定；微笑策略另有四處寫死的檢查（`docs/broker-fill-acceptance-plan.md` 第二節），要改程式才送得出去。
