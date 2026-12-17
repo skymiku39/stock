@@ -232,9 +232,9 @@ def test_repeated_report_packets_share_replay_checks_only_within_one_audit(tmp_p
                 quality_status="ok", evidence_json=json.dumps([packet, packet])))
     calls = []
     original = source_audit_cli.is_source_document_replayable
-    def check(*args):
+    def check(*args, **kwargs):
         calls.append(True)
-        return original(*args)
+        return original(*args, **kwargs)
     monkeypatch.setattr(source_audit_cli, "is_source_document_replayable", check)
     first = audit_project(tmp_path)
     assert calls == [True]
