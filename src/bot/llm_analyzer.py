@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from bot.llm_log import LlmCallLogger, analysis_record_id, get_call_logger
+from bot.llm_log import LlmCallLogger, LlmCallRecord, analysis_record_id, get_call_logger
 from bot.prompt_registry import PromptRegistry, PromptTemplate, get_registry
 from bot.utils import get_logger
 from bot.config import Settings
@@ -296,7 +296,8 @@ def call_usage(meta: Dict[str, Any]) -> Dict[str, Any]:
             usage[key] = value
     if not usage:
         return usage
-    for key in ("stop_reason", "truncated"):
+    # processing／batch_id：Message Batches 的結果（半價；llm_log.add_cost 據此打折）
+    for key in ("stop_reason", "truncated", "processing", "batch_id"):
         if meta.get(key):
             usage[key] = meta[key]
     if meta.get("model"):
@@ -306,6 +307,82 @@ def call_usage(meta: Dict[str, Any]) -> Dict[str, Any]:
 
 # gemini_call 的 info 帶 truncated=True 時（輸出停在 max_tokens），直接使用文字的呼叫端要附上這則警告。
 TRUNCATED_WARNING = "模型輸出因長度上限被截斷，內容不完整"
+
+
+def prepare_call(
+    prompt_id: str,
+    *,
+    registry: Optional[PromptRegistry] = None,
+    root: Optional[Path] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    variables: Optional[Dict[str, Any]] = None,
+) -> tuple[PromptTemplate, Dict[str, Any]]:
+    """渲染前的準備：載入 prompt、整理執行紀錄要用的 metadata。
+
+    ``gemini_call`` 與每日研究的 Message Batches 路徑共用，兩邊寫出的紀錄才會相同。
+    """
+    variables = variables if variables is not None else {}
+    # Keep prompt loading scoped to the same root as the DB/audit log.  Without
+    # this, ``stock-ask --root X`` launched from another CWD could silently use
+    # a different project's prompt set (or fail to find query_plan at all).
+    reg = registry or get_registry(
+        (Path(root) / "prompts") if root is not None else None
+    )
+    prompt = reg.get(prompt_id)
+    if prompt is None:
+        raise KeyError(f"Prompt 不存在: {prompt_id}")
+
+    record_metadata = dict(metadata or {})
+    if prompt_id in {"daily_brief", "us_market_brief"}:
+        from bot.pipeline_brief import validate_brief_call
+        validate_brief_call(root=root or Path.cwd(), task=prompt_id,
+                            variables=variables, metadata=record_metadata)
+    # 呼叫端常把 ticker 放在 prompt 變數而非 metadata；在 audit mirror
+    # 前自動補上，避免分析歷史失去股票關聯。
+    if not record_metadata.get("ticker"):
+        for candidate in ("ticker", "symbol"):
+            if variables.get(candidate):
+                record_metadata["ticker"] = str(variables[candidate])
+                break
+    if root is not None:
+        record_metadata.setdefault("project_root", str(Path(root)))
+    return prompt, record_metadata
+
+
+def record_call(
+    prompt: PromptTemplate,
+    *,
+    model: str,
+    rendered: str,
+    text: Optional[str],
+    meta: Dict[str, Any],
+    record_metadata: Dict[str, Any],
+    call_logger: Optional[LlmCallLogger] = None,
+    root: Optional[Path] = None,
+) -> tuple[bool, LlmCallRecord]:
+    """把一次實際送出的模型呼叫寫進 JSONL 與 ``llm_runs``（含用量）；回傳 (是否成功, 紀錄)。
+
+    同步呼叫（``gemini_call``）與 Message Batches 的結果都經過這裡，稽核找得到同樣的欄位。
+    """
+    log = call_logger or get_call_logger(root=root)
+    success = text is not None and not meta.get("error")
+    usage = call_usage(meta)
+    record = log.record(
+        prompt_id=prompt.id,
+        prompt_version=prompt.version,
+        model=model,
+        input_text=rendered,
+        output_text=text or "",
+        latency_ms=meta.get("latency_ms", 0),
+        tokens_in=usage.get("input_tokens"),
+        tokens_out=usage.get("output_tokens"),
+        success=success,
+        error=str(meta.get("error", "")),
+        # 用量另外複製一份寫進執行紀錄（llm_runs.metadata_json）；不放進 record_metadata，
+        # 因為簡報的 input_provenance 與快取用的是同一個物件。
+        metadata={**record_metadata, "usage": usage} if usage else record_metadata,
+    )
+    return success, record
 
 
 def gemini_call(
@@ -323,31 +400,9 @@ def gemini_call(
     Returns:
         (raw_text, info)，info 包含 prompt_id/prompt_version/latency_ms/tokens 等。
     """
-    # Keep prompt loading scoped to the same root as the DB/audit log.  Without
-    # this, ``stock-ask --root X`` launched from another CWD could silently use
-    # a different project's prompt set (or fail to find query_plan at all).
-    reg = registry or get_registry(
-        (Path(root) / "prompts") if root is not None else None
-    )
+    prompt, record_metadata = prepare_call(prompt_id, registry=registry, root=root,
+                                           metadata=metadata, variables=vars)
     log = call_logger or get_call_logger(root=root)
-    prompt = reg.get(prompt_id)
-    if prompt is None:
-        raise KeyError(f"Prompt 不存在: {prompt_id}")
-
-    record_metadata = dict(metadata or {})
-    if prompt_id in {"daily_brief", "us_market_brief"}:
-        from bot.pipeline_brief import validate_brief_call
-        validate_brief_call(root=root or Path.cwd(), task=prompt_id,
-                            variables=vars, metadata=record_metadata)
-    # 呼叫端常把 ticker 放在 prompt 變數而非 metadata；在 audit mirror
-    # 前自動補上，避免分析歷史失去股票關聯。
-    if not record_metadata.get("ticker"):
-        for candidate in ("ticker", "symbol"):
-            if vars.get(candidate):
-                record_metadata["ticker"] = str(vars[candidate])
-                break
-    if root is not None:
-        record_metadata.setdefault("project_root", str(Path(root)))
     info: Dict[str, Any] = {
         "prompt_id": prompt.id,
         "prompt_version": prompt.version,
@@ -412,23 +467,8 @@ def gemini_call(
     if meta.get('deferred'):
         # No model call occurred. Do not manufacture a failed execution receipt.
         return None, info
-    success = text is not None and not meta.get("error")
-    usage = call_usage(meta)
-    record = log.record(
-        prompt_id=prompt.id,
-        prompt_version=prompt.version,
-        model=client.model,
-        input_text=rendered,
-        output_text=text or "",
-        latency_ms=meta.get("latency_ms", 0),
-        tokens_in=usage.get("input_tokens"),
-        tokens_out=usage.get("output_tokens"),
-        success=success,
-        error=str(meta.get("error", "")),
-        # 用量另外複製一份寫進執行紀錄（llm_runs.metadata_json）；不放進 record_metadata，
-        # 因為簡報的 input_provenance 與快取用的是同一個物件。
-        metadata={**record_metadata, "usage": usage} if usage else record_metadata,
-    )
+    success, record = record_call(prompt, model=client.model, rendered=rendered, text=text, meta=meta,
+                                  record_metadata=record_metadata, call_logger=log, root=root)
     info["analysis_id"] = analysis_record_id(record)
     if "input_provenance" in info:
         info["input_provenance"]["analysis_id"] = info["analysis_id"]
@@ -742,5 +782,7 @@ __all__ = [
     "gemini_call",
     "logic_check",
     "logic_to_dict",
+    "prepare_call",
+    "record_call",
     "validate_presentation_payload",
 ]
