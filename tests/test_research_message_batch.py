@@ -564,3 +564,93 @@ def test_yesterdays_unfinished_batch_is_canceled_before_submitting_today(env):
     assert env.fake.canceled == ['msgbatch_old']
     assert json.loads(previous.read_text(encoding='utf-8'))['status'] == 'closed_next_day'
     assert pending(env)['batch_id'] == 'msgbatch_1'
+
+
+def _yesterday(env, payload):
+    path = env.root / 'data/daily_research/2026-12-16/verified' / vrb.PENDING_BATCH_FILE
+    write_json(path, {'date': '2026-12-16', **payload})
+    return path
+
+
+def _old_batch(env, status='in_progress'):
+    env.fake.batches['msgbatch_old'] = SimpleNamespace(
+        id='msgbatch_old', processing_status=status, created_at=at(23, day=16),
+        request_counts=SimpleNamespace(processing=2, succeeded=0, errored=0, canceled=0, expired=0))
+
+
+def test_yesterdays_batch_is_rechecked_every_round_until_it_is_closed(env, monkeypatch):
+    _old_batch(env)
+    previous = _yesterday(env, {'status': 'submitted', 'batch_id': 'msgbatch_old', 'requests': {}})
+    real_cancel = claude_batch.cancel
+
+    def flaky(sdk, batch_id, *, model=''):
+        if batch_id == 'msgbatch_old':
+            raise claude_batch.BatchError('unreachable: APITimeoutError')
+        return real_cancel(sdk, batch_id, model=model)
+    monkeypatch.setattr(claude_batch, 'cancel', flaky)
+    assert vrb._main(env.args) == 3                  # 今天的批次照樣送出
+    assert pending(env)['status'] == 'submitted'
+    assert json.loads(previous.read_text(encoding='utf-8'))['status'] == 'submitted'
+    monkeypatch.setattr(claude_batch, 'cancel', real_cancel)
+    env.clock[0] = at(1, 10)
+    assert vrb._main(env.args) == 3                  # 今天已是 submitted，前一天的仍會再處理
+    assert env.fake.canceled == ['msgbatch_old']
+    assert json.loads(previous.read_text(encoding='utf-8'))['status'] == 'closed_next_day'
+    env.clock[0] = at(1, 20)
+    vrb._main(env.args)
+    assert env.fake.canceled == ['msgbatch_old']     # 變成終態後不再查
+
+
+def test_yesterdays_uncertain_submission_is_looked_up_and_canceled_when_confirmed(env):
+    _old_batch(env)
+    previous = _yesterday(env, {'status': 'submitting', 'created_after': at(22, 59, day=16).isoformat(),
+                                'requests': {'vr-a-001': {}, 'vr-a-002': {}}})
+    assert vrb._main(env.args) == 3
+    assert env.fake.canceled == ['msgbatch_old']
+    closed = json.loads(previous.read_text(encoding='utf-8'))
+    assert closed['status'] == 'closed_next_day' and closed['batch_id'] == 'msgbatch_old'
+
+
+def test_yesterdays_unconfirmable_batch_is_closed_with_a_warning(env, capsys):
+    previous = _yesterday(env, {'status': 'lookup_failed', 'api_errors': 2})
+    assert vrb._main(env.args) == 3
+    assert env.fake.canceled == []
+    assert json.loads(previous.read_text(encoding='utf-8'))['status'] == 'closed_next_day'
+    assert 'could not be confirmed' in capsys.readouterr().out
+    listed = env.fake.listed
+    env.clock[0] = at(1, 10)
+    vrb._main(env.args)
+    assert env.fake.listed == listed                 # 不再每輪重查前一天
+
+
+def test_definite_errors_on_a_submitted_batch_give_up_after_three_rounds(env, monkeypatch, capsys):
+    vrb._main(env.args)
+
+    def gone(*a, **kw):
+        raise claude_batch.BatchError('HTTP 404: batch not found', 404)
+    monkeypatch.setattr(claude_batch, 'retrieve', gone)
+    for minute in (10, 20):
+        env.clock[0] = at(1, minute)
+        assert vrb._main(env.args) == 3
+        assert pending(env)['status'] == 'submitted' and env.sync == []
+    env.clock[0] = at(1, 30)
+    assert vrb._main(env.args) == 3
+    state = pending(env)
+    assert state['status'] == 'abandoned' and state['batch_id'] == 'msgbatch_1'
+    assert env.sync == [['1101'], ['2330'], ['2454']]
+    assert 'ERROR: Message batch msgbatch_1' in capsys.readouterr().out
+
+
+def test_only_consecutive_definite_errors_count(env, monkeypatch):
+    vrb._main(env.args)
+    errors = iter([claude_batch.BatchError('HTTP 404: nope', 404), claude_batch.BatchError('HTTP 404: nope', 404),
+                   claude_batch.BatchError('unreachable: APITimeoutError'),
+                   claude_batch.BatchError('HTTP 404: nope', 404)])
+
+    def flaky(*a, **kw):
+        raise next(errors)
+    monkeypatch.setattr(claude_batch, 'retrieve', flaky)
+    for minute in (10, 20, 30, 40):
+        env.clock[0] = at(1, minute)
+        vrb._main(env.args)
+    assert pending(env)['status'] == 'submitted' and pending(env)['definite_errors'] == 1 and env.sync == []

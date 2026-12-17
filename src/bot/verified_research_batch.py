@@ -354,6 +354,8 @@ BATCH_CANCEL_GRACE_SECONDS = 900
 BATCH_CANCEL_POLL_SECONDS = 60
 # 截止時間後還不能確定有沒有送出過批次（list 失敗）時，最多重試幾輪才改走同步
 BATCH_LOOKUP_ERROR_LIMIT = 3
+# 已送出的批次查詢／取回連續遇到確定性錯誤（4xx，例如 404）幾輪後放手改走同步
+BATCH_DEFINITE_ERROR_LIMIT = 3
 BATCH_PROMPT_ID = 'verified_research_batch'
 
 
@@ -480,8 +482,13 @@ def _recover_batch(sdk, model, today, marker):
 
 
 def _settle_previous_day(sdk, model, out, today):
-    """每日研究的輸出目錄按日期分：跨午夜才回來時讀不到前一天的狀態檔。送出今天的批次前，
-    看前一天同名目錄的狀態檔，還沒結束的批次取消掉（結果不採用：報告只收當天的）。"""
+    """每日研究的輸出目錄按日期分：跨午夜才回來時讀不到前一天的狀態檔。每一輪都看前一天同名目錄的
+    狀態檔，直到它變成終態為止：還沒結束的批次取消掉（結果不採用：報告只收當天的）。
+
+    前一天停在 submitting／lookup_failed（不確定有沒有送出）時，用和今天相同的 batches.list 邏輯找回；
+    找得到而且確認是自己的才取消，找不到或無法確認就記一行警告、標成終態，不再每輪重查。
+    API 暫時失敗時不改狀態，下一輪再試。
+    """
     from datetime import date, timedelta
     from bot import claude_batch
     out = Path(out)
@@ -493,8 +500,27 @@ def _settle_previous_day(sdk, model, out, today):
     previous = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     path = out.parent.parent / previous / out.name / PENDING_BATCH_FILE
     record = _load_pending_batch(path)
-    if (not record or not record.get('batch_id') or record.get('verified', True) is False
-            or record.get('status') not in {'submitted', 'abandoned'}):
+    if not record:
+        return
+    status = record.get('status')
+    if status in {'submitting', 'lookup_failed'}:
+        marker = record if status == 'submitting' and record.get('created_after') else None
+        try:
+            found = _recover_batch(sdk, model, previous, marker)
+        except claude_batch.BatchError as exc:
+            print(f'WARNING: cannot look up the batch from {previous}: {exc}; retrying next round', flush=True)
+            return
+        if found is None or not found.get('verified'):
+            print(f'WARNING: the batch from {previous} could not be confirmed '
+                  f'({"not found" if found is None else "unverified " + found["batch_id"]}); '
+                  'not canceled, no further checks', flush=True)
+            record.update(status='closed_next_day', closed_at=now_tw().isoformat(),
+                          reason='previous-day batch could not be confirmed')
+            write_json(path, record)
+            return
+        record.update(batch_id=found['batch_id'], verified=True)
+    elif (status not in {'submitted', 'abandoned'} or not record.get('batch_id')
+          or record.get('verified', True) is False):
         return
     try:
         info = claude_batch.retrieve(sdk, record['batch_id'], model=model)
@@ -575,6 +601,20 @@ def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, t
             hooks['mark_blocked'](todo, reason, retry)
             return sync([], f'blocked: {reason}')
         print(f'Message batch API error: {error}', flush=True)
+        if record is not None and record.get('status') == 'submitted':
+            # 確定性錯誤（例如換了 workspace 的金鑰，查詢回 404）：等下去也不會好。連續 N 輪就放手改走同步
+            if getattr(exc, 'definite', False):
+                record['definite_errors'] = int(record.get('definite_errors') or 0) + 1
+                if record['definite_errors'] >= BATCH_DEFINITE_ERROR_LIMIT:
+                    record.update(status='abandoned', reason=f'batch API kept refusing: {error}')
+                    save(record)
+                    print(f'ERROR: Message batch {record.get("batch_id")}: {record["definite_errors"]} rounds of '
+                          f'{error}; synchronous calls instead (batch id kept)', flush=True)
+                    return sync(todo)
+                save(record)
+            elif record.get('definite_errors'):
+                record['definite_errors'] = 0     # 只算連續的確定性錯誤
+                save(record)
         if now < deadline:
             return wait(record, poll)
         if record is not None and record.get('status') == 'submitted':
@@ -590,6 +630,10 @@ def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, t
         save(record)
         return sync(todo, f'API error after the deadline ({error}); synchronous calls instead')
 
+    try:
+        _settle_previous_day(sdk, model, out, today)
+    except Exception as exc:  # 收拾前一天的批次失敗，不能擋住今天的研究
+        print(f'WARNING: previous-day batch check failed: {exc}', flush=True)
     record = _load_pending_batch(path)
     if record is not None and record.get('date') != today:
         # 別天留下的批次（輸出目錄固定時才會遇到）：還在處理就取消，紀錄移到 attempts/，今天重新算第一輪
@@ -615,10 +659,6 @@ def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, t
         elif record is not None:
             record = None   # 停在 submitting 而 list 找不到：確定沒有建立，可以重送
     if record is None or record.get('status') == 'submit_failed':
-        try:
-            _settle_previous_day(sdk, model, out, today)
-        except Exception as exc:  # 收拾前一天的批次失敗，不能擋住今天的研究
-            print(f'WARNING: previous-day batch check failed: {exc}', flush=True)
         return _submit_message_batch(root=root, out=out, today=today, attempt_id=attempt_id,
                                      source_ref=source_ref, batch_size=batch_size, todo=todo,
                                      settings=settings, claude=claude, sdk=sdk, hooks=hooks, now=now,
@@ -641,7 +681,13 @@ def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, t
         except claude_batch.BatchError as exc:
             return api_trouble(record, exc)
     batch_id = record['batch_id']
+
+    def clear_definite_errors():
+        if record.get('definite_errors'):
+            record['definite_errors'] = 0     # 只算連續的確定性錯誤
+            save(record)
     if info.processing_status != 'ended':
+        clear_definite_errors()
         if now < deadline:
             return wait(record, poll)
         if record.get('verified', True) is False:
@@ -668,7 +714,10 @@ def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, t
     try:
         rows = claude_batch.results(sdk, batch_id, model=model)
     except claude_batch.BatchError as exc:
+        if record.get('status') == 'abandoned':
+            return sync(todo, f'cannot read abandoned batch results ({exc}); synchronous calls')
         return api_trouble(record, exc)
+    clear_definite_errors()
 
     requests = record.get('requests')
     started = datetime.fromisoformat(record.get('submitted_at') or record.get('created_after') or now.isoformat())
