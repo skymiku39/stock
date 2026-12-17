@@ -131,6 +131,18 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-17 查核與修正（使用者要求「做一切能完成的工作」；全部用子任務分頭做，每個修正一個分支、已推送、還沒開 PR）**：
+  - 正式執行：排程器 12-17 09:28 已用 master 新程式重啟；今天的 Claude 呼叫都有記 token（`metadata.usage`）。
+  - **研究費用**（Claude Opus 5.5，$4／$20 每百萬 tokens）：12-17 上午 58 次呼叫，輸入 226 萬、輸出 77 萬 tokens，約 US$24.5；沒有快取命中。輸出幾乎都是報告本身（可見輸出約 80 萬字），思考很少，所以調低努力度省不了多少；PR #108 的輸入瘦身約省總額 9%。最大的槓桿是 Batch API（五折），但要改執行架構，且 Batch 不支援拒答後援 `fallbacks`——待使用者決定。
+  - **前瞻追蹤**（11-01～12-16，33 個交易日）：8 組凍結策略全部負報酬，-1.5%～-27.4%（微笑 -27.35%、C2 -12.16%、營收規則 -12.14%、低價股 -13.71%）；平倉輪數都遠少於 60，不能當證據。數字與 `data/forward_tracking/latest.md` 一致。
+  - **research 每天 exit 3 的原因**：488 檔裡有 6 檔（009150 KS、8750 JP、ANT、ANT US、IFX GY、REM US）每天以同樣的原因被排除、卻算進待完成，所以永遠是 partial、新鮮度一直說「62 天沒成功」。分類由另一個 session（分支 `fix/research-notify-pending-excluded`）處理中；其中 IFX GY 是程式錯誤，修在 `fix/ifx-release-parser`（英飛凌 Q4 兼全年財報措辭不同，兩個 pattern 比對不到 → AttributeError；改成新舊都認得，比對不到時丟 ValueError）。
+  - **#99、#100 合併後審查**：(1) #100 只認得上市 OpenAPI 網址，上櫃（`www.tpex.org.tw/openapi/...`）的 MOPS 更正仍會被蓋回 → `fix/revenue-tpex-openapi`（同分支修 `financial_history --symbols-file` 讀不了 `symbols` 鍵的名單檔）。(2) #99 不會「下一次排程就生效」：fundamentals 每天只輪 3 檔、快取 30 天才重排，那 9 檔 189 列要到 2027-01 中旬才會改回累計；要立刻修正得對 9 檔強制重跑（寫正式資料，待使用者同意）。(3) 既有問題：滾動快取回寫會用舊值或空值蓋掉資料庫較新的季報（1409 等其他業與保險業的 2026Q2 營收會變空）→ `fix/quarterly-stale-cache-overwrite`（快取比資料庫舊、或會把有值欄位變空時整列跳過；取得時間相同照寫，#99 的 189 列不受影響；唯讀模擬：14 列保留、189 列照寫）。
+  - **盯盤重複執行**：09:28 重啟後舊的 `smile_watch` 跑到 09:50，和新的同時跑（今天沒有提醒，所以沒有重複送出）。原因：排程器只有自身的單例鎖，強制結束時子行程不會跟著結束，新排程器把 running 一律改成 interrupted 再派送；盯盤沒有單一實例鎖。→ `fix/watch-stream-single-instance`：共用 `bot/process_lock.py`，`smile_watch`、`quote_stream` 登入前先拿鎖，拿不到以 0 結束（排程器只對 research／daily_inputs／collection 把 4 當 busy，其他工作回 4 會記成失敗）；暫存檔名加 PID。決策：不改排程器的啟停與子行程結束行為（job object、啟動時檢查舊 PID 是否仍活著），那會讓重啟中斷盯盤，待使用者決定。
+  - **盯盤的 TWSE 錯誤**：都是 MIS 回應逾時（ReadTimeout 10 秒），每次都改用富果補上、沒有漏判；12-16 也有同型的 58 筆。
+  - **完整稽核 40 分鐘、recovery 預覽跑不完**：主因是資料量（資料庫 13.3 GB、raw 15 GB／16 萬檔），raw 的 hash 重算多輪、大表整張讀進 Python 多次。不改變結果的加速：`perf/source-audit-speed`（本次執行內共用 raw hash 快取、8 執行緒平行算，抽樣 1,500 檔 18.4 → 3.15 秒；research_documents 只選需要的欄位，記憶體峰值 2,136 → 552 MB；孤兒 claims 先用 EXCEPT，正式庫 >30 秒 → 約 10 秒；未解決 run 的 hash 對照一次讀出。同一份 fixture 新舊程式輸出的稽核 JSON 逐字相同）與 `perf/source-recovery-speed`（固定路徑 resolve 移出迴圈、raw hash 預先平行計算，分類結果不變）。沒有在正式庫量整體時間；推估 hash 從兩輪各約 33 分鐘降到一輪約 6 分鐘。待使用者決定：日常預檢把 `integrity_check` 改 `quick_check`；recovery 預覽跳過已登錄收據的 hash 檢查。
+  - **日 K 成交量差異 13 檔**：不是 bug。逐檔資料含盤後定價或鉅額交易、全市場日報不含，資料庫一定比較大、差整數張；這項本來就不影響狀態。
+  - **季報短缺**：PROGRESS 先前記的「1,749 檔只有 2 季」現在是 758 檔，全部從 2026Q2 才開始（不是歷史缺口）；專案名單內只有 32 檔（revenue_rule 28、ETF 擴充 4），低價股與 60 檔回測名單 0 檔。補 2019 起約 252 次請求、13 分鐘（寫正式資料，待使用者同意）。
+  - 其他分支：`fix/test-cli-worktree-venv`（`tests/test_test_cli.py` 改用跑 pytest 的同一個 Python 啟動子行程，worktree 裡不再固定失敗 3 個）。
 - **2026-12-16 當沖路線盤點（只盤點，沒有改程式、沒有動 `.env`）**：
   - 現況：當沖策略（`ConfigurableStrategy`、`EtfFollowStrategy`）程式碼還在，模擬環境下不用解除封存就能跑，但 06-11 之後沒有實際跑過。微笑模擬盤只在 11-17 跑過約 5 分鐘（`data/simulation/data/`）；每天在跑的只有 1514 的盯盤提醒。`data/intraday/` 只有 09-20、10-12 兩天，沒有可供當沖回測的連續 tick 存檔。
   - 真實委託的閘門：當沖策略是 `RUN_MODE=trade` + `SIMULATION=false` + 解除封存三個設定；微笑策略另有四處寫死的檢查（`docs/broker-fill-acceptance-plan.md` 第二節），要改程式才送得出去。
