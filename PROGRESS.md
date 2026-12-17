@@ -131,6 +131,14 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-17 #125 每日研究改用 Message Batches API 的最小版本（分支 `feat/125-research-batch`，疊在 #108 上；預設關閉）**：
+  - 為什麼：研究每天約 US$24.5（Opus 5.5，58 次呼叫），Batch 五折，每月約省 US$250～370。使用者 12-17 決定先評估（評估在 #125 留言）再實作最小版本。
+  - 做法：`CLAUDE_API_BATCH=true` 且由 `daily_research` 帶 `--message-batch` 時，當天第一輪整批送成一個批次；狀態檔 `verified/pending-batch.json`；之後每輪先輪詢（`CLAUDE_API_BATCH_POLL_SECONDS`，預設 600），結束後依 custom_id 取回，驗證、計次、寫報告與同步路徑共用。拒收與失敗的重送、拒答都走同步。`auto_research` 與手動 CLI 一律同步。
+  - 決策：排程器新增 `waiting` 狀態，`Job.waiting_batch` 讓輪詢不受 research 30 分鐘間隔限制。為什麼：否則 rc==3 後要等滿間隔，10 分鐘輪詢會變 30 分鐘。
+  - 決策：只在截止時間（`CLAUDE_API_BATCH_DEADLINE`，預設 07:30）前送出；過了當天整天同步。為什麼：避免批次跨午夜、結果被隔天的檢查丟掉。
+  - 決策（避免重複付費）：`batches.create` 關掉 SDK 自動重試，只有 4xx（不含 408/409/429）算確定沒建立，其餘維持 submitting、下一輪 list 確認；已送出的批次在取消成功前不改走同步；放手（abandoned）後仍保留 batch_id、結束後照樣取回；每處理完一個 custom_id 記 `processed`；每輪都檢查前一天的批次直到終態；連續 3 輪確定性錯誤（例如換金鑰後 404）才放手改走同步。
+  - 取捨：截止後批次 API 長時間暫時故障時，已送出的批次會一直等，當天研究可能整天停在 waiting_batch（判斷批次 API 不通時同步多半也不通）。
+  - 驗證：兩輪獨立審查（第一輪 5 項、第二輪 2 項都已修）；35 個批次測試，全套 2,582 passed。**沒有呼叫過真實的 Batch API**，第一次打開時要人工看 `pending-batch.json`、`response-*.json` 與費用摘要。
 - **2026-12-16 當沖路線盤點（只盤點，沒有改程式、沒有動 `.env`）**：
   - 現況：當沖策略（`ConfigurableStrategy`、`EtfFollowStrategy`）程式碼還在，模擬環境下不用解除封存就能跑，但 06-11 之後沒有實際跑過。微笑模擬盤只在 11-17 跑過約 5 分鐘（`data/simulation/data/`）；每天在跑的只有 1514 的盯盤提醒。`data/intraday/` 只有 09-20、10-12 兩天，沒有可供當沖回測的連續 tick 存檔。
   - 真實委託的閘門：當沖策略是 `RUN_MODE=trade` + `SIMULATION=false` + 解除封存三個設定；微笑策略另有四處寫死的檢查（`docs/broker-fill-acceptance-plan.md` 第二節），要改程式才送得出去。
