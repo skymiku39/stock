@@ -103,16 +103,82 @@ def capped_result(entry):
             'reason': f"{reason}；當天已拒收 {entry['count']} 次，停到隔天"}
 
 
-def model_view(batch):
-    """Payload sent to the model. Only evidence_id and row are kept per source:
-    the model copies values from row, and validate_report matches on evidence_id.
-    Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json."""
+def model_view_v1(batch):
+    """2026-12-11 版的送出內容。舊的輸入收據是用它存的，稽核時仍要認得。"""
     view = []
     for item in batch:
         clean = {k: v for k, v in item.items() if k != 'sources'}
         clean['sources'] = [{'evidence_id': s['evidence_id'], 'row': s['row']} for s in item['sources']]
         view.append(clean)
     return view
+
+
+# SEC 列裡對摘要沒有用、模型也不該引用的識別欄位
+SEC_ROW_DROP = ('accn', 'CIK', 'taxonomy')
+# 月營收比較 → row 裡交易所已給的同一個百分比欄位；row 有這欄時比較就是重複
+MONTHLY_PCT_FIELD = {'month_over_month': '營業收入-上月比較增減(%)',
+                     'year_over_year': '營業收入-去年同月增減(%)'}
+ANALYSIS_DROP = ('version', 'input_fingerprint')
+
+
+def _sec_issuer(sources):
+    names = {s['row'].get('issuer') for s in sources if s.get('format') == 'sec_fact'}
+    return names.pop() if len(names) == 1 and None not in names else None
+
+
+def _view_row(source, issuer):
+    row = source['row']
+    if source.get('format') != 'sec_fact':
+        return row
+    drop = SEC_ROW_DROP + (('issuer',) if issuer is not None else ())
+    return {k: v for k, v in row.items() if k not in drop}
+
+
+def _view_analysis(analysis, sources):
+    rows = {s['evidence_id']: s['row'] for s in sources}
+    out = {k: v for k, v in analysis.items() if k not in ANALYSIS_DROP}
+    comparisons = []
+    for comparison in analysis.get('comparisons', []):
+        if comparison.get('metric') == 'monthly_revenue':
+            field = MONTHLY_PCT_FIELD.get(comparison.get('comparison'))
+            ids = comparison.get('evidence_ids') or []
+            if field and ids and all(field in rows.get(i, {}) for i in ids):
+                continue
+        if isinstance(comparison.get('change_pct'), float):
+            comparison = {**comparison, 'change_pct': round(comparison['change_pct'], 2)}
+        comparisons.append(comparison)
+    if 'comparisons' in analysis:
+        out['comparisons'] = comparisons
+    return out
+
+
+def model_view(batch):
+    """Payload sent to the model. Only evidence_id and row are kept per source:
+    the model copies values from row, and validate_report matches on evidence_id.
+    Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json.
+
+    2026-12-16 再瘦身（12-15 的 56 次呼叫共 383 萬字）：
+    - 月營收的月增、年增比較拿掉（row 已有交易所公布的同一個百分比，1,000 筆全都有）；
+    - SEC 列去掉 accn、CIK、taxonomy；同一檔的 issuer 都相同時只在 item 上放一次；
+    - analysis 去掉 version、input_fingerprint；change_pct 取兩位。
+    完整的 item（含 analysis）仍存在 inputs.json，驗證與稽核都用完整版。
+    """
+    view = []
+    for item in batch:
+        sources = item['sources']
+        issuer = _sec_issuer(sources)
+        clean = {k: v for k, v in item.items() if k not in ('sources', 'analysis')}
+        if issuer is not None:
+            clean['issuer'] = issuer
+        if 'analysis' in item:
+            clean['analysis'] = _view_analysis(item['analysis'], sources)
+        clean['sources'] = [{'evidence_id': s['evidence_id'], 'row': _view_row(s, issuer)} for s in sources]
+        view.append(clean)
+    return view
+
+
+# 稽核時接受的送出版本：新的在前
+MODEL_VIEWS = (model_view, model_view_v1)
 
 
 def dedupe_sec_issuers(foreign, inputs, exclusions):
@@ -227,7 +293,12 @@ def validate_report(report, item):
     from bot.research_analysis import validate_analysis
     if not isinstance(report, dict) or report.get('ticker') != item['ticker']:
         raise ValueError('ticker mismatch')
-    validate_analysis(report, item)
+    # 模型若把看到的 analysis（model_view 的精簡版）原樣抄回，視同沒有改動；
+    # 其餘情況（含存檔的完整版）仍須與重新計算的結果完全一致。
+    echoed = ('analysis' in report and 'analysis' in item
+              and report['analysis'] == _view_analysis(item['analysis'], item['sources']))
+    if not echoed:
+        validate_analysis(report, item)
     if not isinstance(report.get('summary'), str) or not report['summary'].strip():
         raise ValueError('missing summary')
     if not isinstance(report.get('limitations'), list) or not report['limitations']:
