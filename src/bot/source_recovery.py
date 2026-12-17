@@ -79,7 +79,7 @@ def commit_registration(db: StockDB, receipt_id: str, row: SourceDocumentRow,
                      (receipt_id, row.document_id, row.ingestion_run_id))
 
 
-def recover_registrations(root: Path, *, apply: bool = False) -> dict:
+def recover_registrations(root: Path, *, apply: bool = False, verify_registered: bool = False) -> dict:
     """Preview uses SQLite mode=ro and never initializes schema or cloud cache."""
     root = Path(root).resolve()
     # 先列 raw 再讀資料庫：收集程序先寫 raw、再登錄 manifest。預覽要跑十幾分鐘，
@@ -91,8 +91,14 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} if conn else set()
     acknowledged = {r[0] for r in conn.execute("SELECT receipt_id FROM source_registration_receipts")} if "source_registration_receipts" in tables else set()
     registered = {str(r[0]).replace("\\", "/") for r in conn.execute("SELECT content_path FROM source_documents")} if "source_documents" in tables else set()
+    # 已登錄且已確認的收據：資料庫有同一份文件（hash 相同）並已有確認紀錄。
+    registered_hashes = {r[0]: r[1] for r in conn.execute("SELECT document_id, content_hash FROM source_documents")} if "source_documents" in tables else {}
     report = {"dry_run": not apply, "receipts": [], "applied": 0,
-              "unresolved_raw": [], "policy": "exact_receipt_and_hash_only"}
+              "unresolved_raw": [], "policy": "exact_receipt_and_hash_only",
+              "registered_hash_check": "verified" if verify_registered else "skipped"}
+
+    def is_registered(receipt: Path, row: SourceDocumentRow) -> bool:
+        return receipt.stem in acknowledged and registered_hashes.get(row.document_id) == row.content_hash
     provable_paths: set[str] = set()
     candidates = []
     absent_documents = set()
@@ -132,6 +138,8 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
             except Exception:
                 continue
             key = (str(row.content_path), str(row.content_hash))
+            if not verify_registered and is_registered(receipt, row):
+                continue  # 已登錄的不預先算 hash
             if row.retrieved_at and key not in replayable_cache and key not in pending:
                 pending[key] = row
         futures = {key: pool.submit(is_source_document_replayable, root, row)
@@ -166,7 +174,7 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
                 row = parse_receipt(receipt, payload)
                 raw_path = (root / row.content_path).resolve()
                 raw_path.relative_to(raw_root)
-                if not row.retrieved_at or not replayable(row):
+                if not row.retrieved_at or (verify_registered or not is_registered(receipt, row)) and not replayable(row):
                     raise ValueError("raw missing, hash mismatch, or retrieval date absent")
                 if row.ingestion_run_id:
                     ingestion = conn.execute("SELECT source, source_run_id FROM ingestion_runs WHERE run_id=?",
@@ -229,10 +237,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Preview exact raw registration recovery; no source inference")
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--verify-registered", action="store_true",
+                        help="已登錄的收據也重算 raw hash（預設跳過，raw 正確性交給資料稽核）")
     parser.add_argument("--summary", action="store_true",
                         help="只輸出各狀態筆數與未解決的前 20 筆（正式資料有 8 萬多份收據）")
     args = parser.parse_args(argv)
-    report = recover_registrations(args.root, apply=args.apply)
+    report = recover_registrations(args.root, apply=args.apply, verify_registered=args.verify_registered)
     print(json.dumps(summarize(report) if args.summary else report, ensure_ascii=False, indent=2))
     return 2 if report["unresolved_raw"] or any(r["state"] == "unresolved" for r in report["receipts"]) else 0
 
@@ -242,6 +252,7 @@ def summarize(report: dict, *, sample: int = 20) -> dict:
     return {
         "dry_run": report["dry_run"],
         "policy": report["policy"],
+        "registered_hash_check": report.get("registered_hash_check"),
         "applied": report["applied"],
         "receipt_states": dict(Counter(r["state"] for r in report["receipts"])),
         "unresolved_reasons": dict(Counter(r.get("reason", "") for r in unresolved)),

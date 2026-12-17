@@ -215,3 +215,59 @@ def test_preview_classification_is_stable_across_mixed_receipts(tmp_path, monkey
     assert first["unresolved_raw"] == sorted(
         "data/raw/" + receipts[k][1].relative_to(tmp_path / "data" / "raw").as_posix()
         for k in ("changed", "outside"))
+
+
+def _registered_with_corrupt_raw(tmp_path):
+    db = StockDB.open(root=tmp_path)
+    SourceRegistry(tmp_path, db).register_document("fixture", b"raw")
+    db.close()
+    raw, = (tmp_path / "data" / "raw").rglob("*.bin")
+    raw.write_bytes(b"changed")
+
+
+def test_preview_skips_hash_for_registered_unless_verify_registered(tmp_path):
+    _registered_with_corrupt_raw(tmp_path)
+    default = recover_registrations(tmp_path)
+    assert default["registered_hash_check"] == "skipped"
+    assert default["receipts"][0]["state"] == "registered"
+    verified = recover_registrations(tmp_path, verify_registered=True)
+    assert verified["registered_hash_check"] == "verified"
+    assert verified["receipts"][0]["state"] == "unresolved"
+
+
+def test_cli_verify_registered_flag(tmp_path, capsys):
+    from bot.source_recovery import main
+    _registered_with_corrupt_raw(tmp_path)
+    assert main(["--root", str(tmp_path), "--summary"]) == 0
+    assert json.loads(capsys.readouterr().out)["registered_hash_check"] == "skipped"
+    assert main(["--root", str(tmp_path), "--summary", "--verify-registered"]) == 2
+    assert json.loads(capsys.readouterr().out)["registered_hash_check"] == "verified"
+
+
+def test_preview_hash_calls_only_for_unregistered_and_apply_still_verifies(tmp_path, monkeypatch):
+    import bot.source_registry as registry_module
+    db = StockDB.open(root=tmp_path)
+    registry = SourceRegistry(tmp_path, db)
+    registry.register_document("fixture", b"registered")
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "upsert_source_document", lambda row: (_ for _ in ()).throw(ValueError("fail")))
+        with pytest.raises(ValueError):
+            registry.register_document("fixture", b"pending")
+    db.close()
+    calls = []
+    original = registry_module.is_source_document_replayable
+
+    def counting(root, row):
+        calls.append(row.content_hash)
+        return original(root, row)
+
+    monkeypatch.setattr(registry_module, "is_source_document_replayable", counting)
+    preview = recover_registrations(tmp_path)
+    assert sorted(r["state"] for r in preview["receipts"]) == ["recoverable", "registered"]
+    assert len(calls) == 1  # 只有未登錄的那份
+    calls.clear()
+    recover_registrations(tmp_path, verify_registered=True)
+    assert len(calls) == 2
+    calls.clear()
+    assert recover_registrations(tmp_path, apply=True)["applied"] == 1
+    assert len(calls) >= 2  # 預覽 1 次 + apply 前重新驗證 1 次
