@@ -215,7 +215,8 @@ def _manifest_hash_paths(root: Path, manifest: Iterable[Dict[str, str]]) -> Iter
 
 def _db_report(db_path: Path, *, root: Optional[Path] = None,
                stages: Optional[_Stages] = None,
-               hash_cache: Optional[RawHashCache] = None) -> Dict[str, Any]:
+               hash_cache: Optional[RawHashCache] = None,
+               full_integrity: bool = False) -> Dict[str, Any]:
     stages = stages or _Stages()
     # 同一次稽核內，manifest 核對、研究文件與可重播檢查共用同一份 raw hash；
     # 快取只活在這次執行，下一次稽核一定重新讀檔。
@@ -311,20 +312,25 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
             "orphan_counts": {},
             "fts": {},
         }
-        stages.start("資料庫：SQLite integrity_check")
+        # 日常預檢用 quick_check（不核對索引與資料表內容是否一致）；
+        # 完整 integrity_check 只在 --full-integrity 時執行，建議每週離峰跑一次。
+        sqlite_pragma = "integrity_check" if full_integrity else "quick_check"
+        stages.start(f"資料庫：SQLite {sqlite_pragma}")
         try:
             sqlite_check = [
                 str(row[0])
-                for row in conn.execute("PRAGMA integrity_check").fetchall()
+                for row in conn.execute(f"PRAGMA {sqlite_pragma}").fetchall()
             ]
             integrity["sqlite"] = {
                 "status": "ok" if sqlite_check == ["ok"] else "failed",
                 "details": sqlite_check,
+                "check": sqlite_pragma,
             }
         except sqlite3.DatabaseError as exc:
             integrity["sqlite"] = {
                 "status": "failed",
                 "details": [str(exc)],
+                "check": sqlite_pragma,
             }
         stages.start("資料庫：關聯與全文索引一致性")
         if "sync_conflicts" in table_names:
@@ -909,8 +915,11 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
 
 
 def audit_project(root: Path, *, include_archived: bool = False,
-                  progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+                  progress: Optional[Callable[[str], None]] = None,
+                  full_integrity: bool = False) -> Dict[str, Any]:
     """建立不抓外網、不改業務資料的專案 provenance 報告。
+
+    full_integrity：預設只跑 PRAGMA quick_check；True 才跑完整 integrity_check。
 
     progress：每個稽核階段開始與結束時各收到一行文字（階段名、耗時）；不給就不輸出。
     """
@@ -925,7 +934,7 @@ def audit_project(root: Path, *, include_archived: bool = False,
     stages.done()
     hash_cache = RawHashCache()
     db_report = _db_report(default_db_path(root), root=root, stages=stages,
-                           hash_cache=hash_cache)
+                           hash_cache=hash_cache, full_integrity=full_integrity)
     stages.start("比對未登錄的 raw 檔案與歷史封存")
     registered = set(db_report.get("registered_content_paths") or [])
     unregistered_raw = sorted(raw_files - registered)
@@ -1124,7 +1133,7 @@ def audit_project(root: Path, *, include_archived: bool = False,
         gaps.append({
             "code": "sqlite_integrity_failed",
             "severity": "error",
-            "message": "SQLite PRAGMA integrity_check 未通過；停止後續寫入並先從備份還原檢查。",
+            "message": f"SQLite PRAGMA {sqlite_integrity.get('check') or 'integrity_check'} 未通過；停止後續寫入並先從備份還原檢查。",
             "details": sqlite_integrity.get("details") or [],
         })
     orphan_counts = integrity.get("orphan_counts") or {}
@@ -1253,12 +1262,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="輸出 JSON")
     parser.add_argument("--include-archived", action="store_true", help="完整歷史稽核，包含已封存缺口")
     parser.add_argument(
+        "--full-integrity",
+        action="store_true",
+        help="改跑完整 PRAGMA integrity_check（預設只跑 quick_check；建議每週離峰跑一次）",
+    )
+    parser.add_argument(
         "--fail-on-gap",
         action="store_true",
         help="有任何 provenance 缺口時回傳 exit code 2",
     )
     args = parser.parse_args(argv)
-    report = audit_project(args.root, include_archived=args.include_archived, progress=stderr_progress)
+    report = audit_project(args.root, include_archived=args.include_archived,
+                           progress=stderr_progress, full_integrity=args.full_integrity)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:

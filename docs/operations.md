@@ -104,6 +104,19 @@ uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --js
 `stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
 同步設定時加 `--skip-audit`（約半分鐘）。
 
+SQLite 完整性檢查分兩級。日常預檢（`stock-data-audit`、`stock-system-preflight` 不加 `--skip-audit`、
+排程器經預檢呼叫的稽核）預設只跑 `PRAGMA quick_check`，耗時遠低於完整檢查；它不檢查索引與資料表
+內容是否一致。完整的 `PRAGMA integrity_check` 只在加 `--full-integrity` 時執行（兩個指令都支援），
+建議每週離峰跑一次：
+
+```powershell
+uv run --no-sync stock-data-audit --root C:\skymiku\stock --full-integrity --json
+uv run --no-sync stock-system-preflight --root C:\skymiku\stock --full-integrity --json
+```
+
+兩者判定方式相同（回傳單列 `ok` 為通過）。報告的 `database.integrity.sqlite.check` 會標明
+這次跑的是 `quick_check` 還是 `integrity_check`。
+
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
 已知錯誤的 research／evidence／claim 衍生鏈可用 `stock-research-quarantine`

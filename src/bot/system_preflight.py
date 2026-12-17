@@ -98,18 +98,19 @@ def _audit_checks(root: Path, report: Dict[str, Any]) -> List[SystemCheck]:
     integrity = database.get("integrity") or {}
     sqlite_integrity = integrity.get("sqlite") or {}
     sqlite_status = str(sqlite_integrity.get("status") or "unknown")
+    sqlite_pragma = str(sqlite_integrity.get("check") or "integrity_check")
     if sqlite_status == "ok":
         checks.append(SystemCheck(
             "SQLite 完整性",
             "ok",
-            "PRAGMA integrity_check=ok",
+            f"PRAGMA {sqlite_pragma}=ok",
             extra={"details": sqlite_integrity.get("details") or []},
         ))
     else:
         checks.append(SystemCheck(
             "SQLite 完整性",
             "fail",
-            "PRAGMA integrity_check 未通過",
+            f"PRAGMA {sqlite_pragma} 未通過",
             "停止寫入，先從最近備份還原並重新稽核",
             extra={"details": sqlite_integrity.get("details") or []},
         ))
@@ -621,6 +622,7 @@ def run_system_preflight(
     check_imports: bool = False,
     check_audit: bool = True,
     audit_progress: Optional[Any] = None,
+    full_integrity: bool = False,
 ) -> SystemPreflightReport:
     """執行整合檢查；預設不碰網路、不呼叫 LLM、不寫入 DB。
 
@@ -642,10 +644,12 @@ def run_system_preflight(
         ))
     else:
         try:
-            if audit_progress is None:  # 測試會把 audit_project 換成只收 root 的假函式
-                audit = audit_project(project_root)
-            else:
-                audit = audit_project(project_root, progress=audit_progress)
+            audit_kwargs: Dict[str, Any] = {}
+            if audit_progress is not None:  # 測試會把 audit_project 換成只收 root 的假函式
+                audit_kwargs["progress"] = audit_progress
+            if full_integrity:
+                audit_kwargs["full_integrity"] = True
+            audit = audit_project(project_root, **audit_kwargs)
             result.checks.extend(_audit_checks(project_root, audit))
         except Exception as exc:  # noqa: BLE001 - the check must explain its boundary
             result.checks.append(SystemCheck(
