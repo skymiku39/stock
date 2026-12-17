@@ -67,9 +67,40 @@ def test_market_state_uses_previous_days_only():
 
 
 def test_group_stats_separates_per_trade_and_per_day_means():
-    rows = [dict(day="2021-01-04", net_open=0.10, net_close=0.0)] * 9 + [dict(day="2025-01-06", net_open=-0.10, net_close=0.0)]
+    rows = ([dict(day="2021-01-04", net_open=0.10, net_close=0.0, net_c2o=0.02)] * 9
+            + [dict(day="2025-01-06", net_open=-0.10, net_close=0.0, net_c2o=-0.02)])
     s = a.group_stats(rows)
     assert s["mean_open"] == pytest.approx(0.08)
     assert s["day_mean_open"] == pytest.approx(0.0)
     assert s["day_win"] == 0.5
     assert s["train_open"] == pytest.approx(0.10) and s["valid_open"] == pytest.approx(-0.10)
+    assert s["mean_c2o"] == pytest.approx(0.016) and s["day_mean_c2o"] == pytest.approx(0.0)
+
+
+def test_label_support_splits_early_days_from_the_rest():
+    calendar = [f"2025-04-{d:02d}" for d in range(1, 31)] + [f"2025-05-{d:02d}" for d in range(1, 31)]
+    assert a.label_support("2025-04-08", calendar) == "非進場期間"
+    assert a.label_support("2025-04-09", calendar) == "國安基金進場後 20 個交易日內"
+    assert a.label_support("2025-04-28", calendar) == "國安基金進場後 20 個交易日內"     # 第 20 個交易日
+    assert a.label_support("2025-04-29", calendar) == "進場期間其餘日子"
+    assert a.label_support("2024-08-05", calendar) == "非進場期間"
+
+
+def test_day_range_labels():
+    assert a.label_low(-0.10) == "最低 ≤ −9.5%（碰跌停）"
+    assert a.label_low(-0.072) == "> −8%（觸發價附近止跌）"
+    assert a.label_high(-0.01) == "最高 < 0（全天在平盤下）"
+    assert a.label_high(0.03) == "≥ +2%（由紅翻黑）"
+    assert a.label_close_pos(dict(high=100.0, low=90.0, close=91.0)) == "收在低點（位置 < 0.2）"
+    assert a.label_close_pos(dict(high=100.0, low=90.0, close=96.0)) == "明顯拉回（≥ 0.5）"
+    assert a.label_close_pos(dict(high=90.0, low=90.0, close=90.0)) == "收在低點（位置 < 0.2）"
+
+
+def test_excursion_summarizes_drop_after_entry():
+    records = [dict(after_low=-0.005, close_vs_entry=0.01), dict(after_low=-0.02, close_vs_entry=-0.01),
+               dict(after_low=-0.04, close_vs_entry=-0.03)]
+    ex = a.excursion(records)
+    assert ex["median_after_low"] == pytest.approx(-0.02)
+    assert ex["within_1pct"] == pytest.approx(1 / 3) and ex["beyond_3pct"] == pytest.approx(1 / 3)
+    assert ex["close_above_entry"] == pytest.approx(1 / 3)
+    assert a.excursion([]) == {}

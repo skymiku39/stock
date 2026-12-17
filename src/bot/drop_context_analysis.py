@@ -8,7 +8,8 @@
 名詞：
 - 觸發：盤中跌到前一日收盤 ×(1 − X%)（定義同 #127，含跳空）。
 - 逐日平均：每天先把當天的觸發平均，再跨日平均；每天的權重相同，不會被單一急跌日主導。
-- 事後才知道：分組用到當天收盤後才有的資訊（當天一共觸發幾檔），進場當下不知道。
+- 事後才知道：分組用到當天收盤後才有的資訊（當天一共觸發幾檔、當天的高低點），觸發當下不知道，收盤時才知道。
+- 收盤買：不在觸發價買，改在當天收盤買、隔日開盤賣；用來看「收盤時才知道的事」有沒有用。
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from bot import intraday_drop_research as drop
-from bot.overnight_research import CACHE_START, EXCLUDED, TRAIN, VALID, _mean, _pct, read_cache
+from bot.overnight_research import CACHE_START, EXCLUDED, TAX, TRAIN, VALID, _mean, _pct, read_cache
 from bot.random_entry import percentile
 
 LONG_WINDOW = 240
@@ -31,6 +32,10 @@ PERIOD = (TRAIN[0], VALID[1])
 REPORT_REL = "docs/reports/drop-context-analysis.md"
 OUT_REL = "work/drop-context-analysis"
 NA = "資料不足"
+SUPPORT_EARLY_DAYS = 20
+# 國安基金執行安定市場任務的期間（進場日, 停止日）。來源：中央社 2026-11-09、聯合新聞網 2026-01-12、公視 2023-04-13 的報導。
+SUPPORT_PERIODS = (("2020-03-20", "2020-10-12"), ("2022-07-13", "2023-04-13"), ("2025-04-09", "2026-01-12"),
+                   ("2026-11-06", "9999-12-31"))
 _DEADLINE = {1: (0, "05-15"), 2: (0, "08-14"), 3: (0, "11-14"), 4: (1, "03-31")}   # 季別 → (年份加幾, 月-日)
 
 
@@ -159,14 +164,40 @@ def label_source(day_share: float, ind_share: Optional[float], ind_hits: int) ->
     return "個股事件"
 
 
+def label_support(day: str, calendar: Sequence[str]) -> str:
+    """國安基金：進場後前 SUPPORT_EARLY_DAYS 個交易日、進場期間其餘、非進場期間。"""
+    for start, end in SUPPORT_PERIODS:
+        if start <= day <= end:
+            elapsed = bisect.bisect_right(calendar, day) - bisect.bisect_left(calendar, start)
+            return "國安基金進場後 20 個交易日內" if elapsed <= SUPPORT_EARLY_DAYS else "進場期間其餘日子"
+    return "非進場期間"
+
+
+def label_low(v):
+    return _bucket(v, ((-0.095 + 1e-12, "最低 ≤ −9.5%（碰跌停）"), (-0.08 + 1e-12, "−9.5%～−8%")), "> −8%（觸發價附近止跌）")
+
+
+def label_high(v):
+    return _bucket(v, ((0.0, "最高 < 0（全天在平盤下）"), (0.02, "0～+2%")), "≥ +2%（由紅翻黑）")
+
+
+def label_close_pos(o: dict) -> str:
+    span = o["high"] - o["low"]
+    return _bucket((o["close"] - o["low"]) / span if span > 0 else 0.0,
+                   ((0.2, "收在低點（位置 < 0.2）"), (0.5, "0.2～0.5")), "明顯拉回（≥ 0.5）")
+
+
 DIMENSIONS = (
     ("一、市場狀態", (("vol", "指數 20 日波動", False), ("prev_index", "前一日指數", False),
-                 ("cum3", "前 3 日指數累計", False), ("open_breadth", "當日開盤廣度", False))),
+                 ("cum3", "前 3 日指數累計", False), ("open_breadth", "當日開盤廣度", False),
+                 ("support", "國安基金（政府護盤）", False))),
     ("二、價值位置", (("from_high", "相對 240 日高點", False), ("vs_mean", "相對 240 日均價", False),
                  ("pe", "本益比（近四季 EPS）", False), ("eps_trend", "獲利趨勢", False),
                  ("revenue", "近 3 個月營收年增", False))),
     ("三、下跌來源", (("gap", "跳空或盤中", False), ("run5", "前 5 日個股漲跌", False),
                  ("day_breadth", "當日名單觸發比例", True), ("source", "全市場／產業／個股", True))),
+    ("四、當天高低點", (("low", "當天最低相對前一日收盤", True), ("high", "當天最高相對前一日收盤", True),
+                  ("close_pos", "收盤在當天高低區間的位置", True))),
 )
 
 
@@ -252,6 +283,10 @@ def build_records(obs: Dict[str, List[dict]], calendar: Sequence[str], quotes: D
             ind = industry.get(sym)
             records.append(dict(
                 day=day, symbol=sym, net_close=close_trade["net"], net_open=open_trade["net"],
+                net_c2o=drop.net(o["close"], o["next_open"], TAX),
+                after_low=o["low"] / close_trade["entry"] - 1, close_vs_entry=o["close"] / close_trade["entry"] - 1,
+                support=label_support(day, calendar), low=label_low(o["low"] / o["prev"] - 1),
+                high=label_high(o["high"] / o["prev"] - 1), close_pos=label_close_pos(o),
                 vol=NA if s["vol"] is None else "低" if s["vol"] < low_cut else "中" if s["vol"] < high_cut else "高",
                 prev_index=label_prev_index(s["prev_index"]), cum3=label_cum3(s["cum3"]),
                 open_breadth=label_open_breadth(s["open_breadth"]),
@@ -270,8 +305,10 @@ def build_records(obs: Dict[str, List[dict]], calendar: Sequence[str], quotes: D
 
 def group_stats(rows: Sequence[dict]) -> dict:
     by_day: Dict[str, list] = {}
+    c2o_day: Dict[str, list] = {}
     for r in rows:
         by_day.setdefault(r["day"], []).append(r["net_open"])
+        c2o_day.setdefault(r["day"], []).append(r["net_c2o"])
     day_means = [_mean(v) for v in by_day.values()]
 
     def part(period):
@@ -281,11 +318,23 @@ def group_stats(rows: Sequence[dict]) -> dict:
     return dict(trades=len(rows), days=len(by_day), mean_open=_mean([r["net_open"] for r in rows]),
                 day_mean_open=_mean(day_means), day_win=_mean([1.0 if m > 0 else 0.0 for m in day_means]),
                 train_open=_mean(train) if train else None, valid_open=_mean(valid) if valid else None,
-                mean_close=_mean([r["net_close"] for r in rows]))
+                mean_close=_mean([r["net_close"] for r in rows]),
+                mean_c2o=_mean([r["net_c2o"] for r in rows]), day_mean_c2o=_mean([_mean(v) for v in c2o_day.values()]))
+
+
+def excursion(records: Sequence[dict]) -> dict:
+    """觸發後還會再跌多少、收盤有沒有回到進場價以上。"""
+    after = sorted(r["after_low"] for r in records)
+    if not after:
+        return {}
+    return dict(median_after_low=after[len(after) // 2], mean_after_low=_mean(after),
+                within_1pct=_mean([1.0 if a >= -0.01 else 0.0 for a in after]),
+                beyond_3pct=_mean([1.0 if a <= -0.03 else 0.0 for a in after]),
+                close_above_entry=_mean([1.0 if r["close_vs_entry"] > 0 else 0.0 for r in records]))
 
 
 def summarize(records: Sequence[dict]) -> dict:
-    out = dict(all=group_stats(records), dimensions={})
+    out = dict(all=group_stats(records), excursion=excursion(records), dimensions={})
     for _, dims in DIMENSIONS:
         for key, _, _ in dims:
             groups: Dict[str, list] = {}
@@ -318,23 +367,27 @@ def analyze(root: Path) -> dict:
 
 # ---------------------------------------------------------------- 報告
 
-_HEAD = ["| 分組 | 筆數 | 天數 | 隔日沖每筆淨 | 逐日平均 | 正報酬天數 | 決定段 | 驗證段 | 當沖每筆淨 |",
-         "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+_HEAD = ["| 分組 | 筆數 | 天數 | 隔日沖每筆淨 | 逐日平均 | 正報酬天數 | 決定段 | 驗證段 | 當沖每筆淨 | 收盤買每筆淨 | 收盤買逐日平均 |",
+         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
 
 
 def _row(label: str, s: dict) -> str:
     return (f"| {label} | {s['trades']:,} | {s['days']:,} | {_pct(s['mean_open'])} | {_pct(s['day_mean_open'])} | "
-            f"{s['day_win'] * 100:.0f}% | {_pct(s['train_open'])} | {_pct(s['valid_open'])} | {_pct(s['mean_close'])} |")
+            f"{s['day_win'] * 100:.0f}% | {_pct(s['train_open'])} | {_pct(s['valid_open'])} | {_pct(s['mean_close'])} | "
+            f"{_pct(s['mean_c2o'])} | {_pct(s['day_mean_c2o'])} |")
 
 
 def _order(key: str, labels: Sequence[str]) -> List[str]:
     """照切點由小到大排，資料不足放最後。"""
     fixed = {"vol": ["低", "中", "高"], "gap": ["盤中跌破", "跳空"], "source": ["個股事件", "產業事件", "全市場"],
-             "vs_mean": ["240 日均價以上", "240 日均價以下"], "eps_trend": ["近四季 EPS 成長", "近四季 EPS 衰退"]}
+             "vs_mean": ["240 日均價以上", "240 日均價以下"],
+             "support": ["國安基金進場後 20 個交易日內", "進場期間其餘日子", "非進場期間"],
+             "close_pos": ["收在低點（位置 < 0.2）", "0.2～0.5", "明顯拉回（≥ 0.5）"], "eps_trend": ["近四季 EPS 成長", "近四季 EPS 衰退"]}
     probes = {"prev_index": (label_prev_index, (-0.03, -0.01, 0.0, 0.01)), "cum3": (label_cum3, (-0.06, -0.03, 0.0)),
               "open_breadth": (label_open_breadth, (0.0, 0.05, 0.5)), "from_high": (label_from_high, (0.0, 0.2, 0.5)),
               "revenue": (label_revenue, (-1.0, 5.0, 20.0)), "run5": (label_run5, (-0.2, 0.0, 0.2)),
               "day_breadth": (label_day_breadth, (0.0, 0.05, 0.5)),
+              "low": (label_low, (-0.1, -0.09, -0.07)), "high": (label_high, (-0.01, 0.01, 0.05)),
               "pe": (lambda v: label_pe(1.0, v) if v > 0 else label_pe(-1.0, 1.0), (-1, 5, 15, 30, 50))}
     wanted = fixed.get(key) or [probes[key][0](v) for v in probes[key][1]]
     return [w for w in wanted if w in labels] + [l for l in labels if l not in wanted]
@@ -350,11 +403,19 @@ def render(result: dict) -> str:
         f"- 期間 {cfg['period'][0]}～{cfg['period'][1]}；成本同 #127（隔日沖來回約 0.58%、當沖約 0.43%）。",
         "- 逐日平均：每天先平均再跨日平均，每天權重相同。每筆淨與逐日平均差很多的組，代表被少數幾天主導。",
         "- 決定段／驗證段兩欄是隔日沖每筆淨，用來看方向是否一致。",
+        "- 收盤買兩欄：同一批觸發的股票改在當天收盤買、隔日開盤賣（來回成本約 0.58%）。"
+        "「四、當天高低點」的分組收盤時才知道，要看這兩欄；它們的隔日沖與當沖欄位包含了分組本身的資訊，只供對照。",
+        "- 國安基金期間：" + "、".join(f"{a}～{b if b < '9999' else '進行中'}" for a, b in SUPPORT_PERIODS)
+        + f"；前 {SUPPORT_EARLY_DAYS} 個交易日另外分一組。只有 3 次落在分析期間內。",
         f"- 指數波動的低／中／高以決定段三分位數切：{cfg['vol_cuts'][0] * 100:.2f}%、{cfg['vol_cuts'][1] * 100:.2f}%（日波動）。",
         "- 標「事後才知道」的分組用到當天收盤後才有的資訊，進場當下不知道。", ""]
     for x, title in ((f"{X_MAIN:g}", f"跌 {X_MAIN:g}% 觸發（主要）"), (f"{X_ALT:g}", f"跌 {X_ALT:g}% 觸發（對照）")):
         level = result["levels"][x]
-        lines += [f"## {title}", "", *_HEAD, _row("全部", level["all"]), ""]
+        ex = level["excursion"]
+        lines += [f"## {title}", "", *_HEAD, _row("全部", level["all"]), "",
+                  f"觸發後還會再跌多少：從進場價到當天最低，中位數 {_pct(ex['median_after_low'])}、平均 {_pct(ex['mean_after_low'])}；"
+                  f"{ex['within_1pct'] * 100:.0f}% 的觸發在進場價下方 1% 內就止跌，{ex['beyond_3pct'] * 100:.0f}% 再跌超過 3%；"
+                  f"收盤高於進場價的占 {ex['close_above_entry'] * 100:.0f}%。", ""]
         for section, dims in DIMENSIONS:
             lines += [f"### {section}", ""]
             for key, name, hindsight in dims:

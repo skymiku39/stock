@@ -51,7 +51,7 @@ def build_observations(calendar: Sequence[str], quotes: Dict[str, dict], markers
                        ex_dates: Optional[Dict[str, Sequence[str]]] = None, *,
                        window: int = WINDOW, min_avg_value: float = MIN_AVG_VALUE,
                        excluded: frozenset = EXCLUDED) -> Dict[str, List[dict]]:
-    """→ {日期: [觀察值]}，每筆有 symbol、prev、open、low、close、ret、locked_down、next_open。
+    """→ {日期: [觀察值]}，每筆有 symbol、prev、open、high、low、close、ret、locked_down、next_open。
 
     名單條件只用到前一日：前 window 天每天成交、平均成交金額達標。當日或出場日是除權息／不比價、
     當日任何一個價位或隔日開盤超過漲跌幅限制、之後沒有成交日，都不產生觀察值。
@@ -91,7 +91,7 @@ def build_observations(calendar: Sequence[str], quotes: Dict[str, dict], markers
                 continue
             ret = q["close"] / prev - 1
             out.setdefault(day, []).append(dict(
-                symbol=code, prev=prev, open=q["open"], low=q["low"], close=q["close"], ret=ret,
+                symbol=code, prev=prev, open=q["open"], high=q["high"], low=q["low"], close=q["close"], ret=ret,
                 locked_down=ret <= -LOCK_MOVE and q["close"] <= q["low"] and not q.get("bid"),
                 next_open=nq["open"]))
     return out
