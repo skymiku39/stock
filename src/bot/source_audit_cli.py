@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
 import json
 import sqlite3
 import sys
@@ -25,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from bot.stock_db import SourceDocumentRow, default_db_path
 from bot.canonical_audit import audit_canonical_database
+from bot.raw_hash_cache import RawHashCache
 from bot.research_audit import audit_research_database
 from bot.source_registry import is_source_document_replayable
 from bot.llm_provenance import evidence_ids as normalize_evidence_ids
@@ -198,9 +198,29 @@ def _llm_provenance_report(conn: sqlite3.Connection, tables: set[str]) -> Dict[s
     return result
 
 
+def _manifest_hash_paths(root: Path, manifest: Iterable[Dict[str, str]]) -> Iterable[Path]:
+    """manifest 中會被逐檔核對 hash 的路徑（已 resolve、在 root 內、有 content_hash）。"""
+    root_resolved = root.resolve()
+    for item in manifest:
+        relative = str(item.get("content_path") or "").replace("\\", "/")
+        if not relative or not str(item.get("content_hash") or "").strip():
+            continue
+        candidate = (root_resolved / relative).resolve()
+        try:
+            candidate.relative_to(root_resolved)
+        except ValueError:
+            continue
+        yield candidate
+
+
 def _db_report(db_path: Path, *, root: Optional[Path] = None,
-               stages: Optional[_Stages] = None) -> Dict[str, Any]:
+               stages: Optional[_Stages] = None,
+               hash_cache: Optional[RawHashCache] = None,
+               full_integrity: bool = False) -> Dict[str, Any]:
     stages = stages or _Stages()
+    # 同一次稽核內，manifest 核對、研究文件與可重播檢查共用同一份 raw hash；
+    # 快取只活在這次執行，下一次稽核一定重新讀檔。
+    hash_cache = hash_cache if hash_cache is not None else RawHashCache()
     replay_root = Path(root or db_path.parent.parent).resolve()
     replay_checks: Dict[tuple[str, str], bool] = {}
 
@@ -209,8 +229,21 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
         # this audit snapshot; a subsequent audit always reads it again.
         key = (source.content_path, source.content_hash)
         if key not in replay_checks:
-            replay_checks[key] = is_source_document_replayable(replay_root, source)
+            replay_checks[key] = is_source_document_replayable(
+                replay_root, source, sha256_of=hash_cache.sha256,
+            )
         return replay_checks[key]
+
+    source_document_cache: List[Dict[str, SourceDocumentRow]] = []
+
+    def source_document_rows() -> Dict[str, SourceDocumentRow]:
+        # 每日報告與研究來源連結兩段都要整張 source_documents；同一條連線只讀一次。
+        if not source_document_cache:
+            source_document_cache.append({
+                str(row["document_id"]): SourceDocumentRow(**dict(row))
+                for row in conn.execute("SELECT * FROM source_documents").fetchall()
+            })
+        return source_document_cache[0]
 
     if not db_path.exists():
         return {
@@ -279,20 +312,25 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
             "orphan_counts": {},
             "fts": {},
         }
-        stages.start("資料庫：SQLite integrity_check")
+        # 日常預檢用 quick_check（不核對索引與資料表內容是否一致）；
+        # 完整 integrity_check 只在 --full-integrity 時執行，建議每週離峰跑一次。
+        sqlite_pragma = "integrity_check" if full_integrity else "quick_check"
+        stages.start(f"資料庫：SQLite {sqlite_pragma}")
         try:
             sqlite_check = [
                 str(row[0])
-                for row in conn.execute("PRAGMA integrity_check").fetchall()
+                for row in conn.execute(f"PRAGMA {sqlite_pragma}").fetchall()
             ]
             integrity["sqlite"] = {
                 "status": "ok" if sqlite_check == ["ok"] else "failed",
                 "details": sqlite_check,
+                "check": sqlite_pragma,
             }
         except sqlite3.DatabaseError as exc:
             integrity["sqlite"] = {
                 "status": "failed",
                 "details": [str(exc)],
+                "check": sqlite_pragma,
             }
         stages.start("資料庫：關聯與全文索引一致性")
         if "sync_conflicts" in table_names:
@@ -329,12 +367,25 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                 "LEFT JOIN evidence_items e ON e.evidence_id=ce.evidence_id "
                 "WHERE c.claim_id IS NULL OR e.evidence_id IS NULL",
             )
-            _record_orphan_count(
-                "claims_without_evidence",
-                "SELECT COUNT(*) FROM claims c "
-                "WHERE NOT EXISTS (SELECT 1 FROM claim_evidence ce "
-                "WHERE ce.claim_id=c.claim_id)",
-            )
+            # 正式庫兩張表各數百萬列，逐筆 NOT EXISTS 要超過 30 秒。先用 EXCEPT
+            # 判斷是否「完全沒有」孤兒 claim（約 10 秒）；有的話才跑原本的查詢，
+            # 讓報告數字維持原本口徑（例如多筆 NULL claim_id 各算一筆）。
+            try:
+                has_claims_without_evidence = bool(conn.execute(
+                    "SELECT EXISTS (SELECT claim_id FROM claims "
+                    "EXCEPT SELECT claim_id FROM claim_evidence)"
+                ).fetchone()[0])
+            except sqlite3.DatabaseError:
+                has_claims_without_evidence = True
+            if has_claims_without_evidence:
+                _record_orphan_count(
+                    "claims_without_evidence",
+                    "SELECT COUNT(*) FROM claims c "
+                    "WHERE NOT EXISTS (SELECT 1 FROM claim_evidence ce "
+                    "WHERE ce.claim_id=c.claim_id)",
+                )
+            else:
+                integrity["orphan_counts"]["claims_without_evidence"] = 0
         if {"llm_run_evidence", "llm_runs", "evidence_items"} <= table_names:
             _record_orphan_count(
                 "llm_run_evidence",
@@ -503,6 +554,9 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                     "FROM source_documents WHERE content_path <> ''"
                 ).fetchall()
             ]
+            # 平行預先計算 manifest 列出的 raw hash；之後各段檢查都從快取取用。
+            # 範圍與 audit_project 的逐檔核對相同：有 hash、在專案根目錄內的檔案。
+            hash_cache.prefetch(_manifest_hash_paths(replay_root, document_manifest))
         if "source_runs" in table_names and "source_documents" in table_names:
             document_columns = {
                 str(row[1]) for row in conn.execute(
@@ -521,6 +575,24 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                         "SELECT document_id FROM source_documents"
                     ).fetchall()
                 }
+                # raw_hash -> document_ids（依 document_id 排序）。原本每筆未解決的 run
+                # 都用 content_hash 掃一次 source_documents（無索引），改成第一次需要時
+                # 讀一次對照表。只收 text 型別的值：與 ``content_hash = ?``（文字參數）
+                # 會相等的只有 text 值。
+                hash_documents: List[Dict[str, List[str]]] = []
+
+                def exact_hash_document_ids(raw_hash: str) -> List[str]:
+                    if not raw_hash:
+                        return []
+                    if not hash_documents:
+                        mapping: Dict[str, List[str]] = {}
+                        for row in conn.execute(
+                            "SELECT content_hash, document_id FROM source_documents "
+                            "WHERE typeof(content_hash) = 'text' ORDER BY document_id"
+                        ).fetchall():
+                            mapping.setdefault(row[0], []).append(str(row[1]))
+                        hash_documents.append(mapping)
+                    return list(hash_documents[0].get(raw_hash, ()))
                 for source_run in conn.execute(
                     "SELECT run_id, source, source_url, status, started_at, completed_at, "
                     "source_date, row_count, raw_hash, error, details_json "
@@ -568,14 +640,9 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                         "remediation": remediation,
                         "source_url_present": bool(str(source_run["source_url"] or "").strip()),
                         "raw_hash_present": bool(str(source_run["raw_hash"] or "").strip()),
-                        "raw_hash_exact_document_ids": [
-                            str(row[0]) for row in conn.execute(
-                                "SELECT document_id FROM source_documents "
-                                "WHERE content_hash = ? ORDER BY document_id",
-                                (str(source_run["raw_hash"] or "").strip(),),
-                            ).fetchall()
-                            if str(source_run["raw_hash"] or "").strip()
-                        ],
+                        "raw_hash_exact_document_ids": exact_hash_document_ids(
+                            str(source_run["raw_hash"] or "").strip()
+                        ),
                         "linked_document_ids": linked_ids,
                         "details_keys": sorted(
                             str(key) for key in details.keys()
@@ -618,11 +685,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                 ).fetchall()
                 if str(row["source_document_id"] or "").strip()
             } if "evidence_links" in table_names else set()
-            source_document_rows = {
-                str(row["document_id"]): SourceDocumentRow(**dict(row))
-                for row in conn.execute("SELECT * FROM source_documents").fetchall()
-            }
-            replay_root = Path(root or db_path.parent.parent).resolve()
+            source_documents_by_id = source_document_rows()
             for report in conn.execute(
                 "SELECT report_type, report_date, mode, quality_status, evidence_json "
                 "FROM llm_daily_reports ORDER BY report_date, report_type, mode"
@@ -681,7 +744,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                             "exact", "composite_exact"
                         }:
                             packet_reasons.append("provenance_not_exact")
-                    source_document = source_document_rows.get(source_document_id)
+                    source_document = source_documents_by_id.get(source_document_id)
                     if source_document_id and source_document is None:
                         packet_reasons.append("source_document_missing")
                     elif source_document_id and source_document is not None:
@@ -727,10 +790,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                 ).fetchall()
                 if str(row["source_document_id"] or "").strip()
             }
-            source_rows = {
-                str(row["document_id"]): SourceDocumentRow(**dict(row))
-                for row in conn.execute("SELECT * FROM source_documents").fetchall()
-            }
+            source_rows = source_document_rows()
             run_source_pairs: Dict[tuple[str, str], List[str]] = {}
             for row in conn.execute(
                 "SELECT r.run_id, r.metadata_json, re.evidence_id "
@@ -766,7 +826,6 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
                     (str(row["evidence_id"]), str(row["source_document_id"])),
                     [],
                 )
-            replay_root = Path(root or db_path.parent.parent).resolve()
             for (evidence_id, source_id), run_ids in sorted(run_source_pairs.items()):
                 if (evidence_id, source_id) in linked_source_pairs:
                     continue
@@ -798,6 +857,7 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
         research_report = audit_research_database(
             db_path,
             root=root or db_path.parent.parent,
+            hash_cache=hash_cache,
         )
         stages.done()
         return {
@@ -855,8 +915,11 @@ def _db_report(db_path: Path, *, root: Optional[Path] = None,
 
 
 def audit_project(root: Path, *, include_archived: bool = False,
-                  progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+                  progress: Optional[Callable[[str], None]] = None,
+                  full_integrity: bool = False) -> Dict[str, Any]:
     """建立不抓外網、不改業務資料的專案 provenance 報告。
+
+    full_integrity：預設只跑 PRAGMA quick_check；True 才跑完整 integrity_check。
 
     progress：每個稽核階段開始與結束時各收到一行文字（階段名、耗時）；不給就不輸出。
     """
@@ -869,7 +932,9 @@ def audit_project(root: Path, *, include_archived: bool = False,
     stages.start("列出 raw 檔案")
     raw_files = set(_relative_files(root, raw_dir))
     stages.done()
-    db_report = _db_report(default_db_path(root), root=root, stages=stages)
+    hash_cache = RawHashCache()
+    db_report = _db_report(default_db_path(root), root=root, stages=stages,
+                           hash_cache=hash_cache, full_integrity=full_integrity)
     stages.start("比對未登錄的 raw 檔案與歷史封存")
     registered = set(db_report.get("registered_content_paths") or [])
     unregistered_raw = sorted(raw_files - registered)
@@ -904,7 +969,7 @@ def audit_project(root: Path, *, include_archived: bool = False,
         if not expected:
             raw_archive["hash_unavailable"].append(relative)
             continue
-        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        digest = hash_cache.sha256(candidate)
         if digest != expected:
             raw_archive["mismatched"].append(relative)
 
@@ -1068,7 +1133,7 @@ def audit_project(root: Path, *, include_archived: bool = False,
         gaps.append({
             "code": "sqlite_integrity_failed",
             "severity": "error",
-            "message": "SQLite PRAGMA integrity_check 未通過；停止後續寫入並先從備份還原檢查。",
+            "message": f"SQLite PRAGMA {sqlite_integrity.get('check') or 'integrity_check'} 未通過；停止後續寫入並先從備份還原檢查。",
             "details": sqlite_integrity.get("details") or [],
         })
     orphan_counts = integrity.get("orphan_counts") or {}
@@ -1197,12 +1262,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="輸出 JSON")
     parser.add_argument("--include-archived", action="store_true", help="完整歷史稽核，包含已封存缺口")
     parser.add_argument(
+        "--full-integrity",
+        action="store_true",
+        help="改跑完整 PRAGMA integrity_check（預設只跑 quick_check；建議每週離峰跑一次）",
+    )
+    parser.add_argument(
         "--fail-on-gap",
         action="store_true",
         help="有任何 provenance 缺口時回傳 exit code 2",
     )
     args = parser.parse_args(argv)
-    report = audit_project(args.root, include_archived=args.include_archived, progress=stderr_progress)
+    report = audit_project(args.root, include_archived=args.include_archived,
+                           progress=stderr_progress, full_integrity=args.full_integrity)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
