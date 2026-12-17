@@ -623,3 +623,15 @@ def test_monthly_revenue_published_at_does_not_fallback_to_period(tmp_path: Path
         assert canonical.retrieved_at == "2026-09-18T10:00:00+08:00"
     finally:
         db.close()
+
+
+def test_tpex_openapi_does_not_overwrite_mops_corrected_value() -> None:
+    from bot.monthly_revenue_research import should_keep_mops_value
+    tpex = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+    mops = MonthlyRevenue(symbol="6472", year_month="2025-10", revenue=100.0,
+                          source_url="https://mopsov.twse.com.tw/nas/t21/otc/x.csv")
+    assert should_keep_mops_value(mops, incoming_source_url=tpex, incoming_revenue=120.0)
+    assert not should_keep_mops_value(mops, incoming_source_url=tpex, incoming_revenue=100.0)
+    # MOPS 網址不是 OpenAPI，不被誤判
+    for url in ("https://mopsov.twse.com.tw/nas/t21/otc/y.csv", "https://mops.twse.com.tw/mops/web/t21sc03"):
+        assert not should_keep_mops_value(mops, incoming_source_url=url, incoming_revenue=120.0)
