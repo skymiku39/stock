@@ -180,6 +180,15 @@ def _mis_fetch(symbols: List[str], root: Optional[Path], timeout: float, odd_lot
     return got
 
 
+STREAM_REQUEST_TIERS = ("live", "watch")     # browse（大量瀏覽）不佔串流的訂閱額度
+
+
+def _stream_request(root: Path, symbols: List[str], now: dt.datetime) -> None:
+    if symbols:
+        from bot.quote_stream import request_missing
+        request_missing(root, symbols, now)
+
+
 def _stream_quotes(root: Path, symbols: List[str], now: dt.datetime) -> Dict[str, dict]:
     from bot.quote_stream import read_stream_quotes
     return read_stream_quotes(root, symbols, now)
@@ -214,6 +223,7 @@ class QuoteService:
                  mis_odd: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  fugle: Any = None, closes: Optional[Callable[[List[str]], Dict[str, dict]]] = None,
                  stream: Optional[Callable[[List[str], dt.datetime], Dict[str, dict]]] = None,
+                 request: Optional[Callable[[List[str], dt.datetime], Any]] = None,
                  now: Callable[[], dt.datetime] = now_tw, sleep: Callable[[float], None] = time.sleep,
                  timeout: float = 10.0, logger=None):
         self.root = Path(root)
@@ -224,6 +234,9 @@ class QuoteService:
         self._fugle = fugle
         self._closes = closes or (lambda symbols: _db_closes(self.root, symbols))
         self._stream = stream or (lambda symbols, now: _stream_quotes(self.root, symbols, now))
+        # 注入了假的串流就不碰真的登記檔（測試）；正式執行時兩個都用預設值
+        self._request = request or ((lambda symbols, now: None) if stream else (
+            lambda symbols, now: _stream_request(self.root, symbols, now)))
         self._now, self._sleep = now, sleep
         self.logger = logger or get_logger("quotes", log_dir=self.root / "log")
         self.stats = {"cache_hits": 0, "mis_requests": 0, "mis_skipped_backoff": 0, "fugle": 0, "db_close": 0,
@@ -343,6 +356,12 @@ class QuoteService:
                         "live", "indicative", "close"):
                     found[s] = q
                     self.stats["stream"] += 1
+            if tier in STREAM_REQUEST_TIERS:
+                # 串流在供價但沒訂到的代號：登記請它加訂（約一分鐘內生效），這一次照舊走快取與 MIS。
+                try:
+                    self._request([s for s in wanted if s not in streamed], now)
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning("串流加訂登記失敗：%s", type(exc).__name__)
         for s in [s for s in wanted if s not in found]:
             cached = cache.get(prefix + s)
             if (isinstance(cached, dict) and isinstance(cached.get("price"), (int, float))
