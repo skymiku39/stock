@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -106,21 +107,65 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
             replayable_cache[key] = is_source_document_replayable(root, row)
         return replayable_cache[key]
 
+    raw_root = (root / "data" / "raw").resolve()  # 固定路徑只算一次
+
+    def parse_receipt(receipt: Path, payload: bytes) -> SourceDocumentRow:
+        if hashlib.sha256(payload).hexdigest() != receipt.stem:
+            raise ValueError("receipt hash mismatch")
+        data = json.loads(payload)
+        if data.get("version") != 1:
+            raise ValueError("unsupported receipt version")
+        row = SourceDocumentRow(**data["document"])
+        if row.document_id != f"source-doc:{_safe_part(row.source)}:{row.content_hash}":
+            raise ValueError("document identity mismatch")
+        return row
+
+    def prefetch(batch: list, pool: ThreadPoolExecutor) -> None:
+        """平行預先算好這批收據需要的 raw hash，結果與逐份計算相同。"""
+        pending = {}
+        for receipt, payload in batch:
+            if isinstance(payload, Exception):
+                continue
+            try:
+                row = parse_receipt(receipt, payload)
+                (root / row.content_path).resolve().relative_to(raw_root)
+            except Exception:
+                continue
+            key = (str(row.content_path), str(row.content_hash))
+            if row.retrieved_at and key not in replayable_cache and key not in pending:
+                pending[key] = row
+        futures = {key: pool.submit(is_source_document_replayable, root, row)
+                   for key, row in pending.items()}
+        for key, future in futures.items():
+            try:
+                replayable_cache[key] = future.result()
+            except Exception:
+                pass  # 主迴圈會自己重算並照原本方式處理例外
+
+    receipt_paths = sorted((root / "data" / "source_registration_receipts").glob("*.json"))
+
+    def read_batches(pool: ThreadPoolExecutor, batch_size: int = 2000):
+        # 分批讀收據並預先平行算 hash，避免一次把 24 萬份收據都留在記憶體。
+        for start in range(0, len(receipt_paths), batch_size):
+            batch = []
+            for receipt in receipt_paths[start:start + batch_size]:
+                try:
+                    batch.append((receipt, receipt.read_bytes()))
+                except OSError as exc:
+                    batch.append((receipt, exc))
+            prefetch(batch, pool)
+            yield from batch
+
+    pool = ThreadPoolExecutor(max_workers=8)
     try:
-        for receipt in sorted((root / "data" / "source_registration_receipts").glob("*.json")):
+        for receipt, payload in read_batches(pool):
             item = {"receipt_id": receipt.stem, "state": "unresolved"}
             try:
-                payload = receipt.read_bytes()
-                if hashlib.sha256(payload).hexdigest() != receipt.stem:
-                    raise ValueError("receipt hash mismatch")
-                data = json.loads(payload)
-                if data.get("version") != 1:
-                    raise ValueError("unsupported receipt version")
-                row = SourceDocumentRow(**data["document"])
-                if row.document_id != f"source-doc:{_safe_part(row.source)}:{row.content_hash}":
-                    raise ValueError("document identity mismatch")
+                if isinstance(payload, Exception):
+                    raise payload
+                row = parse_receipt(receipt, payload)
                 raw_path = (root / row.content_path).resolve()
-                raw_path.relative_to((root / "data" / "raw").resolve())
+                raw_path.relative_to(raw_root)
                 if not row.retrieved_at or not replayable(row):
                     raise ValueError("raw missing, hash mismatch, or retrieval date absent")
                 if row.ingestion_run_id:
@@ -147,6 +192,7 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
                 item["reason"] = str(exc)
             report["receipts"].append(item)
     finally:
+        pool.shutdown()
         if conn:
             conn.close()
     # Multiple original attempts for an absent manifest cannot be ordered by

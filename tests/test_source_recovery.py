@@ -174,3 +174,44 @@ def test_summary_counts_states_and_samples_unresolved():
     assert summary["unresolved_reasons"] == {"raw missing": 1}
     assert summary["unresolved_raw_count"] == 2
     assert summary["unresolved_raw_sample"] == ["data/raw/x.json"]
+
+
+def test_preview_classification_is_stable_across_mixed_receipts(tmp_path, monkeypatch):
+    """hash 相符／不符、檔案不存在、路徑在 raw 外同時出現，分類與順序固定。"""
+    import hashlib
+    db = StockDB.open(root=tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "upsert_source_document", lambda row: (_ for _ in ()).throw(ValueError("fail")))
+        for name in ("good", "changed", "missing", "outside", "good2"):
+            with pytest.raises(ValueError):
+                SourceRegistry(tmp_path, db).register_document("fixture", name.encode())
+    db.close()
+    receipts = {}
+    for receipt in (tmp_path / "data" / "source_registration_receipts").glob("*.json"):
+        doc = json.loads(receipt.read_text(encoding="utf-8"))["document"]
+        raw = tmp_path / doc["content_path"]
+        receipts[raw.read_bytes().decode()] = (receipt, raw)
+    receipts["changed"][1].write_bytes(b"tampered")
+    receipts["missing"][1].unlink()
+    receipt, _ = receipts["outside"]
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    data["document"]["content_path"] = "../outside.bin"
+    payload = json.dumps(data).encode()
+    receipt.unlink()
+    outside_id = hashlib.sha256(payload).hexdigest()
+    receipt.with_name(outside_id + ".json").write_bytes(payload)
+
+    first = recover_registrations(tmp_path)
+    second = recover_registrations(tmp_path)
+    assert first == second
+    states = {r["receipt_id"]: (r["state"], r.get("reason")) for r in first["receipts"]}
+    assert [r["receipt_id"] for r in first["receipts"]] == sorted(states)
+    assert states[receipts["good"][0].stem] == ("recoverable", None)
+    assert states[receipts["good2"][0].stem] == ("recoverable", None)
+    unresolved = "raw missing, hash mismatch, or retrieval date absent"
+    assert states[receipts["changed"][0].stem] == ("unresolved", unresolved)
+    assert states[receipts["missing"][0].stem] == ("unresolved", unresolved)
+    assert states[outside_id][0] == "unresolved" and "not in the subpath" in states[outside_id][1]
+    assert first["unresolved_raw"] == sorted(
+        "data/raw/" + receipts[k][1].relative_to(tmp_path / "data" / "raw").as_posix()
+        for k in ("changed", "outside"))
