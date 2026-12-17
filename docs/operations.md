@@ -934,11 +934,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 日誌與狀態檔不記金鑰。
 
 **每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
-- 只有 `LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次；拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）一律維持同步呼叫。
+- 只有每日研究（`stock-daily-research` 會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
 - 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
 - 等待：批次還沒結束時研究回 3，`status.json` 的 `phase`／`outcome` 是 `waiting_batch`、`next_retry_epoch` 是下次查詢時間（`CLAUDE_API_BATCH_POLL_SECONDS`，預設 600 秒）；排程器的研究工作顯示 `waiting`，到時間就回來查，不必等滿 `SCHEDULER_DAILY_ALL_INTERVAL_MIN`。這段期間不送研究摘要通知。
 - 取回：結果依 `custom_id` 對應，驗證、計次、寫報告與同步路徑相同；執行紀錄（JSONL、`llm_runs`）格式不變，`usage` 多 `processing: "batch"` 與 `batch_id`，`latency_ms` 是送出到取回的時間。拒答的那一批立刻改走同步（有後援）重送一次；`invalid_request` 計一次失敗；伺服器錯誤、過期不計次，留給下一輪同步重送；等待期間輸入資料變了的標的也改走同步。
-- 截止時間 `CLAUDE_API_BATCH_DEADLINE`（台北時間，預設 07:30）：這個時間之後不再送出批次（當天整天走同步）；已送出而還沒結束的批次會被取消，已完成的結果照常採用（取消前完成的部分照樣計費），被取消的改走同步。取消後 15 分鐘還沒結束就放棄那個批次的結果。
+- 截止時間 `CLAUDE_API_BATCH_DEADLINE`（台北時間，預設 07:30）：這個時間之後不再送出批次（當天整天走同步）；已送出而還沒結束的批次會被取消，已完成的結果照常採用（取消前完成的部分照樣計費），被取消的改走同步。取消一定要成功才會改走同步：取消或查詢失敗時每分鐘重試，不會讓批次繼續計費的同時又用同步付一次。取消成功後 15 分鐘還沒結束，就先改走同步（`abandoned`），但保留批次 ID：之後批次結束時，還沒完成的標的仍會採用它已完成的結果。
+- 取回途中中斷：已處理的 `custom_id` 記在狀態檔的 `processed`，下一輪不會重記執行紀錄、重複計次。
+- 建立批次時關掉 SDK 的自動重試（建立沒有冪等鍵，自動重送可能建出兩個批次）。逾時、連線錯誤、5xx、429 都當成「不確定有沒有建立」，下一輪先用 `batches.list` 確認；只有其他 4xx 才確定失敗，當輪改走同步。
+- 跨午夜：送出今天的批次前，會看前一天的 `pending-batch.json`，前一天還沒結束的批次直接取消（結果不採用，因為報告只收當天的），狀態改成 `closed_next_day`。
 - 狀態檔遺失或送出時連線中斷：先用 `batches.list` 找當天的批次，不會直接重送。已結束的批次看 `custom_id` 前綴確認；還在處理的看不到 `custom_id`，有送出前的紀錄時比對建立時間與請求數，完全沒有紀錄時保守地當成自己的繼續等（這種批次在截止時間不會被取消，到時直接改走同步）。對應的標的從輸入收據找回。
 - 送出時遇到餘額、額度或金鑰問題，和同步呼叫一樣熔斷（`data/llm_availability.json`），研究標成 `blocked`。
 

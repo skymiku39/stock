@@ -18,7 +18,22 @@ CUSTOM_ID_PREFIX = "vr-"
 
 
 class BatchError(RuntimeError):
-    """批次 API 呼叫失敗；``str(exc)`` 是 ``describe_error`` 的分類字串。"""
+    """批次 API 呼叫失敗；``str(exc)`` 是 ``describe_error`` 的分類字串。
+
+    ``status`` 是 HTTP 狀態碼（連線錯誤、逾時與其他例外是 None）。
+    """
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def definite(self) -> bool:
+        """伺服器明確拒絕（4xx，但不含 408 逾時、409 衝突、429 限流）：可以確定這次沒有建立任何東西。
+
+        逾時、連線錯誤、5xx、429 都可能已經在伺服器端完成，要先用 batches.list 確認。
+        """
+        return self.status is not None and 400 <= self.status < 500 and self.status not in (408, 409, 429)
 
 
 def sdk_for(client: Any) -> Any:
@@ -49,12 +64,18 @@ def _call(model: str, fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except Exception as exc:  # noqa: BLE001 - 分類見 describe_error
-        raise BatchError(describe_error(exc, model)) from exc
+        status = getattr(exc, "status_code", None)
+        raise BatchError(describe_error(exc, model), status if isinstance(status, int) else None) from exc
 
 
 def create(sdk: Any, requests: List[Dict[str, Any]], *, model: str = "") -> Any:
-    """送出一個批次；``requests`` 是 ``[{"custom_id": ..., "params": {...}}]``。回傳 ``MessageBatch``。"""
-    return _call(model, sdk.messages.batches.create, requests=requests)
+    """送出一個批次；``requests`` 是 ``[{"custom_id": ..., "params": {...}}]``。回傳 ``MessageBatch``。
+
+    關掉 SDK 的自動重試（預設 2 次）：建立批次沒有冪等鍵，逾時或 5xx 後自動重送可能建立兩個批次。
+    失敗時由呼叫端依 ``BatchError.definite`` 判斷，不確定的先用 batches.list 確認。
+    """
+    quiet = sdk.with_options(max_retries=0) if hasattr(sdk, "with_options") else sdk
+    return _call(model, quiet.messages.batches.create, requests=requests)
 
 
 def retrieve(sdk: Any, batch_id: str, *, model: str = "") -> Any:

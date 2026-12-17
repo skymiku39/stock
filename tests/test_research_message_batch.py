@@ -33,6 +33,7 @@ class FakeBatches:
         self.created, self.canceled, self.retrieved, self.batches = [], [], [], {}
         self.rows = {}           # batch id → 結果列（依測試給的順序回傳）
         self.listed = 0
+        self.options = []        # with_options 的參數（create 要關掉自動重試）
 
     def create(self, *, requests):
         batch_id = f'msgbatch_{len(self.created) + 1}'
@@ -112,13 +113,21 @@ def env(tmp_path, monkeypatch):
 
     def sdk_for(client):
         sdk_calls.append(client)
-        return SimpleNamespace(messages=SimpleNamespace(batches=fake))
+        sdk = SimpleNamespace(messages=SimpleNamespace(batches=fake))
+
+        def with_options(**kw):
+            fake.options.append(kw)
+            return sdk
+        sdk.with_options = with_options
+        return sdk
     monkeypatch.setattr(claude_batch, 'sdk_for', sdk_for)
-    sync_calls = []
+    sync_calls, refuse = [], set()
 
     def generate(prompt, *, metadata, inputs_json, **kwargs):   # 同步路徑（有後援模型）的替身
         batch = json.loads(inputs_json)
         sync_calls.append([i['ticker'] for i in batch])
+        if refuse & {i['ticker'] for i in batch}:
+            return None, {'error': 'refusal: 模型拒絕回答（unspecified）', 'error_kind': 'content'}
         with SourceRegistry(tmp_path) as registry:
             run_id = 'sync-' + str(len(sync_calls))
             registry.db.conn.execute("INSERT INTO llm_runs(run_id,status,metadata_json) VALUES (?,'ok',?)",
@@ -133,9 +142,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
     out = tmp_path / 'data/daily_research/2026-12-17/verified'
     args = ['--root', str(tmp_path), '--tickers', *TICKERS, '--output-dir', str(out), '--batch-size', '1',
-            '--execute']
+            '--execute', '--message-batch']
     return SimpleNamespace(root=tmp_path, clock=clock, fake=fake, sync=sync_calls, out=out, args=args,
-                           options=options, sdk_calls=sdk_calls)
+                           options=options, sdk_calls=sdk_calls, refuse=refuse)
 
 
 def pending(env):
@@ -161,11 +170,33 @@ def test_switch_off_never_touches_the_batch_api(env):
     assert env.sdk_calls == [] and not (env.out / vrb.PENDING_BATCH_FILE).exists()
 
 
+def test_only_daily_research_asks_for_a_batch(env):
+    # 開關打開，但呼叫端（auto_research、手動 CLI）沒有給 --message-batch：一律同步，不送批次
+    assert vrb._main([a for a in env.args if a != '--message-batch']) == 3
+    assert env.sync == [['1101'], ['2330'], ['2454']]
+    assert env.sdk_calls == [] and not (env.out / vrb.PENDING_BATCH_FILE).exists()
+
+
+def test_daily_research_passes_the_batch_flag(tmp_path, monkeypatch):
+    from bot import daily_research as daily, data_pipeline, verified_research_batch
+    monkeypatch.setattr(daily, 'collect_daily_inputs', lambda *a: {'complete': True, 'errors': []})
+    monkeypatch.setattr(daily, 'Settings', lambda **kw: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(daily, 'tracked_tickers', lambda *a: ['2330'])
+    monkeypatch.setattr(daily, 'refresh_official', lambda *a: [])
+    monkeypatch.setattr(data_pipeline, 'run_full_pipeline', lambda *a: SimpleNamespace(
+        run_id='source', errors=[], warnings=[], focus_tickers=[]))
+    calls = []
+    monkeypatch.setattr(verified_research_batch, 'main', lambda args: calls.append(args) or 3)
+    daily.run_daily(tmp_path)
+    assert '--message-batch' in calls[0]
+
+
 def test_submit_poll_then_retrieve_out_of_order_and_write_audited_reports(env):
     from bot.llm_log import usage_for_date
     from bot.verified_research_audit import verify_saved
     assert vrb._main(env.args) == 3
     assert env.sync == [] and len(env.fake.created) == 1
+    assert env.fake.options == [{'max_retries': 0}]      # 建立批次不讓 SDK 自動重送
     requests = env.fake.created[0]
     assert [r['custom_id'].rsplit('-', 1)[1] for r in requests] == ['001', '002', '003']
     params = requests[0]['params']
@@ -319,7 +350,7 @@ def test_uncertain_create_is_checked_with_list_before_any_resubmission(env, monk
 
 def test_billing_error_on_create_blocks_without_synchronous_calls(env, monkeypatch):
     def broke(*a, **kw):
-        raise claude_batch.BatchError('billing: HTTP 400: Your credit balance is too low')
+        raise claude_batch.BatchError('billing: HTTP 400: Your credit balance is too low', 400)
     monkeypatch.setattr(claude_batch, 'create', broke)
     assert vrb._main(env.args) == 3
     assert env.sync == [] and {r['status'] for r in results(env).values()} == {'blocked'}
@@ -416,6 +447,120 @@ def test_batch_api_errors_wait_before_the_deadline_and_fall_back_after_it(env, m
     assert vrb._main(env.args) == 3                  # 還沒到截止時間：不知道有沒有送過，先等，不送同步
     assert env.sync == [] and env.fake.created == []
     assert {r['status'] for r in results(env).values()} == {'waiting_batch'}
-    env.clock[0] = at(7, 45)
+    for attempt in range(1, vrb.BATCH_LOOKUP_ERROR_LIMIT):   # 截止後先重試幾輪
+        env.clock[0] = at(7, 45 + attempt)
+        assert vrb._main(env.args) == 3
+        assert pending(env)['status'] == 'lookup_failed' and pending(env)['api_errors'] == attempt
+        assert env.sync == []
+    env.clock[0] = at(7, 59)
     assert vrb._main(env.args) == 3
     assert pending(env)['status'] == 'abandoned' and env.sync == [['1101'], ['2330'], ['2454']]
+
+
+def test_retrieve_errors_after_the_deadline_never_abandon_a_submitted_batch(env, monkeypatch):
+    vrb._main(env.args)
+    real_retrieve = claude_batch.retrieve
+
+    def down(*a, **kw):
+        raise claude_batch.BatchError('unreachable: APITimeoutError')
+    monkeypatch.setattr(claude_batch, 'retrieve', down)
+    env.clock[0] = at(8)
+    assert vrb._main(env.args) == 3
+    assert pending(env)['status'] == 'submitted' and env.sync == [] and env.fake.canceled == []
+    monkeypatch.setattr(claude_batch, 'retrieve', real_retrieve)
+    env.clock[0] = at(8, 5)
+    assert vrb._main(env.args) == 3                  # 恢復後才取消
+    assert env.fake.canceled == ['msgbatch_1'] and env.sync == []
+
+
+def test_failed_cancel_is_retried_and_never_abandoned_before_it_succeeds(env, monkeypatch):
+    vrb._main(env.args)
+    real_cancel = claude_batch.cancel
+
+    def refuse(*a, **kw):
+        raise claude_batch.BatchError('HTTP 500: internal error', 500)
+    monkeypatch.setattr(claude_batch, 'cancel', refuse)
+    env.clock[0] = at(7, 31)
+    assert vrb._main(env.args) == 3
+    assert 'cancel_requested_at' not in pending(env)
+    env.clock[0] = at(7, 31) + dt.timedelta(seconds=vrb.BATCH_CANCEL_GRACE_SECONDS + 60)
+    assert vrb._main(env.args) == 3                  # 還沒取消成功：不放手、不走同步
+    assert pending(env)['status'] == 'submitted' and env.sync == []
+    monkeypatch.setattr(claude_batch, 'cancel', real_cancel)
+    env.clock[0] += dt.timedelta(minutes=1)
+    assert vrb._main(env.args) == 3
+    assert env.fake.canceled == ['msgbatch_1'] and pending(env)['cancel_requested_at'] == env.clock[0].isoformat()
+
+
+def test_an_abandoned_batch_still_supplies_results_that_finish_later(env):
+    vrb._main(env.args)
+    state, requests = pending(env), env.fake.created[0]
+    env.refuse.add('1101')                           # 同步那一次 1101 拒答
+    env.clock[0] = at(7, 31)
+    vrb._main(env.args)
+    env.clock[0] = at(7, 31) + dt.timedelta(seconds=vrb.BATCH_CANCEL_GRACE_SECONDS)
+    vrb._main(env.args)
+    assert pending(env)['status'] == 'abandoned' and pending(env)['batch_id'] == 'msgbatch_1'
+    assert results(env)['1101']['status'] == 'failed'
+    env.sync.clear()
+    env.fake.end('msgbatch_1', [succeeded(requests[0]['custom_id'],
+                                          good_reply(env.root, state['requests'][requests[0]['custom_id']]))]
+                 + [ended_as(r['custom_id'], 'canceled') for r in requests[1:]])
+    env.clock[0] = at(8)
+    vrb._main(env.args)
+    assert env.sync == []                            # 1101 用批次已完成的結果，不再同步重送
+    assert results(env)['1101']['status'] == 'completed' and pending(env)['status'] == 'retrieved'
+
+
+@pytest.mark.parametrize('status, definite', [(None, False), (408, False), (429, False), (500, False),
+                                              (504, False), (400, True), (403, True), (413, True)])
+def test_create_errors_are_only_final_for_client_errors(env, monkeypatch, status, definite):
+    def fail(*a, **kw):
+        raise claude_batch.BatchError(f'HTTP {status}: nope', status)
+    monkeypatch.setattr(claude_batch, 'create', fail)
+    assert vrb._main(env.args) == 3
+    if definite:
+        assert pending(env)['status'] == 'submit_failed' and env.sync == [['1101'], ['2330'], ['2454']]
+    else:
+        # 可能已經建立：維持 submitting、等下一輪用 batches.list 確認，不走同步
+        assert pending(env)['status'] == 'submitting' and env.sync == []
+        assert {r['status'] for r in results(env).values()} == {'waiting_batch'}
+
+
+def test_an_interrupted_retrieval_does_not_record_or_count_twice(env, monkeypatch):
+    vrb._main(env.args)
+    state, requests = pending(env), env.fake.created[0]
+    env.clock[0] = at(1, 30)
+    env.fake.end('msgbatch_1', [
+        errored(requests[0]['custom_id'], 'invalid_request_error'),
+        succeeded(requests[1]['custom_id'], good_reply(env.root, state['requests'][requests[1]['custom_id']])),
+        succeeded(requests[2]['custom_id'], good_reply(env.root, state['requests'][requests[2]['custom_id']]))])
+    real_record, calls = vrb._record_batch_call, []
+
+    def crash_on_second(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt        # 行程在取回途中被中斷
+        return real_record(*a, **kw)
+    monkeypatch.setattr(vrb, '_record_batch_call', crash_on_second)
+    with pytest.raises(KeyboardInterrupt):
+        vrb._main(env.args)
+    assert len(pending(env)['processed']) == 2 and pending(env)['status'] == 'submitted'
+    monkeypatch.setattr(vrb, '_record_batch_call', real_record)
+    vrb._main(env.args)
+    assert pending(env)['status'] == 'retrieved'
+    assert len(runs(env)) == 2                       # 每個成功結果各記一次
+    counts = json.loads((env.out / vrb.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))['counts']
+    assert [e['failed_count'] for e in counts['1101'].values()] == [1]   # invalid_request 只計一次
+
+
+def test_yesterdays_unfinished_batch_is_canceled_before_submitting_today(env):
+    env.fake.batches['msgbatch_old'] = SimpleNamespace(
+        id='msgbatch_old', processing_status='in_progress', created_at=at(23, day=16),
+        request_counts=SimpleNamespace(processing=2, succeeded=0, errored=0, canceled=0, expired=0))
+    previous = env.root / 'data/daily_research/2026-12-16/verified' / vrb.PENDING_BATCH_FILE
+    write_json(previous, {'date': '2026-12-16', 'status': 'submitted', 'batch_id': 'msgbatch_old', 'requests': {}})
+    assert vrb._main(env.args) == 3
+    assert env.fake.canceled == ['msgbatch_old']
+    assert json.loads(previous.read_text(encoding='utf-8'))['status'] == 'closed_next_day'
+    assert pending(env)['batch_id'] == 'msgbatch_1'
