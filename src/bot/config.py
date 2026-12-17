@@ -90,6 +90,7 @@ class Settings(BaseSettings):
         "scheduler_overnight_brief_update_end_time",
         "scheduler_finmind_crosscheck_time",
         "scheduler_finmind_crosscheck_end_time",
+        "claude_api_batch_deadline",
         mode="before",
     )
     @classmethod
@@ -383,6 +384,13 @@ class Settings(BaseSettings):
     claude_api_timeout_seconds: int = Field(default=900, ge=1, le=3600)
     # 主模型因安全分類拒答時，由 API 在同一次呼叫內改用後援模型
     claude_api_refusal_fallback: bool = True
+    # 每日研究的第一輪改用 Message Batches API（半價，最長可能要等 24 小時；見 bot/claude_batch.py）。
+    # 只在 LLM_PROVIDER=claude 時有效；拒收、失敗與拒答的重送仍走同步呼叫。
+    claude_api_batch: bool = False
+    # 批次還沒結束時，排程器隔多久再來查一次
+    claude_api_batch_poll_seconds: int = Field(default=600, ge=60, le=3600)
+    # 台北時間；這個時間之後不再送出新的批次，已送出而還沒結束的批次會被取消、剩下的改走同步
+    claude_api_batch_deadline: datetime.time = datetime.time(7, 30)
 
     # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
     # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。

@@ -923,7 +923,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
   - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。
   - 只有一組價格。當天換過模型、或拒答後援改由另一個模型回答時，那些呼叫也用同一組價格算，金額會有誤差。
   - 價格只在顯示時套用，沒有存進執行紀錄：改了價格後，重新產生的當天摘要會用新價格；`status.json` 裡已寫入的數字不會回頭重算。
-  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；批次折扣、長輸入加價等計費規則也沒有納入。
+  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；長輸入加價等計費規則沒有納入。經 Message Batches 送出的呼叫（`usage.processing` 是 `batch`）以半價計算，見下面「每日研究改用 Message Batches」。
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
 - 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。
@@ -932,6 +932,15 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 執行紀錄 `llm_runs.started_at` 是用結束時間減掉耗時回推的（2026-12-11 起的新紀錄；之前的紀錄 `started_at` 等於 `finished_at`）。
 - 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
 - 日誌與狀態檔不記金鑰。
+
+**每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
+- 只有 `LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次；拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）一律維持同步呼叫。
+- 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
+- 等待：批次還沒結束時研究回 3，`status.json` 的 `phase`／`outcome` 是 `waiting_batch`、`next_retry_epoch` 是下次查詢時間（`CLAUDE_API_BATCH_POLL_SECONDS`，預設 600 秒）；排程器的研究工作顯示 `waiting`，到時間就回來查，不必等滿 `SCHEDULER_DAILY_ALL_INTERVAL_MIN`。這段期間不送研究摘要通知。
+- 取回：結果依 `custom_id` 對應，驗證、計次、寫報告與同步路徑相同；執行紀錄（JSONL、`llm_runs`）格式不變，`usage` 多 `processing: "batch"` 與 `batch_id`，`latency_ms` 是送出到取回的時間。拒答的那一批立刻改走同步（有後援）重送一次；`invalid_request` 計一次失敗；伺服器錯誤、過期不計次，留給下一輪同步重送；等待期間輸入資料變了的標的也改走同步。
+- 截止時間 `CLAUDE_API_BATCH_DEADLINE`（台北時間，預設 07:30）：這個時間之後不再送出批次（當天整天走同步）；已送出而還沒結束的批次會被取消，已完成的結果照常採用（取消前完成的部分照樣計費），被取消的改走同步。取消後 15 分鐘還沒結束就放棄那個批次的結果。
+- 狀態檔遺失或送出時連線中斷：先用 `batches.list` 找當天的批次，不會直接重送。已結束的批次看 `custom_id` 前綴確認；還在處理的看不到 `custom_id`，有送出前的紀錄時比對建立時間與請求數，完全沒有紀錄時保守地當成自己的繼續等（這種批次在截止時間不會被取消，到時直接改走同步）。對應的標的從輸入收據找回。
+- 送出時遇到餘額、額度或金鑰問題，和同步呼叫一樣熔斷（`data/llm_availability.json`），研究標成 `blocked`。
 
 設定（只需做一次）：
 1. 到 Claude Console 建立 API 金鑰，自己貼進 `.env`：`ANTHROPIC_API_KEY=<金鑰>`。
