@@ -324,3 +324,57 @@ def test_freshness_reports_stream_only_when_configured(tmp_path):
     assert done["status"] == fresh.OK and "成交 120 筆" in done["detail"] and done["extra"]["latest"] == DAY.isoformat()
     late = fresh._quote_stream(tmp_path, at(15, 0) + dt.timedelta(days=2))[0]
     assert late["status"] == fresh.WARN and "沒有摘要" in late["detail"]
+
+
+def test_requests_are_per_day_and_picked_up_mid_session(tmp_path):
+    assert qs.request_symbols(tmp_path, ["1101", " ", "1101", "2330"], at(9, 0)) == ["1101", "2330"]
+    assert qs.request_symbols(tmp_path, ["1101"], at(9, 1)) == []
+    assert qs.load_symbols(tmp_path, ["2002"], today=DAY)[0] == ["2002", "1101", "2330"]
+    assert qs.load_symbols(tmp_path, ["2002"], today=DAY + dt.timedelta(days=1))[0] == ["2002"]   # 隔天失效
+
+    clock = Clock(at(10, 0), [(at(10, 0, 40), "tick", tick("1101", at(10, 0, 40), "30"))])
+    summary = qs.run(tmp_path, symbols=["2002"], until=at(10, 0, 45), api_factory=FakeApi, now=clock.now,
+                     sleep=clock.sleep, archive=False, refresh_seconds=30,
+                     refresh=lambda: qs.load_symbols(tmp_path, ["2002"], today=DAY)[0])
+    api = FakeApi.instances[0]
+    assert len(FakeApi.instances) == 1                      # 加訂不重新登入
+    assert [c for c in api.calls if c[0] != "logout"] == [
+        ("2002", "tick"), ("2002", "bidask"), ("1101", "tick"), ("2330", "tick"), ("1101", "bidask"), ("2330", "bidask")]
+    assert summary["symbols"] == ["2002", "1101", "2330"] and summary["added_during_session"] == 2
+    assert summary["counts"]["1101"]["tick"] == 1
+
+
+def test_request_missing_only_when_stream_is_serving(tmp_path):
+    now = at(10, 0)
+    assert qs.request_missing(tmp_path, ["1101"], now) == []            # 沒有串流：不登記
+    live = {"connected": True, "serve_quotes": True, "heartbeat": now.isoformat(), "symbols": ["2002"],
+            "dropped": ["9999"], "quotes": {}}
+    atomic_json(tmp_path / qs.STATE_REL, live)
+    assert qs.request_missing(tmp_path, ["2002", "9999", "1101"], now) == ["1101"]
+    atomic_json(tmp_path / qs.STATE_REL, {**live, "serve_quotes": False})
+    assert qs.request_missing(tmp_path, ["1102"], now) == []
+
+    asked = []
+    mis = lambda symbols: {}  # noqa: E731
+    service = QuoteService(tmp_path / "q", mis=mis, now=lambda: now, sleep=lambda s: None,
+                           stream=lambda symbols, moment: {"2002": _stream_quote(at(9, 59, 59))},
+                           request=lambda symbols, moment: asked.append(list(symbols)))
+    service.get(["2002", "1101"], tier="watch", fallback=False)
+    service.get(["1102"], tier="browse", fallback=False)                # 大量瀏覽不佔額度
+    service.get(["1103"], tier="live", fallback=False, odd_lot=True)    # 零股不走串流
+    assert asked == [["1101"]]
+
+
+def test_smile_watch_takes_only_fresh_real_trades_from_stream():
+    from bot.smile_watch import stream_first_quotes
+    now = at(10, 0)
+    good = _stream_quote(at(9, 59, 59))
+    quotes = {"A": good, "B": {**good, "mis_trial": True}, "C": {**good, "price_basis": "bid_ask_mid"},
+              "D": {**good, "fetched_at": at(9, 50).isoformat()}, "E": {**good, "quote_date": "2026-12-15"},
+              "F": {**good, "fetched_at": "x"}}
+    assert set(stream_first_quotes(None, list(quotes), now, reader=lambda root, symbols, moment: quotes)) == {"A"}
+
+    def broken(root, symbols, moment):
+        raise OSError("boom")
+
+    assert stream_first_quotes(None, ["A"], now, reader=broken) == {}
