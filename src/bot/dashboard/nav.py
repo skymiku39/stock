@@ -126,6 +126,7 @@ def _render_sidebar_quick_controls() -> None:
             if jobs:
                 labels = {"running": "執行中", "succeeded": "成功", "failed": "失敗",
                           "partial": "部分完成（保留已知缺口）", "blocked": "等待模型可用", "busy": "已有工作執行",
+                          "waiting": "等待批次結果",
                           "timed_out": "逾時", "interrupted": "中斷", "dry_run": "僅演練"}
                 with st.expander("各任務執行結果"):
                     for name, entry in sorted(jobs.items()):

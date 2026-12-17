@@ -191,7 +191,7 @@ def run_daily(root, collect_only=False):
         try:
             result = verified(["--root", str(root), "--tickers", *valid,
                                "--output-dir", str(out / "verified"),
-                               "--require-collected-today", "--execute"])
+                               "--require-collected-today", "--execute", "--message-batch"])
         finally:
             batch_module.on_batch = previous_hook
     summary_path = out / "verified/verification-summary.json"
@@ -203,6 +203,12 @@ def run_daily(root, collect_only=False):
     # through rather than retry every symbol while the provider is cooling down.
     state["next_retry_epoch"] = max((v.get("next_retry_at", 0) for v in blocked
                                      if isinstance(v.get("next_retry_at"), (int, float))), default=0)
+    # Message Batches（CLAUDE_API_BATCH）還沒結束：排程器在批次指定的時間回來查，這段期間不送研究摘要通知。
+    batch_waiting = [v for v in state["results"].values() if v.get("status") == "waiting_batch"]
+    if batch_waiting:
+        state["next_retry_epoch"] = min((v["next_retry_at"] for v in batch_waiting
+                                         if isinstance(v.get("next_retry_at"), (int, float))),
+                                        default=state["next_retry_epoch"])
     if blocked:
         reasons = list(dict.fromkeys(str(v.get("reason") or "model unavailable") for v in blocked))
         state["error"] = f"Model blocked {len(blocked)} symbols: " + "; ".join(reasons)
@@ -213,16 +219,26 @@ def run_daily(root, collect_only=False):
     _tally(state, tickers)
     state["llm_usage"] = _llm_usage(root, date)
     state["complete"] = now_tw().date().isoformat() == date and bool(tickers) and not state["research_pending"] and state.get("collection_complete", False) and state.get("official_complete", False) and state["daily_inputs"].get("complete", False)
-    state["outcome"] = "complete" if state["complete"] else "blocked" if blocked else "partial"
-    state.update(phase="complete" if state["complete"] else "partial", finished_at=now_tw().isoformat())
+    state["outcome"] = ("complete" if state["complete"] else "waiting_batch" if batch_waiting
+                        else "blocked" if blocked else "partial")
+    if batch_waiting:
+        state["waiting_batch"] = len(batch_waiting)
+    else:
+        state.pop("waiting_batch", None)
+    state.update(phase="complete" if state["complete"] else "waiting_batch" if batch_waiting else "partial",
+                 finished_at=now_tw().isoformat())
     write_json(path, state)
     write_daily_summary(root, state)
-    print(f"Daily {date}: requested={len(tickers)} completed={state['completed']} excluded={len(state['excluded'])} pending={len(state['pending'])}", flush=True)
+    print(f"Daily {date}: requested={len(tickers)} completed={state['completed']} excluded={len(state['excluded'])} pending={len(state['pending'])}"
+          + (f" waiting_batch={len(batch_waiting)}" if batch_waiting else ""), flush=True)
     return 0 if state["complete"] else (result or 3)
 
 
 def _notify(root):
-    """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。"""
+    """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。
+
+    等待 Message Batch（phase=waiting_batch）時不送：那時還沒有任何結果，會送出一則「完成 0 檔」。
+    """
     from bot.research_notify import notify
     from bot.runtime_state import read_json
     date = now_tw().date().isoformat()

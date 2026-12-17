@@ -166,7 +166,8 @@ def _scheduler(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[
     reported = set()
     for name, job in sorted((status.get("jobs") or {}).items()):
         state = job.get("state", "")
-        if state in {"succeeded", "running", "busy", "dry_run"}:
+        # waiting：每日研究在等 Message Batch 的結果（CLAUDE_API_BATCH），是正常流程
+        if state in {"succeeded", "running", "busy", "dry_run", "waiting"}:
             continue
         reported.add(name)
         # 狀態檔會留著已從設定停用的工作；兩週沒有任何動靜的視為已停用，不當成問題。

@@ -135,6 +135,8 @@ class Job:
     last_run_key: str = ""
     consecutive_failures: int = 0
     next_retry_epoch: float = 0.0
+    # 每日研究在等 Message Batch 的結果：照 next_retry_epoch 回來查，不必再等一整個間隔
+    waiting_batch: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def is_running(self) -> bool:
@@ -214,12 +216,13 @@ class Scheduler:
             return
         for job in self.jobs:
             prior = jobs.get(job.name, {})
-            if prior.get("state") not in {"succeeded", "failed", "timed_out", "partial", "blocked", "busy"}:
+            if prior.get("state") not in {"succeeded", "failed", "timed_out", "partial", "blocked", "busy", "waiting"}:
                 continue
             try:
                 job.last_run_epoch = dt.datetime.fromisoformat(prior["finished_at"]).timestamp()
                 job.consecutive_failures = int(prior.get("consecutive_failures", 0))
                 job.next_retry_epoch = float(prior.get('next_retry_epoch', 0))
+                job.waiting_batch = prior.get("state") == "waiting"
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -679,7 +682,8 @@ class Scheduler:
                 return False
             retrying = 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
             delay = self.settings.scheduler_failure_retry_seconds if retrying else job.interval_min * 60
-            if (not once or retrying) and (time.time() - job.last_run_epoch) < delay:
+            if ((not once or retrying) and not job.waiting_batch
+                    and (time.time() - job.last_run_epoch) < delay):
                 return False
             if job.window_start is not None and not self._job_in_window(job, now):
                 return False
@@ -772,7 +776,10 @@ class Scheduler:
                     error = "partial（exit_code=3）：當天的收集還沒全部完成，下一輪再補"
                 elif job.name == 'research' and rc == 3:
                     state = read_json(self.project_root / 'data/daily_research' / now_tw().date().isoformat() / 'status.json')
-                    job_state = 'blocked' if state.get('outcome') == 'blocked' else 'partial'
+                    outcome = state.get('outcome')
+                    # waiting：Message Batch 還沒結束（daily_research 的 outcome=waiting_batch），照 next_retry_epoch 回來查
+                    job_state = ('blocked' if outcome == 'blocked' else 'waiting' if outcome == 'waiting_batch'
+                                 else 'partial')
                     retryable = False
                     next_retry = float(state.get('next_retry_epoch') or 0)
                     detail = str(state.get('error') or '').strip()[:300]
@@ -803,8 +810,9 @@ class Scheduler:
         finally:
             if retryable and rc != 0:
                 job.consecutive_failures += 1
-            elif job_state in {'succeeded', 'partial'}:
+            elif job_state in {'succeeded', 'partial', 'waiting'}:
                 job.consecutive_failures = 0
+            job.waiting_batch = job_state == 'waiting'
             job.last_run_epoch = time.time()
             delay = (self.settings.scheduler_failure_retry_seconds
                      if retryable and 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
