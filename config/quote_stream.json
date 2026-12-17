@@ -1,5 +1,5 @@
 {
   "symbols": ["0050"],
   "bidask": true,
-  "serve_quotes": false
+  "serve_quotes": true
 }
