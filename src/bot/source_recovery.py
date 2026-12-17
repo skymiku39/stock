@@ -142,8 +142,6 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
             except Exception:
                 pass  # 主迴圈會自己重算並照原本方式處理例外
 
-    receipt_paths = sorted((root / "data" / "source_registration_receipts").glob("*.json"))
-
     def read_batches(pool: ThreadPoolExecutor, batch_size: int = 2000):
         # 分批讀收據並預先平行算 hash，避免一次把 24 萬份收據都留在記憶體。
         for start in range(0, len(receipt_paths), batch_size):
@@ -158,6 +156,8 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
 
     pool = ThreadPoolExecutor(max_workers=8)
     try:
+        # 在 try 內列出收據：glob 失敗時 finally 仍會關閉連線（與改版前相同）。
+        receipt_paths = sorted((root / "data" / "source_registration_receipts").glob("*.json"))
         for receipt, payload in read_batches(pool):
             item = {"receipt_id": receipt.stem, "state": "unresolved"}
             try:
