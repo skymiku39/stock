@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ def commit_registration(db: StockDB, receipt_id: str, row: SourceDocumentRow,
                      (receipt_id, row.document_id, row.ingestion_run_id))
 
 
-def recover_registrations(root: Path, *, apply: bool = False) -> dict:
+def recover_registrations(root: Path, *, apply: bool = False, verify_registered: bool = False) -> dict:
     """Preview uses SQLite mode=ro and never initializes schema or cloud cache."""
     root = Path(root).resolve()
     # 先列 raw 再讀資料庫：收集程序先寫 raw、再登錄 manifest。預覽要跑十幾分鐘，
@@ -90,8 +91,14 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} if conn else set()
     acknowledged = {r[0] for r in conn.execute("SELECT receipt_id FROM source_registration_receipts")} if "source_registration_receipts" in tables else set()
     registered = {str(r[0]).replace("\\", "/") for r in conn.execute("SELECT content_path FROM source_documents")} if "source_documents" in tables else set()
+    # 已登錄且已確認的收據：資料庫有同一份文件（hash 相同）並已有確認紀錄。
+    registered_hashes = {r[0]: r[1] for r in conn.execute("SELECT document_id, content_hash FROM source_documents")} if "source_documents" in tables else {}
     report = {"dry_run": not apply, "receipts": [], "applied": 0,
-              "unresolved_raw": [], "policy": "exact_receipt_and_hash_only"}
+              "unresolved_raw": [], "policy": "exact_receipt_and_hash_only",
+              "registered_hash_check": "verified" if verify_registered else "skipped"}
+
+    def is_registered(receipt: Path, row: SourceDocumentRow) -> bool:
+        return receipt.stem in acknowledged and registered_hashes.get(row.document_id) == row.content_hash
     provable_paths: set[str] = set()
     candidates = []
     absent_documents = set()
@@ -106,22 +113,68 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
             replayable_cache[key] = is_source_document_replayable(root, row)
         return replayable_cache[key]
 
+    raw_root = (root / "data" / "raw").resolve()  # 固定路徑只算一次
+
+    def parse_receipt(receipt: Path, payload: bytes) -> SourceDocumentRow:
+        if hashlib.sha256(payload).hexdigest() != receipt.stem:
+            raise ValueError("receipt hash mismatch")
+        data = json.loads(payload)
+        if data.get("version") != 1:
+            raise ValueError("unsupported receipt version")
+        row = SourceDocumentRow(**data["document"])
+        if row.document_id != f"source-doc:{_safe_part(row.source)}:{row.content_hash}":
+            raise ValueError("document identity mismatch")
+        return row
+
+    def prefetch(batch: list, pool: ThreadPoolExecutor) -> None:
+        """平行預先算好這批收據需要的 raw hash，結果與逐份計算相同。"""
+        pending = {}
+        for receipt, payload in batch:
+            if isinstance(payload, Exception):
+                continue
+            try:
+                row = parse_receipt(receipt, payload)
+                (root / row.content_path).resolve().relative_to(raw_root)
+            except Exception:
+                continue
+            key = (str(row.content_path), str(row.content_hash))
+            if not verify_registered and is_registered(receipt, row):
+                continue  # 已登錄的不預先算 hash
+            if row.retrieved_at and key not in replayable_cache and key not in pending:
+                pending[key] = row
+        futures = {key: pool.submit(is_source_document_replayable, root, row)
+                   for key, row in pending.items()}
+        for key, future in futures.items():
+            try:
+                replayable_cache[key] = future.result()
+            except Exception:
+                pass  # 主迴圈會自己重算並照原本方式處理例外
+
+    def read_batches(pool: ThreadPoolExecutor, batch_size: int = 2000):
+        # 分批讀收據並預先平行算 hash，避免一次把 24 萬份收據都留在記憶體。
+        for start in range(0, len(receipt_paths), batch_size):
+            batch = []
+            for receipt in receipt_paths[start:start + batch_size]:
+                try:
+                    batch.append((receipt, receipt.read_bytes()))
+                except OSError as exc:
+                    batch.append((receipt, exc))
+            prefetch(batch, pool)
+            yield from batch
+
+    pool = ThreadPoolExecutor(max_workers=8)
     try:
-        for receipt in sorted((root / "data" / "source_registration_receipts").glob("*.json")):
+        # 在 try 內列出收據：glob 失敗時 finally 仍會關閉連線（與改版前相同）。
+        receipt_paths = sorted((root / "data" / "source_registration_receipts").glob("*.json"))
+        for receipt, payload in read_batches(pool):
             item = {"receipt_id": receipt.stem, "state": "unresolved"}
             try:
-                payload = receipt.read_bytes()
-                if hashlib.sha256(payload).hexdigest() != receipt.stem:
-                    raise ValueError("receipt hash mismatch")
-                data = json.loads(payload)
-                if data.get("version") != 1:
-                    raise ValueError("unsupported receipt version")
-                row = SourceDocumentRow(**data["document"])
-                if row.document_id != f"source-doc:{_safe_part(row.source)}:{row.content_hash}":
-                    raise ValueError("document identity mismatch")
+                if isinstance(payload, Exception):
+                    raise payload
+                row = parse_receipt(receipt, payload)
                 raw_path = (root / row.content_path).resolve()
-                raw_path.relative_to((root / "data" / "raw").resolve())
-                if not row.retrieved_at or not replayable(row):
+                raw_path.relative_to(raw_root)
+                if not row.retrieved_at or (verify_registered or not is_registered(receipt, row)) and not replayable(row):
                     raise ValueError("raw missing, hash mismatch, or retrieval date absent")
                 if row.ingestion_run_id:
                     ingestion = conn.execute("SELECT source, source_run_id FROM ingestion_runs WHERE run_id=?",
@@ -147,6 +200,7 @@ def recover_registrations(root: Path, *, apply: bool = False) -> dict:
                 item["reason"] = str(exc)
             report["receipts"].append(item)
     finally:
+        pool.shutdown()
         if conn:
             conn.close()
     # Multiple original attempts for an absent manifest cannot be ordered by
@@ -183,10 +237,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Preview exact raw registration recovery; no source inference")
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--verify-registered", action="store_true",
+                        help="已登錄的收據也重算 raw hash（預設跳過，raw 正確性交給資料稽核）")
     parser.add_argument("--summary", action="store_true",
                         help="只輸出各狀態筆數與未解決的前 20 筆（正式資料有 8 萬多份收據）")
     args = parser.parse_args(argv)
-    report = recover_registrations(args.root, apply=args.apply)
+    report = recover_registrations(args.root, apply=args.apply, verify_registered=args.verify_registered)
     print(json.dumps(summarize(report) if args.summary else report, ensure_ascii=False, indent=2))
     return 2 if report["unresolved_raw"] or any(r["state"] == "unresolved" for r in report["receipts"]) else 0
 
@@ -196,6 +252,7 @@ def summarize(report: dict, *, sample: int = 20) -> dict:
     return {
         "dry_run": report["dry_run"],
         "policy": report["policy"],
+        "registered_hash_check": report.get("registered_hash_check"),
         "applied": report["applied"],
         "receipt_states": dict(Counter(r["state"] for r in report["receipts"])),
         "unresolved_reasons": dict(Counter(r.get("reason", "") for r in unresolved)),

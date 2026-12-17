@@ -10,6 +10,8 @@ uv run stock-source-recovery --root C:\skymiku\stock
 
 預設使用唯讀連線，不建資料庫、不修 schema、不連外。`recoverable` 代表有原始收據且 raw hash 相符；`unresolved` 代表收據、raw 或原始 run 無法驗證。`unresolved_raw` 是沒有可驗證登錄收據的未登錄檔案，保留原檔，不猜測來源。
 
+預覽預設不驗證「已登錄且已確認」收據的 raw hash（資料庫已有同一份文件與確認紀錄者直接歸為 `registered`），輸出的 `registered_hash_check` 為 `skipped`；raw 正確性交給資料稽核。要完整驗證加 `--verify-registered`（輸出為 `verified`）。未登錄或狀態不明的收據照舊重算 hash，`--apply` 前的重新驗證不變。
+
 確認預覽後，先備份再套用：
 
 ```powershell

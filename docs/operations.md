@@ -1050,6 +1050,11 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 電子憑證到期前重新申請
 - API Key 如有安全疑慮，重新產生
 - 檢查 `.gitignore` 是否涵蓋所有敏感檔案
+- raw 登錄恢復預覽（`stock-source-recovery`，細節見 [source-registration-recovery.md](source-registration-recovery.md)）：
+  預設不驗證「已登錄且已確認」收據的 raw hash（資料庫已有同一份文件與確認紀錄者直接歸為 `registered`），
+  預覽輸出的 `registered_hash_check` 會寫 `skipped`；raw 正確性交給資料稽核（`stock-data-audit`）。
+  要完整驗證加 `--verify-registered`（已登錄的也重算 hash，較慢，輸出為 `verified`）。
+  未登錄或狀態不明的收據一律照舊重算 hash；`--apply` 前仍會重新驗證每一份待套用的 raw。
 
 ## 六、清理命令
 
