@@ -104,6 +104,19 @@ uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --js
 `stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
 同步設定時加 `--skip-audit`（約半分鐘）。
 
+SQLite 完整性檢查分兩級。日常預檢（`stock-data-audit`、`stock-system-preflight` 不加 `--skip-audit`、
+排程器經預檢呼叫的稽核）預設只跑 `PRAGMA quick_check`，耗時遠低於完整檢查；它不檢查索引與資料表
+內容是否一致。完整的 `PRAGMA integrity_check` 只在加 `--full-integrity` 時執行（兩個指令都支援），
+建議每週離峰跑一次：
+
+```powershell
+uv run --no-sync stock-data-audit --root C:\skymiku\stock --full-integrity --json
+uv run --no-sync stock-system-preflight --root C:\skymiku\stock --full-integrity --json
+```
+
+兩者判定方式相同（回傳單列 `ok` 為通過）。報告的 `database.integrity.sqlite.check` 會標明
+這次跑的是 `quick_check` 還是 `integrity_check`。
+
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
 已知錯誤的 research／evidence／claim 衍生鏈可用 `stock-research-quarantine`
@@ -531,7 +544,7 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
   執行 `--config config/smile_watch.json --max-minutes 50`；每輪 50 分鐘正常結束、下一分鐘再啟動，
   避開 `scheduler_job_timeout_seconds`）。`SCHEDULER_SMILE_WATCH_ENABLED=false` 可停用。
   改名單不用重啟排程器（下一輪就會讀到）；第一次新增名單檔才要重啟。盤中這個工作幾乎一直是
-  running，重啟排程器前「沒有工作在執行」的檢查可以不算它（中斷只會少盯幾十秒）。
+  running，重啟排程器前「沒有工作在執行」的檢查可以不算它（重啟時它會跟著排程器結束，新排程器約 1 分鐘內重新啟動）。
 - 名單格式：`{"targets": [{"symbol": "1514", "reference": 105}]}`；每筆可加 `stop_loss_pct`
   （覆寫 `SMILE_SYMBOL_STOP_LOSS_PCT`）與 `holding`（`"4@85.65"`，手動給張數與均價、不讀券商）。
 - 啟動時與之後每 30 分鐘唯讀查詢一次券商實際庫存（只登入與列出持股），整個部位視為一批、
@@ -640,6 +653,13 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
     做 `Start-`／`Stop-ScheduledTask`，停止時等排程器程序（`scheduler_status.json` 的 pid）結束，
     最多 30 秒。停止與重啟會先跳確認視窗；**有工作正在執行（盯盤除外）時拒絕**，避免打斷收集或研究。
     盯盤不算在內（盤中整段都在跑），所以盤中重啟會讓盯盤中斷到下一分鐘被重新啟動。
+    排程器啟動的工作子行程（`smile_watch`、`quote_stream`、`research`、`daily_inputs`…，連同它們再起的子孫）
+    都在排程器持有的 Windows job object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）裡：排程器一結束——包括
+    `Stop-ScheduledTask` 強制結束、信號處理程式來不及跑——OS 就把它們一併結束，不會留下舊的盯盤或串流
+    跟新排程器派送的重複執行。所以盤中重啟時盯盤與永豐串流會中斷約 1 分鐘，新排程器啟動後照原本邏輯重新派送；
+    狀態檔裡原本 `running` 的工作會標成 `interrupted`。放進 job 失敗（例如外層 job 不允許巢狀）時排程器日誌記一次
+    警告「無法放進 job object」，子行程照常執行，但排程器結束時不會跟著結束（退回舊行為）。
+    只有排程器啟動的工作在 job 內；系統匣、儀表板啟動的程序與 `SCHEDULER_SUPERVISE_MONITOR` 的監測子行程不受影響。
   - **盯盤（實際持股提醒）**：點一下切換啟用／暫停（打勾＝啟用）。暫停後排程器不再啟動盯盤、執行中的
     盯盤下一輪就結束，**停損與獲利訊號都不會判斷**，直到恢復；暫停時圖示變黃。`--once` 手動查詢不受影響。
   - **盯盤通知 → 暫停 1 小時／暫停到今天結束／恢復通知**：期間盯盤照常判斷、照常寫
@@ -1050,6 +1070,11 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 電子憑證到期前重新申請
 - API Key 如有安全疑慮，重新產生
 - 檢查 `.gitignore` 是否涵蓋所有敏感檔案
+- raw 登錄恢復預覽（`stock-source-recovery`，細節見 [source-registration-recovery.md](source-registration-recovery.md)）：
+  預設不驗證「已登錄且已確認」收據的 raw hash（資料庫已有同一份文件與確認紀錄者直接歸為 `registered`），
+  預覽輸出的 `registered_hash_check` 會寫 `skipped`；raw 正確性交給資料稽核（`stock-data-audit`）。
+  要完整驗證加 `--verify-registered`（已登錄的也重算 hash，較慢，輸出為 `verified`）。
+  未登錄或狀態不明的收據一律照舊重算 hash；`--apply` 前仍會重新驗證每一份待套用的 raw。
 
 ## 六、清理命令
 
