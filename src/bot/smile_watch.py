@@ -19,12 +19,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from bot import watch_control
+from bot.process_lock import ProcessLock, busy_message
 from bot.quotes import MID_MAX_SPREAD_TICKS, tick_size
 from bot.smile_curve import SmileCurveEngine, SmileLot
 from bot.trade_cost import buy_cash_required
@@ -45,6 +47,7 @@ STREAM_MAX_AGE = 180.0   # 串流這一檔超過幾秒沒有任何更新（成�
 PRIMARY_SOURCE = "primary"
 FUGLE_SOURCE = "fugle"
 OPEN_GAP_SIGNAL = "open_gap"
+LOCK_NAME = ".smile_watch.lock"  # 放在 --out-dir 底下（排程器用 data/smile_watch）
 DEFAULT_OPEN_GAP_PCT = 3.0  # config/smile_watch.json 的 open_gap_alert_pct；0＝停用
 
 
@@ -226,7 +229,8 @@ class SmileWatcher:
 
     def _write(self, path: Path, payload) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
+        # 暫存檔名帶 PID：兩個行程同時寫同一個檔時，不會在 Windows 上搶同一個暫存檔（PermissionError）。
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False),
                         encoding="utf-8")
         temp.replace(path)
@@ -655,12 +659,6 @@ def main(argv=None) -> int:
     parser.add_argument("--out-dir", default="data/smile_watch")
     args = parser.parse_args(argv)
 
-    from bot.config import Settings
-    from bot.local_notify import LocalNotifier
-    from bot.market_source import TwsePublicMarketSource
-    from bot.discord_notify import DiscordNotifier
-    from bot.notifier import TelegramNotifier
-
     logger = get_logger("smile-watch")
     root = Path.cwd()
     if not args.once and watch_control.watch_paused(root):
@@ -677,6 +675,29 @@ def main(argv=None) -> int:
                                parse_holding(args.symbol, args.holding) if args.holding else None)]
     else:
         parser.error("要給 --config，或 --symbol 與 --reference")
+    if args.once:
+        return _watch(args, targets, root, logger)
+    # 常駐模式同時只能有一個：要在登入券商、連交易所報價之前拿鎖。
+    # 排程器重啟時舊的盯盤行程不會跟著結束，兩個一起跑會重複提醒、互相覆寫 state.json。
+    lock = ProcessLock(Path(args.out_dir) / LOCK_NAME)
+    if not lock.acquire():
+        # 結束碼用 0：排程器只把 research／collection 類工作的 4 當成 busy，
+        # smile_watch 回 4 會被記成失敗；回 0 照一般間隔（1 分鐘）再啟動，等舊的結束後接手。
+        logger.info(busy_message("微笑盯盤", lock))
+        return 0
+    try:
+        return _watch(args, targets, root, logger)
+    finally:
+        lock.release()
+
+
+def _watch(args, targets, root: Path, logger) -> int:
+    from bot.config import Settings
+    from bot.local_notify import LocalNotifier
+    from bot.market_source import TwsePublicMarketSource
+    from bot.discord_notify import DiscordNotifier
+    from bot.notifier import TelegramNotifier
+
     base_settings = Settings()
     target_settings = {
         t.symbol: base_settings if t.stop_loss_pct is None else base_settings.model_copy(

@@ -41,6 +41,7 @@ from bot.events import SchedulerJobCompleted, SchedulerStarted
 from bot.events.protocols import EventPublisher
 from bot.events.wiring import publish_if_bus
 from bot.job_process import run_with_deadline
+from bot.process_lock import ProcessLock
 from bot.runtime_state import read_json, code_identity, git_head, loaded_bot_modules
 from bot.utils import get_logger, now_tw
 
@@ -72,49 +73,11 @@ def _resolve_cmd(console_script: str, module: str, extra: List[str]) -> List[str
     return base + [module] + extra  # python -m <module>
 
 
-class _ProcessLock:
+class _ProcessLock(ProcessLock):
     """Hold a non-blocking OS file lock for this scheduler process lifetime."""
 
     def __init__(self, project_root: Path):
-        self.path = project_root / "data" / ".scheduler.lock"
-        self._handle = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+b")
-        try:
-            if self.path.stat().st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        self._handle = handle
-        return True
-
-    def release(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        try:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            handle.close()
+        super().__init__(project_root / "data" / ".scheduler.lock")
 
 
 @dataclass
