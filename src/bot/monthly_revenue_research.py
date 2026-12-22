@@ -224,7 +224,12 @@ def should_skip_stale_overwrite(
 # 公開資訊觀測站的月營收彙總檔（/nas/t21/）含公司事後更正；OpenAPI 的「最新一月」端點
 # （t187ap05_L、TPEx 對應端點）在更正後仍可能回原始申報值。
 MOPS_MONTHLY_MARKER = "/nas/t21/"
-OPENAPI_MARKER = "openapi."
+OPENAPI_MARKERS = ("openapi.", "/openapi/")  # 上市 openapi.twse...；上櫃 www.tpex.org.tw/openapi/v1/...
+
+
+def _is_openapi_url(url: Optional[str]) -> bool:
+    text = str(url or "")
+    return any(marker in text for marker in OPENAPI_MARKERS)
 
 
 def should_keep_mops_value(
@@ -242,7 +247,7 @@ def should_keep_mops_value(
         return False
     if MOPS_MONTHLY_MARKER not in str(existing.source_url or ""):
         return False
-    if OPENAPI_MARKER not in str(incoming_source_url or ""):
+    if not _is_openapi_url(incoming_source_url):
         return False
     return abs(float(existing.revenue) - float(incoming_revenue)) > 0.5
 
