@@ -372,7 +372,9 @@ def audit_canonical_database(path: Path) -> Dict[str, Any]:
         for table in CANONICAL_TABLES:
             if table not in existing:
                 continue
-            rows = [dict(row) for row in conn.execute(f'SELECT * FROM "{table}"')]
+            # audit_canonical_rows 自己會 materialize 成 dict 清單；這裡傳 generator，
+            # 避免整張表先複製一份 dict 再被複製第二份。
+            rows = (dict(row) for row in conn.execute(f'SELECT * FROM "{table}"'))
             report = audit_canonical_rows(
                 table, rows, source_documents=source_documents,
             )

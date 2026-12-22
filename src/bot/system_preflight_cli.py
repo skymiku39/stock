@@ -27,6 +27,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--skip-audit", action="store_true",
                         help="略過完整資料稽核（正式資料空閒時數分鐘，有其他行程寫入資料庫時可能到 40 分鐘）；"
                              "完整稽核請另跑 stock-data-audit")
+    parser.add_argument("--full-integrity", action="store_true",
+                        help="資料稽核改跑完整 PRAGMA integrity_check（預設只跑 quick_check；"
+                             "建議每週離峰跑一次）")
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
@@ -53,6 +56,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             check_imports=args.imports,
             check_audit=not args.skip_audit,
             audit_progress=audit_progress,
+            full_integrity=args.full_integrity,
         )
     if args.json:
         print(json.dumps(report_to_dict(report), ensure_ascii=False, indent=2, default=str))

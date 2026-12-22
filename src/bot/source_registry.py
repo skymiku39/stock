@@ -19,7 +19,7 @@ import re
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from bot.cloud_file_cache import mirror_file_to_cloud, restore_file_from_cloud
 from bot.data_quality import normalize_quality_status
@@ -405,7 +405,12 @@ def resolve_source_document_path(root: Path, source: Any) -> Path:
     return path
 
 
-def is_source_document_replayable(root: Path, source: Any) -> bool:
+def is_source_document_replayable(
+    root: Path,
+    source: Any,
+    *,
+    sha256_of: Optional[Callable[[Path], str]] = None,
+) -> bool:
     """判斷 manifest 是否仍能在本地精確回放原始文件。
 
     ``source_document_id`` 只代表 SQLite manifest 的身份；它本身不能證明
@@ -413,6 +418,9 @@ def is_source_document_replayable(root: Path, source: Any) -> bool:
     保守規則：必須有相對路徑、SHA-256，檔案必須在專案根目錄內且 hash
     必須完全相同。這個檢查不會自動從 cloud cache 還原，避免讀取路徑把
     遺失的本地 artifact 靜默變成「已驗證」。
+
+    ``sha256_of``：可選的 hash 函式（收解析後的路徑、回傳十六進位 SHA-256），
+    讓稽核在同一次執行內共用 hash 結果；不給就照常逐塊讀檔計算。
     """
     if source is None:
         return False
@@ -426,6 +434,8 @@ def is_source_document_replayable(root: Path, source: Any) -> bool:
         path.relative_to(project_root)
         if not path.is_file():
             return False
+        if sha256_of is not None:
+            return sha256_of(path).lower() == expected_hash
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
