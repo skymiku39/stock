@@ -15,6 +15,7 @@ import argparse
 import datetime as dt
 import json
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -583,6 +584,25 @@ def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
                                      "需要模型的研究與草稿在此之前不會產生")
 
 
+DISK_WARN_GB, DISK_FAIL_GB = 20.0, 5.0
+
+
+def disk_free_bytes(root: Path) -> int:
+    return shutil.disk_usage(root).free
+
+
+def _disk(root: Path) -> Dict[str, Any]:
+    """資料所在磁碟的剩餘空間。資料庫、raw 與 tick 存檔都在這顆磁碟上，寫滿時每個工作都會失敗，
+    而且 SQLite 交易可能留在寫到一半的狀態；2026-12-23 只剩 25.8 GB 時沒有任何檢查會提醒。"""
+    free = disk_free_bytes(root) / 1e9
+    status = FAIL if free < DISK_FAIL_GB else WARN if free < DISK_WARN_GB else OK
+    detail = f"資料所在磁碟剩 {free:.1f} GB"
+    if status != OK:
+        detail += f"（低於 {DISK_FAIL_GB if status == FAIL else DISK_WARN_GB:.0f} GB）；請清出空間，" \
+                  "較大的是 data/stock.db、data/raw、data/ticks"
+    return _check("磁碟空間", status, detail, free_gb=round(free, 1))
+
+
 def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     root = Path(root).resolve()
     now = now or now_tw()
@@ -609,6 +629,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _quote_stream(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
+        lambda: _disk(root),
     ]
     checks: List[Dict[str, Any]] = []
     for step in steps:
