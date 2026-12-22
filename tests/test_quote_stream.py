@@ -344,6 +344,26 @@ def test_requests_are_per_day_and_picked_up_mid_session(tmp_path):
     assert summary["counts"]["1101"]["tick"] == 1
 
 
+def test_full_list_still_leaves_room_for_mid_session_requests(tmp_path):
+    # 名單 181 檔加上持股之後，五檔會把 200 個額度用完，盤中登記的代號一檔都加不進去（2026-12-23 發現）。
+    plan = qs.plan_subscriptions([str(i) for i in range(183)], limit=200, reserve=10)
+    assert len(plan["tick"]) == 183 and plan["bidask"] == [str(i) for i in range(7)] and plan["dropped"] == []
+    plan = qs.plan_subscriptions([str(i) for i in range(195)], limit=200, reserve=10)
+    assert len(plan["tick"]) == 195 and plan["bidask"] == []           # tick 不受保留額度限制
+
+    base = [str(1000 + i) for i in range(183)]
+    qs.request_symbols(tmp_path, ["9001", "9002"], at(9, 0))
+    clock = Clock(at(10, 0), [(at(10, 0, 40), "tick", tick("9001", at(10, 0, 40), "30"))])
+    summary = qs.run(tmp_path, symbols=base, until=at(10, 0, 45), api_factory=FakeApi, now=clock.now,
+                     sleep=clock.sleep, archive=False, refresh_seconds=30,
+                     refresh=lambda: qs.load_symbols(tmp_path, base, today=DAY)[0])
+    calls = [c for c in FakeApi.instances[0].calls if c[0] != "logout"]
+    assert summary["added_during_session"] == 2 and summary["symbols"][-2:] == ["9001", "9002"]
+    assert ("9001", "tick") in calls and ("9002", "tick") in calls
+    assert len(calls) <= qs.MAX_SUBSCRIPTIONS
+    assert summary["counts"]["9001"]["tick"] == 1
+
+
 def test_request_missing_only_when_stream_is_serving(tmp_path):
     now = at(10, 0)
     assert qs.request_missing(tmp_path, ["1101"], now) == []            # 沒有串流：不登記

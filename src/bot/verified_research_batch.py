@@ -27,6 +27,11 @@ def write_json(path, value):
 # 一輪內的立即重試（--max-attempts）也算次數；資料更新（指紋改變）或換日後重新計數。
 REJECTED_OUTPUT_DAILY_LIMIT = 2
 REJECTED_COUNTS_FILE = 'rejected-output-counts.json'
+# 同一檔當天不分輸入指紋的拒收總上限。為什麼另外要有這個：0050 的輸入每一輪都不同（指紋一直變），
+# 上面那個「同一份輸入」的上限永遠數不到 2——2026-12-21 它被拒收 42 次（每次都是
+# stored evidence does not match the original model input），當天 96 次模型呼叫裡 40 次是它重送。
+# 4 次＝容許資料更新兩次、每次立即重試一次。
+TICKER_REJECTED_DAILY_LIMIT = 4
 # 同一份輸入當天「失敗」（整批被模型拒答、輸出在 max_tokens 截斷、執行例外）滿這個次數後，同樣停到隔天。
 # 整批失敗時該批每一檔各計一次。模型被擋（blocked：服務不可用、限流、熔斷）不計入——那不是這份輸入的問題。
 # 次數記在同一個計數檔、同一筆紀錄的 failed_count 欄位（舊檔沒有這個欄位，當成 0）。
@@ -61,6 +66,26 @@ def load_rejected_counts(out, today):
 
 def rejected_entry(counts, ticker, fingerprint):
     return counts.get(ticker, {}).get(fingerprint, {'count': 0})
+
+
+def local_database_busy(exc):
+    """本機 SQLite 被別的行程鎖住（等了 busy timeout 還拿不到）。"""
+    import sqlite3
+    return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ('locked', 'busy'))
+
+
+def rejected_total(counts, ticker):
+    """這一檔當天各份輸入被拒收的次數合計。"""
+    return sum(entry.get('count', 0) for entry in counts.get(ticker, {}).values())
+
+
+def capped_ticker_result(counts, ticker):
+    """不分輸入、當天拒收總次數已達上限的結果；欄位與 capped_result 相同。"""
+    entries = sorted(counts.get(ticker, {}).values(), key=lambda e: str(e.get('last_rejected_at') or ''))
+    reason = str(entries[-1].get('last_reason') or 'rejected output') if entries else 'rejected output'
+    total = rejected_total(counts, ticker)
+    return {'status': 'rejected_output', 'capped': True, 'rejected_today': total,
+            'reason': f"{reason}；當天不同輸入合計已拒收 {total} 次，停到隔天"}
 
 
 def record_rejection(out, today, counts, ticker, fingerprint, reason):
@@ -986,7 +1011,12 @@ def _main(argv=None):
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 entry = rejected_entry(rejected_counts, ticker, item['analysis']['input_fingerprint'])
-                if entry['count'] >= REJECTED_OUTPUT_DAILY_LIMIT:
+                if rejected_total(rejected_counts, ticker) >= TICKER_REJECTED_DAILY_LIMIT:
+                    state['results'][ticker] = capped_ticker_result(rejected_counts, ticker)
+                    print(f"Skip {ticker}: output rejected {rejected_total(rejected_counts, ticker)} times today "
+                          f"across inputs (limit {TICKER_REJECTED_DAILY_LIMIT}); no model call until tomorrow",
+                          flush=True)
+                elif entry['count'] >= REJECTED_OUTPUT_DAILY_LIMIT:
                     state['results'][ticker] = capped_result(entry)
                     print(f"Skip {ticker}: output rejected {entry['count']} times today for the same input "
                           f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
@@ -1050,7 +1080,12 @@ def _main(argv=None):
             except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
                 fingerprint = item['analysis']['input_fingerprint']
                 count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
-                if count >= REJECTED_OUTPUT_DAILY_LIMIT:
+                if rejected_total(rejected_counts, item['ticker']) >= TICKER_REJECTED_DAILY_LIMIT:
+                    state['results'][item['ticker']] = capped_ticker_result(rejected_counts, item['ticker'])
+                    print(f"{item['ticker']}: output rejected {rejected_total(rejected_counts, item['ticker'])} "
+                          f"times today across inputs (limit {TICKER_REJECTED_DAILY_LIMIT}); stopped until tomorrow",
+                          flush=True)
+                elif count >= REJECTED_OUTPUT_DAILY_LIMIT:
                     # 這次就用完當天的次數：直接標成已達上限，這一輪不再為它立即重試。
                     state['results'][item['ticker']] = capped_result(
                         rejected_entry(rejected_counts, item['ticker'], fingerprint))
@@ -1109,6 +1144,7 @@ def _main(argv=None):
     for offset in range(0, len(todo), args.batch_size):
         batch = todo[offset:offset + args.batch_size]
         batch_id = str(offset // args.batch_size + 1).zfill(3)
+        reached_model = False
         try:
             revalidate(root, batch)
             variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
@@ -1116,6 +1152,7 @@ def _main(argv=None):
                 receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
                     source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
             evidence_ids = [s['evidence_id'] for item in batch for s in item['sources']]
+            reached_model = True
             raw, info = gemini_call('verified_research_batch', client=client, root=root,
                 metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
                     'input_source_document_id': receipt.document_id}, **variables)
@@ -1125,7 +1162,15 @@ def _main(argv=None):
                 break
             accept_reply(batch, receipt.document_id, raw, info)
         except Exception as exc:
-            fail_batch(batch, exc)
+            if not reached_model and local_database_busy(exc):
+                # 還沒送模型就被本機資料庫的寫入鎖擋下（別的工作正在寫）：沒有花費、也不是這份輸入的問題，
+                # 不計入每日失敗上限——否則一天被鎖三次，這一批就整天不再研究。照樣標成 failed，讓這一輪回 2 重試。
+                for item in batch:
+                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc), 'local_busy': True}
+                print(f"Batch {batch_id}: local database busy before the model call ({exc}); "
+                      'not counted towards the daily failure limit', flush=True)
+            else:
+                fail_batch(batch, exc)
         report_progress(batch, batch_id)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
