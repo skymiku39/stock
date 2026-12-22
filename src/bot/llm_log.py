@@ -72,6 +72,16 @@ def research_metadata(record: LlmCallRecord) -> Dict[str, Any]:
     return md
 
 
+# 帶證據的成功呼叫寫入資料庫時遇到鎖，額外重試的次數。每次本身已等 busy_timeout（30 秒），
+# 所以最多再等約 2 分鐘；模型呼叫一批要 2～12 分鐘與一次費用，等比重送划算。
+MIRROR_LOCK_RETRIES = 4
+
+
+def _database_busy(exc: BaseException) -> bool:
+    import sqlite3
+    return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
+
+
 class LlmCallLogger:
     """以日為單位切檔的 JSONL writer。"""
 
@@ -147,10 +157,21 @@ class LlmCallLogger:
         # 自訂的孤立 log_dir 沒有資料庫邊界時，只落 JSONL，避免測試／匯入
         # 意外污染正式資料庫。失敗時也不影響呼叫流程 (JSONL 已落地)。
         if self.root is not None:
-            try:
-                _mirror_to_stock_db(rec, logger=self.logger, root=self.root)
-            except Exception:
-                self.logger.warning("LLM analysis mirror 失敗；保留 JSONL 供重播", exc_info=True)
+            # 帶證據的成功呼叫（每日研究）之後要靠資料庫裡的 run 與證據連結才驗得過；寫不進去的話，
+            # 剛付費拿到的結果會被拒收、整批重送。被別的行程鎖住時多等幾次比重送便宜得多。
+            # 2026-12-23 01:44：一批 8 檔就是這樣白送（successful model evidence links missing）。
+            attempts = 1 + (MIRROR_LOCK_RETRIES if rec.success and (rec.metadata or {}).get("evidence_ids") else 0)
+            for attempt in range(1, attempts + 1):
+                try:
+                    _mirror_to_stock_db(rec, logger=self.logger, root=self.root)
+                    break
+                except Exception as exc:
+                    if attempt < attempts and _database_busy(exc):
+                        self.logger.warning("LLM analysis mirror 遇到資料庫鎖，重試（第 %d／%d 次失敗）",
+                                            attempt, attempts)
+                        continue
+                    self.logger.warning("LLM analysis mirror 失敗；保留 JSONL 供重播", exc_info=True)
+                    break
         else:
             self.logger.debug("自訂 LLM log_dir 未指定 project root，略過 DB mirror")
         return rec
