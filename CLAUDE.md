@@ -9,6 +9,7 @@
 - 測試：`uv run --offline --no-sync pytest -q`（全套約 2.5 分鐘，請背景執行或調高 timeout）。
 - 保持 `SIMULATION=true`、`RUN_MODE=watch`；不得送出真實委託。
 - 開發在 `.claude/worktrees/` 底下的 worktree 做，不在主工作目錄切分支（排程器從主工作目錄執行各工作）。worktree 沒有自己的虛擬環境：測試用 `C:\skymiku\stock\.venv\Scripts\python.exe -m pytest -q`；要執行 `python -m bot.<模組>` 時先把 `PYTHONPATH` 設成該 worktree 的 `src`，否則載入的是主工作目錄的程式（套件以可編輯模式裝在主目錄）。
+- 每日研究在跑的時候（`data\scheduler_status.json` 的 `jobs.research.state` 是 `running`，通常是凌晨到清晨），不要在這台機器跑全套測試，也不要對正式資料跑完整稽核、復原預覽這類大量讀 raw 的工具：機器一忙，排程工作握資料庫鎖的時間會拉長，研究會 `database is locked`，已經付費的模型結果可能寫不進去而整批重送（2026-12-23 發生過）。這段時間只跑相關測試，全套交給 GitHub CI（推上 master 或開 PR 時會跑）。
 - 提交時逐檔 `git add`，不要 `git add -A`（`work/` 未被忽略）。commit 後直接推送；開 PR 前先經使用者確認（PR 代表完工要合併）。
 
 ## 委派規則

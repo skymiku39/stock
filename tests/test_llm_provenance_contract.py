@@ -261,3 +261,64 @@ def test_backfill_preview_counts_empty_and_undeclared_inputs_as_unresolved(tmp_p
         assert list(db.conn.execute("SELECT * FROM llm_runs").fetchall()) == before
     finally:
         db.close()
+
+
+def _record(logger, **metadata):
+    return logger.record(prompt_id="verified_research_batch", prompt_version="1", model="m",
+                         input_text="in", output_text="{}", metadata=metadata)
+
+
+def test_mirror_retries_a_database_lock_for_evidence_bearing_calls(tmp_path, monkeypatch):
+    """付費拿到的研究結果寫不進資料庫就會被拒收重送；被鎖住時要多等幾次。"""
+    import sqlite3
+    from bot import llm_log
+    attempts = []
+
+    def mirror(rec, **kwargs):
+        attempts.append(rec.prompt_id)
+        if len(attempts) < 3:
+            raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(llm_log, "_mirror_to_stock_db", mirror)
+    logger = llm_log.LlmCallLogger(log_dir=tmp_path / "log", root=tmp_path)
+    _record(logger, evidence_ids=["ev-1"])
+    assert len(attempts) == 3                                  # 兩次被鎖，第三次寫進去
+
+
+def test_mirror_gives_up_after_the_retry_budget_and_never_raises(tmp_path, monkeypatch):
+    import sqlite3
+    from bot import llm_log
+    attempts = []
+
+    def mirror(rec, **kwargs):
+        attempts.append(1)
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(llm_log, "_mirror_to_stock_db", mirror)
+    logger = llm_log.LlmCallLogger(log_dir=tmp_path / "log", root=tmp_path)
+    rec = _record(logger, evidence_ids=["ev-1"])
+    assert rec.success and len(attempts) == 1 + llm_log.MIRROR_LOCK_RETRIES
+    assert list((tmp_path / "log").glob("llm_calls_*.jsonl"))  # JSONL 仍然落地
+
+
+def test_mirror_does_not_retry_other_calls_or_other_errors(tmp_path, monkeypatch):
+    import sqlite3
+    from bot import llm_log
+    attempts = []
+
+    def locked(rec, **kwargs):
+        attempts.append(1)
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(llm_log, "_mirror_to_stock_db", locked)
+    logger = llm_log.LlmCallLogger(log_dir=tmp_path / "log", root=tmp_path)
+    _record(logger)                                            # 沒帶證據（例如互動問答）：不多等
+    assert len(attempts) == 1
+    logger.record(prompt_id="p", prompt_version="1", model="m", input_text="in", output_text="",
+                  success=False, error="x", metadata={"evidence_ids": ["ev-1"]})   # 失敗的呼叫：不多等
+    assert len(attempts) == 2
+
+    def broken(rec, **kwargs):
+        attempts.append(1)
+        raise ValueError("bad row")
+    monkeypatch.setattr(llm_log, "_mirror_to_stock_db", broken)
+    _record(logger, evidence_ids=["ev-1"])                     # 不是鎖：重試也不會好
+    assert len(attempts) == 3
+
