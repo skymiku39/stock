@@ -18,6 +18,14 @@ def test_discovery_ranks_releases_and_rejects_other_hosts():
         'https://www.ibiden.com/ir/items/tannshinn2025Q3.pdf']
     assert publication('July. 30. 2026 Q2 Results')[1].isoformat() == '2026-07-30'
     assert publication('Neubiberg, 5 August 2026')[1].isoformat() == '2026-08-05'
+    # 三星電機 2026Q3 封面的月份是縮寫；同一段文字有完整月份時仍以完整月份為準。
+    assert publication('Oct. 28. 2026 Q3 2026 Earnings Result SEMCO') == ('Oct. 28. 2026', publication('October 28, 2026')[1])
+    assert publication('Sep 30 2026 results, published November 13, 2026')[1].isoformat() == '2026-11-13'
+    # Recruit 網頁版把日期的兩位數拆開；要認得它，不能跳到後面的期末日。
+    split = publication('Tokyo, November 1 1, 2026 - results for the six months ended September 30, 2026')
+    assert split == ('November 1 1, 2026', publication('November 11, 2026')[1])
+    assert publication('April 1, 2026 to September 30, 2026')[1].isoformat() == '2026-04-01'
+    assert publication('July 3, 2026')[1].isoformat() == '2026-07-03'
     with pytest.raises(ValueError):
         publication('unknown date')
 
@@ -105,13 +113,34 @@ def test_help_does_not_need_lock_and_busy_run_returns_distinct_status(tmp_path):
 
 def test_discovery_rejects_future_release_before_model_input(monkeypatch):
     from bot import official_release_discovery as discovery, foreign_research_sources as foreign
-    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[None]))
+    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:'August 4, 2050')]))
     monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:'August 4, 2050')
     def fetch(url, source):
         content=b'<a href="/ir/items/tannshinn2050Q1.pdf">new</a>' if source=='foreign_official_index' else b'%PDF test'
         return SimpleNamespace(document_id='fixture'),content
     with pytest.raises(ValueError,match='future'):
         discovery.collect_official('4062 JP',fetch,'2026-10-16')
+
+
+def test_publication_date_is_the_standalone_cover_line_not_the_period_end(monkeypatch):
+    # 愛德萬 FY2026 2Q 封面（E_FR_FY2026_2Q.pdf）：期末日排在發布日前面，原本把 9/30 當成發布日。
+    from bot import official_release_discovery as discovery, foreign_research_sources as foreign
+    lines = ['FY2026 Second Quarter (Semi-Annual) Consolidated Financial Results',
+             '(Period ended September 30, 2026)', 'October 28, 2026', 'Company Name : Advantest Corporation',
+             'Stock Code Number : 6857', 'Net sales 100 Basic earnings per share 1']
+    monkeypatch.setattr(discovery, 'PdfReader',
+                        lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:'\n'.join(lines))]))
+    monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:' '.join(lines))
+    monkeypatch.setitem(foreign.OFFICIAL_IDENTITIES, '6857 JP', ('www.advantest.com', '6857', 'Advantest Corporation'))
+    def fetch(url, source):
+        content = (b'<a href="/document/E_FR_FY2026_2Q.pdf">2Q</a>' if source == 'foreign_official_index'
+                   else b'%PDF test')
+        return SimpleNamespace(document_id=url, content_hash='hash', url=url), content
+    try:
+        entry = discovery.collect_official('6857 JP', fetch, '2026-12-23')
+    except ValueError as exc:                       # 期別等後段欄位不是這個測試要驗的
+        pytest.fail(f'unexpected: {exc}')
+    assert entry['publication_date'] == '2026-10-28' and entry['row']['publication_excerpt'] == 'October 28, 2026'
 
 
 # Cover-page excerpts from Infineon's own releases (infpr202608-125e, infpr2026-11.025e).
@@ -126,7 +155,7 @@ IFX_Q4_COVER = ('– Q4 FY 2026: Revenue of €4.706 billion, Segment Result of 
 
 def collect_ifx(monkeypatch, cover):
     from bot import official_release_discovery as discovery, foreign_research_sources as foreign
-    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[None]))
+    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:cover)]))
     monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:cover + ' ticker symbol: IFX Infineon')
     table = json.dumps({'data':[{'rowData':[{'value':'Press Release <a href="/press/infpr202611-025e.pdf">pdf</a>'}]}]})
     def fetch(url, source):
@@ -355,6 +384,61 @@ def test_rejected_output_count_restarts_on_new_input_and_on_the_next_day(tmp_pat
     saved = json.loads(path.read_text(encoding='utf-8'))
     assert saved['date'] == batch.now_tw().date().isoformat()
     assert [e['count'] for e in saved['counts']['2330'].values()] == [2]
+
+
+def test_rejections_across_changing_inputs_stop_at_the_ticker_limit(tmp_path, monkeypatch, capsys):
+    # 2026-12-21：0050 的輸入每輪都不同，「同一份輸入 2 次」的上限數不到，被拒收 42 次、多送 40 次模型。
+    from bot import verified_research_batch as batch
+    assert batch.TICKER_REJECTED_DAILY_LIMIT == 4
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330')
+
+    def new_data(period, revenue):
+        with SourceRegistry(tmp_path) as registry:
+            registry.capture_document('monthly_revenue_上市', json.dumps([
+                {'公司代號': '2330', '營收': revenue, '資料年月': period}]),
+                source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    assert main(args) == 3
+    new_data('11510', '120')
+    assert main(args) == 3
+    assert sum('2330' in c for c in calls) == 4            # 兩份輸入各 2 次
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['capped'] is True and results['2330']['rejected_today'] == 4
+    assert '當天不同輸入合計已拒收 4 次，停到隔天' in results['2330']['reason']
+    capsys.readouterr()
+    new_data('11511', '130')                               # 第三份輸入：指紋是新的，但這一檔當天已用完
+    main(args)                                             # 其他標的照常送，2330 不再送
+    assert sum('2330' in c for c in calls) == 4
+    assert 'Skip 2330: output rejected 4 times today across inputs' in capsys.readouterr().out
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['status'] == 'rejected_output' and results['2330']['capped'] is True
+    # 隔天重新計數
+    path = out / batch.REJECTED_COUNTS_FILE
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    saved['date'] = '2000-01-01'
+    path.write_text(json.dumps(saved), encoding='utf-8')
+    assert batch.rejected_total(batch.load_rejected_counts(out, batch.now_tw().date().isoformat()), '2330') == 0
+
+
+def test_row_whose_2000th_character_is_a_space_still_verifies(tmp_path, monkeypatch):
+    # 存檔的摘錄截到 2,000 字後會去掉結尾空白；驗證端沒去空白時，這種列永遠對不上。
+    # 0050 的持股明細 2026-12-19、12-21 就是這樣，12-21 被拒收 42 次。
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    padded = {'zz_note': 'x' * 1984, '公司代號': '2330', '營收': '100', '資料年月': '11509'}
+    encoded = json.dumps(padded, ensure_ascii=False, sort_keys=True)
+    assert len(encoded) > 2000 and encoded[1999] == ' ' and encoded[1998] != ' '
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            padded, {'公司代號': '1101', '營收': '100', '資料年月': '11509'},
+            {'公司代號': '2454', '營收': '100', '資料年月': '11509'}]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    main(args)
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['status'] == 'completed', results['2330']
+    assert len(calls) == 1 and not (out / 'rejected-output-counts.json').exists()
+    with SourceRegistry(tmp_path) as registry:
+        lengths = [r[0] for r in registry.db.conn.execute(
+            "SELECT length(excerpt) FROM evidence_items WHERE excerpt LIKE '%zz_note%'")]
+    assert lengths == [1999]                                 # 存檔確實少一個字
 
 
 def test_one_rejection_below_the_limit_keeps_the_existing_retry(tmp_path, monkeypatch):

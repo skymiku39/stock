@@ -229,6 +229,13 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 2 次（`verified_research_batch.REJECTED_OUTPUT_DAILY_LIMIT`）；一輪內的立即重試（`--max-attempts`，預設 2）
 也算次數，所以第一輪用完 2 次後當天就停，隔天或資料更新（輸入指紋改變）後重新計數。
 
+- 另有不分輸入的總上限（2026-12-23）：同一檔當天各份輸入合計被拒收 4 次
+  （`TICKER_REJECTED_DAILY_LIMIT`）就停到隔天，原因寫「…；當天不同輸入合計已拒收 N 次，停到隔天」，
+  日誌是 `Skip <代號>: output rejected N times today across inputs ...`。
+  為什麼：0050 的輸入每一輪都不同，上面的上限數不到——2026-12-21 它被拒收 42 次
+  （都是 `stored evidence does not match the original model input`），當天 96 次模型呼叫裡 40 次是它重送。
+  根因同一天也修了：存檔的證據摘錄截到 2,000 字後會去掉結尾空白，驗證端沒有，
+  持股明細第 2,000 個字剛好是空白的那幾天（12-19、12-21）就整天對不上。總上限留著當保險。
 - 次數記在輸出目錄的 `rejected-output-counts.json`（每日研究是
   `data\daily_research\<日期>\verified\rejected-output-counts.json`），鍵是日期＋標的＋輸入指紋。
   檔案損毀時當成 0 次並在工作日誌印 `WARNING ... rejected-output counts restart from 0`。
@@ -296,6 +303,10 @@ Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feed
   重啟排程器後才有。
 - 已經因為上次沒成功而列出的工作不重複列；14 天以上沒有執行、視為已停用的工作照舊只列名稱。
 - 電腦關機超過門檻後剛開機，在各工作重新成功一次之前會看到這個警告，屬正常。
+
+**磁碟空間**（2026-12-23 新增）：資料所在磁碟剩不到 20 GB 警告、不到 5 GB 算落後。
+為什麼：資料庫、raw 與 tick 存檔都在同一顆磁碟，寫滿時每個工作都會失敗；
+2026-12-23 只剩約 26 GB、tick 名單剛加到 181 檔，卻沒有任何檢查會提醒。
 
 **日 K 交叉核對**用交易所的全市場單日行情（另一個端點）核對資料庫同一天的日 K，
 開高低收必須完全相同；每輪 `daily_inputs` 會對目標日自動執行，也可以手動指定日期：

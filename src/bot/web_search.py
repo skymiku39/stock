@@ -624,9 +624,29 @@ def _child_text(el: "ET.Element", *names: str) -> str:
     return ""
 
 
+_BARE_AMPERSAND = re.compile(rb"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)")
+_CDATA_SPLIT = re.compile(rb"(<!\[CDATA\[.*?\]\]>)", re.S)
+
+
+def _escape_bare_ampersands(content: bytes) -> bytes:
+    """把 CDATA 以外沒跳脫的 & 改成 &amp;。
+
+    鉅亨 2026-12-22 的 RSS 在屬性裡直接寫「FSK L&S」，整份解析不了，一則新聞擋掉全部。
+    """
+    parts = _CDATA_SPLIT.split(content)
+    return b"".join(part if part.startswith(b"<![CDATA[") else _BARE_AMPERSAND.sub(b"&amp;", part)
+                    for part in parts)
+
+
 def parse_feed_items(content: bytes) -> List[Dict[str, str]]:
     """解析 RSS <item> 與 Atom <entry>，回傳 title/url/desc/published。"""
-    root_el = ET.fromstring(content)
+    try:
+        root_el = ET.fromstring(content)
+    except ET.ParseError:
+        repaired = _escape_bare_ampersands(content)
+        if repaired == content:
+            raise
+        root_el = ET.fromstring(repaired)
     items: List[Dict[str, str]] = []
     for el in root_el.iter():
         kind = _local(el.tag)

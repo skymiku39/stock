@@ -313,3 +313,17 @@ def test_model_check_shows_the_billing_reason(tmp_path):
     check = fresh._model(tmp_path, now)
     assert check["status"] == "warn"
     assert "被擋：餘額或帳單問題，需要人工處理" in check["detail"] and "2026-12-11T10:00" in check["detail"]
+
+
+def test_disk_space_check_grades_by_free_space(tmp_path, monkeypatch):
+    def free(gb):
+        monkeypatch.setattr(fresh, "disk_free_bytes", lambda root: int(gb * 1e9))
+        return fresh._disk(tmp_path)
+    ok = free(25.8)
+    assert ok["status"] == "ok" and "25.8 GB" in ok["detail"] and ok["extra"]["free_gb"] == 25.8
+    low = free(19.9)
+    assert low["status"] == "warn" and "低於 20 GB" in low["detail"] and "data/ticks" in low["detail"]
+    assert free(4.0)["status"] == "fail"
+    monkeypatch.setattr(fresh, "disk_free_bytes", lambda root: 10 ** 9)
+    report = fresh.check_data_freshness(tmp_path, settings=SimpleNamespace(symbols=["2330"]))
+    assert report["status"] == "fail" and report["checks"][-1]["name"] == "磁碟空間"

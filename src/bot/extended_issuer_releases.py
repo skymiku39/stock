@@ -88,8 +88,16 @@ def collect_release(ticker, fetch, cutoff):
     period = re.search(r'(?:three|six|nine|twelve) months ended [A-Z][a-z]+ \d{1,2}, 20\d{2}', cover, re.I)
     if not period:
         raise ValueError('official financial period not found')
-    page = 1 if ticker == '8306 JT' else 0
-    financial = financial_excerpt(ticker, official_text(raw, pdf, page))
+    # 三菱日聯的摘要表原本在第 2 頁；2026 年 9 月期起封面與摘要表併在第 1 頁，兩種版面都認。
+    financial = None
+    for page in ((1, 0) if ticker == '8306 JT' else (0,)):
+        try:
+            financial = financial_excerpt(ticker, official_text(raw, pdf, page))
+            break
+        except (ValueError, IndexError):
+            continue
+    if financial is None:
+        raise ValueError('reviewed issuer financial table changed')
     return {'format': 'official_excerpt', 'source_document_id': source.document_id,
             'sha256': source.content_hash, 'url': source.url, 'pdf': pdf, 'page': page,
             'identity_source_id': source.document_id, 'identity_sha256': source.content_hash,

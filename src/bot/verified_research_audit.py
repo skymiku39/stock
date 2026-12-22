@@ -49,8 +49,12 @@ def verify_saved(root, report, item):
             evidence = registry.db.get_evidence(entry['evidence_id'])
             encoded = json.dumps(entry['row'], ensure_ascii=False, allow_nan=False,
                                  sort_keys=entry.get('format') != 'official_excerpt')
+            # 存檔的摘錄是「去頭尾空白 → 截 2,000 字 → 再去頭尾空白」（evidence.make_evidence 與
+            # normalize_evidence_packet）。只截不去空白的話，第 2,000 個字剛好是空白的列永遠對不上：
+            # 0050 的持股明細在 2026-12-19、12-21 就是這樣，整天被拒收（12-21 共 42 次）。
+            # 完整內容仍由下面的 row_sha256 核對。
             if (evidence is None or evidence.source_document_id != entry['source_document_id']
-                    or evidence.excerpt != encoded[:2000]):
+                    or evidence.excerpt != encoded.strip()[:2000].strip()):
                 raise ValueError('stored evidence does not match the original model input')
             meta = json.loads(evidence.metadata_json)
             if meta.get('row_sha256') and meta['row_sha256'] != hashlib.sha256(encoded.encode('utf-8')).hexdigest():

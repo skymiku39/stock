@@ -91,3 +91,9 @@ def _isolate_stock_db_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """避免 .env 的 STOCK_DB_PATH 讓測試誤開正式庫。"""
     monkeypatch.setenv("STOCK_DB_PATH", "")
     monkeypatch.setattr("bot.stock_db._configured_stock_db_path", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch):
+    """新鮮度的磁碟空間檢查不看跑測試那台機器實際剩多少（CI 的磁碟很小）。"""
+    monkeypatch.setattr("bot.data_freshness.disk_free_bytes", lambda root: 500 * 10 ** 9)

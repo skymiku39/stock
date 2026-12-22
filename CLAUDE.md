@@ -8,6 +8,7 @@
 ## 專案慣例
 - 測試：`uv run --offline --no-sync pytest -q`（全套約 2.5 分鐘，請背景執行或調高 timeout）。
 - 保持 `SIMULATION=true`、`RUN_MODE=watch`；不得送出真實委託。
+- 開發在 `.claude/worktrees/` 底下的 worktree 做，不在主工作目錄切分支（排程器從主工作目錄執行各工作）。worktree 沒有自己的虛擬環境：測試用 `C:\skymiku\stock\.venv\Scripts\python.exe -m pytest -q`；要執行 `python -m bot.<模組>` 時先把 `PYTHONPATH` 設成該 worktree 的 `src`，否則載入的是主工作目錄的程式（套件以可編輯模式裝在主目錄）。
 - 提交時逐檔 `git add`，不要 `git add -A`（`work/` 未被忽略）。commit 後直接推送；開 PR 前先經使用者確認（PR 代表完工要合併）。
 
 ## 委派規則

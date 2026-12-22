@@ -36,6 +36,9 @@ MAX_SUBSCRIPTIONS = 200          # 永豐文件記載的訂閱上限（docs/quot
 STATE_REL = "data/quotes/stream.json"
 REQUESTS_REL = "data/quotes/stream_requests.json"   # 其他行程想要串流加訂的代號（當日有效）
 REQUESTS_MAX = 300
+# 開盤時留給盤中加訂（盤中追蹤表等登記的代號）的額度：名單加到 181 檔之後，五檔會把 200 個額度
+# 填滿，盤中加訂一檔都排不進去。保留的額度從五檔扣，tick 不受影響。
+MIDSESSION_RESERVE = 10
 REFRESH_SECONDS = 60          # 每隔多久重讀一次訂閱名單、加訂新的代號
 LOCK_REL = "data/quotes/stream.lock"
 TICKS_REL = "data/ticks"
@@ -55,11 +58,14 @@ BIDASK_FIELDS = ("bid_price", "bid_volume", "ask_price", "ask_volume")
 
 # ---- 訂閱規劃 ----
 def plan_subscriptions(symbols: Iterable[str], *, bidask: bool = True,
-                       limit: int = MAX_SUBSCRIPTIONS) -> Dict[str, List[str]]:
-    """依優先順序分配訂閱額度：每檔先給 tick，剩下的額度才依序給五檔。超出額度的列在 dropped。"""
+                       limit: int = MAX_SUBSCRIPTIONS, reserve: int = 0) -> Dict[str, List[str]]:
+    """依優先順序分配訂閱額度：每檔先給 tick，剩下的額度才依序給五檔。超出額度的列在 dropped。
+
+    reserve：留著不分給五檔的額度（給盤中加訂的 tick 用）；tick 本身不受它限制。
+    """
     ordered = list(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
     tick = ordered[:limit]
-    left = limit - len(tick)
+    left = max(0, limit - len(tick) - max(0, reserve))
     book = tick[:left] if bidask else []
     return {"tick": tick, "bidask": book, "dropped": ordered[limit:]}
 
@@ -508,7 +514,7 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
     """訂閱到 ``until`` 為止。回傳當天的摘要（也寫進 ``_summary.json``）。同一個資料夾同時只能跑一個。"""
     root = Path(root)
     logger = logger or get_logger("quote_stream", log_dir=root / "log")
-    plan = plan_subscriptions(symbols, bidask=bidask)
+    plan = plan_subscriptions(symbols, bidask=bidask, reserve=MIDSESSION_RESERVE)
     if not plan["tick"]:
         raise ValueError("沒有要訂閱的代號")
     state_path = root / STATE_REL
