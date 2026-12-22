@@ -174,3 +174,100 @@ def test_summary_counts_states_and_samples_unresolved():
     assert summary["unresolved_reasons"] == {"raw missing": 1}
     assert summary["unresolved_raw_count"] == 2
     assert summary["unresolved_raw_sample"] == ["data/raw/x.json"]
+
+
+def test_preview_classification_is_stable_across_mixed_receipts(tmp_path, monkeypatch):
+    """hash 相符／不符、檔案不存在、路徑在 raw 外同時出現，分類與順序固定。"""
+    import hashlib
+    db = StockDB.open(root=tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "upsert_source_document", lambda row: (_ for _ in ()).throw(ValueError("fail")))
+        for name in ("good", "changed", "missing", "outside", "good2"):
+            with pytest.raises(ValueError):
+                SourceRegistry(tmp_path, db).register_document("fixture", name.encode())
+    db.close()
+    receipts = {}
+    for receipt in (tmp_path / "data" / "source_registration_receipts").glob("*.json"):
+        doc = json.loads(receipt.read_text(encoding="utf-8"))["document"]
+        raw = tmp_path / doc["content_path"]
+        receipts[raw.read_bytes().decode()] = (receipt, raw)
+    receipts["changed"][1].write_bytes(b"tampered")
+    receipts["missing"][1].unlink()
+    receipt, _ = receipts["outside"]
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    data["document"]["content_path"] = "../outside.bin"
+    payload = json.dumps(data).encode()
+    receipt.unlink()
+    outside_id = hashlib.sha256(payload).hexdigest()
+    receipt.with_name(outside_id + ".json").write_bytes(payload)
+
+    first = recover_registrations(tmp_path)
+    second = recover_registrations(tmp_path)
+    assert first == second
+    states = {r["receipt_id"]: (r["state"], r.get("reason")) for r in first["receipts"]}
+    assert [r["receipt_id"] for r in first["receipts"]] == sorted(states)
+    assert states[receipts["good"][0].stem] == ("recoverable", None)
+    assert states[receipts["good2"][0].stem] == ("recoverable", None)
+    unresolved = "raw missing, hash mismatch, or retrieval date absent"
+    assert states[receipts["changed"][0].stem] == ("unresolved", unresolved)
+    assert states[receipts["missing"][0].stem] == ("unresolved", unresolved)
+    assert states[outside_id][0] == "unresolved" and "not in the subpath" in states[outside_id][1]
+    assert first["unresolved_raw"] == sorted(
+        "data/raw/" + receipts[k][1].relative_to(tmp_path / "data" / "raw").as_posix()
+        for k in ("changed", "outside"))
+
+
+def _registered_with_corrupt_raw(tmp_path):
+    db = StockDB.open(root=tmp_path)
+    SourceRegistry(tmp_path, db).register_document("fixture", b"raw")
+    db.close()
+    raw, = (tmp_path / "data" / "raw").rglob("*.bin")
+    raw.write_bytes(b"changed")
+
+
+def test_preview_skips_hash_for_registered_unless_verify_registered(tmp_path):
+    _registered_with_corrupt_raw(tmp_path)
+    default = recover_registrations(tmp_path)
+    assert default["registered_hash_check"] == "skipped"
+    assert default["receipts"][0]["state"] == "registered"
+    verified = recover_registrations(tmp_path, verify_registered=True)
+    assert verified["registered_hash_check"] == "verified"
+    assert verified["receipts"][0]["state"] == "unresolved"
+
+
+def test_cli_verify_registered_flag(tmp_path, capsys):
+    from bot.source_recovery import main
+    _registered_with_corrupt_raw(tmp_path)
+    assert main(["--root", str(tmp_path), "--summary"]) == 0
+    assert json.loads(capsys.readouterr().out)["registered_hash_check"] == "skipped"
+    assert main(["--root", str(tmp_path), "--summary", "--verify-registered"]) == 2
+    assert json.loads(capsys.readouterr().out)["registered_hash_check"] == "verified"
+
+
+def test_preview_hash_calls_only_for_unregistered_and_apply_still_verifies(tmp_path, monkeypatch):
+    import bot.source_registry as registry_module
+    db = StockDB.open(root=tmp_path)
+    registry = SourceRegistry(tmp_path, db)
+    registry.register_document("fixture", b"registered")
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "upsert_source_document", lambda row: (_ for _ in ()).throw(ValueError("fail")))
+        with pytest.raises(ValueError):
+            registry.register_document("fixture", b"pending")
+    db.close()
+    calls = []
+    original = registry_module.is_source_document_replayable
+
+    def counting(root, row):
+        calls.append(row.content_hash)
+        return original(root, row)
+
+    monkeypatch.setattr(registry_module, "is_source_document_replayable", counting)
+    preview = recover_registrations(tmp_path)
+    assert sorted(r["state"] for r in preview["receipts"]) == ["recoverable", "registered"]
+    assert len(calls) == 1  # 只有未登錄的那份
+    calls.clear()
+    recover_registrations(tmp_path, verify_registered=True)
+    assert len(calls) == 2
+    calls.clear()
+    assert recover_registrations(tmp_path, apply=True)["applied"] == 1
+    assert len(calls) >= 2  # 預覽 1 次 + apply 前重新驗證 1 次
