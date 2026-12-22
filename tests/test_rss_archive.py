@@ -110,3 +110,30 @@ def test_items_are_tagged_with_tracked_tickers_without_matching_bare_numbers(tmp
     assert tags == {"a": ["2330"], "b": [], "c": ["2303"], "d": ["2330"], "e": []}
     assert out["tagged_items"] == 3 and out["top_tickers"] == [["2330", 2], ["2303", 1]]
 
+
+
+def test_feed_with_unescaped_ampersand_is_repaired_outside_cdata():
+    # 鉅亨 2026-12-22：屬性裡的「FSK L&S」讓整份 RSS 解析失敗，一則新聞擋掉全部 52 則。
+    from bot.web_search import parse_feed_items
+    feed = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+        '<item><title><![CDATA[SK Networks收購FSK L&S 鴻海出清持股]]></title>'
+        '<link>https://news.cnyes.com/news/id/1?a=1&amp;b=2</link>'
+        '<enclosure caption="FSK L&S 資料照" url="https://example.com/a.jpg"/>'
+        '<description>AT&T &lt;b&gt; &#38; R&D</description></item>'
+        '</channel></rss>').encode("utf-8")
+    items = parse_feed_items(feed)
+    assert len(items) == 1
+    assert items[0]["title"] == "SK Networks收購FSK L&S 鴻海出清持股"
+    assert items[0]["url"] == "https://news.cnyes.com/news/id/1?a=1&b=2"
+    assert "AT&T" in items[0]["desc"] and "R&D" in items[0]["desc"]
+
+
+def test_feed_broken_for_other_reasons_still_raises():
+    import xml.etree.ElementTree as ET
+    import pytest
+    from bot.web_search import parse_feed_items
+    with pytest.raises(ET.ParseError):
+        parse_feed_items(b"<rss><channel><item><title>x</title></channel></rss>")
+    with pytest.raises(ET.ParseError):
+        parse_feed_items(b"<rss><channel><item><title>A & B</titl></item></channel></rss>")
