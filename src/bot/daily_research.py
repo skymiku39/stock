@@ -9,7 +9,7 @@ from bot.config import Settings
 from bot.daily_collection import collect_daily_inputs, write_daily_summary
 from bot.utils import now_tw
 from bot.verified_research_batch import write_json
-from bot.research_symbols import supported_ticker, unsupported_reason
+from bot.research_symbols import permanent_exclusion, supported_ticker, unsupported_reason
 
 
 def tracked_tickers(root, settings):
@@ -57,7 +57,18 @@ def _tally(state, tickers):
     results = state["results"]
     state["completed"] = sum(v.get("status") == "completed" for v in results.values())
     state["excluded"] = [t for t, v in results.items() if v.get("status") == "excluded"]
-    state["pending"] = [t for t in tickers if results.get(t, {}).get("status") != "completed"]
+    # 排除分兩種：重跑也不會變的（沒有來源、同公司重複代號）不算待完成；
+    # 其餘的排除（連線逾時、當天沒收集到、解析失敗）下一輪會再試，仍算待完成。
+    breakdown = {}
+    for t in state["excluded"]:
+        label = permanent_exclusion(results[t].get("reason"))
+        if label:
+            breakdown.setdefault(label, []).append(t)
+    state["excluded_breakdown"] = {label: len(items) for label, items in breakdown.items()}
+    state["excluded_permanent"] = sorted(t for items in breakdown.values() for t in items)
+    permanent = set(state["excluded_permanent"])
+    state["pending"] = [t for t in tickers if t not in permanent
+                        and results.get(t, {}).get("status") != "completed"]
     # 當天拒收已達上限、停到隔天的標的（仍算在 pending 裡，因為沒有產出；但不會再送模型）。
     state["rejected_capped"] = [t for t in tickers if results.get(t, {}).get("capped")
                                 and results[t].get("status") != "failed"]
@@ -191,7 +202,7 @@ def run_daily(root, collect_only=False):
         try:
             result = verified(["--root", str(root), "--tickers", *valid,
                                "--output-dir", str(out / "verified"),
-                               "--require-collected-today", "--execute"])
+                               "--require-collected-today", "--execute", "--message-batch"])
         finally:
             batch_module.on_batch = previous_hook
     summary_path = out / "verified/verification-summary.json"
@@ -203,6 +214,12 @@ def run_daily(root, collect_only=False):
     # through rather than retry every symbol while the provider is cooling down.
     state["next_retry_epoch"] = max((v.get("next_retry_at", 0) for v in blocked
                                      if isinstance(v.get("next_retry_at"), (int, float))), default=0)
+    # Message Batches（CLAUDE_API_BATCH）還沒結束：排程器在批次指定的時間回來查，這段期間不送研究摘要通知。
+    batch_waiting = [v for v in state["results"].values() if v.get("status") == "waiting_batch"]
+    if batch_waiting:
+        state["next_retry_epoch"] = min((v["next_retry_at"] for v in batch_waiting
+                                         if isinstance(v.get("next_retry_at"), (int, float))),
+                                        default=state["next_retry_epoch"])
     if blocked:
         reasons = list(dict.fromkeys(str(v.get("reason") or "model unavailable") for v in blocked))
         state["error"] = f"Model blocked {len(blocked)} symbols: " + "; ".join(reasons)
@@ -212,17 +229,32 @@ def run_daily(root, collect_only=False):
             state["error"] += f"; retry after {retry.isoformat()}"
     _tally(state, tickers)
     state["llm_usage"] = _llm_usage(root, date)
-    state["complete"] = now_tw().date().isoformat() == date and bool(tickers) and not state["research_pending"] and state.get("collection_complete", False) and state.get("official_complete", False) and state["daily_inputs"].get("complete", False)
-    state["outcome"] = "complete" if state["complete"] else "blocked" if blocked else "partial"
-    state.update(phase="complete" if state["complete"] else "partial", finished_at=now_tw().isoformat())
+    # 完成＝能做的都做完、資料收集齊全。「研究條件齊備」不列入：那是資料目標湊不湊得齊，
+    # 重跑不會改變，列進來會讓每天都停在部分完成（2026-12-14 有 154 檔做完但不齊備）。
+    state["complete"] = (now_tw().date().isoformat() == date and state["completed"] > 0
+                         and not state["pending"]
+                         and state.get("collection_complete", False) and state.get("official_complete", False)
+                         and state["daily_inputs"].get("complete", False))
+    state["outcome"] = ("complete" if state["complete"] else "waiting_batch" if batch_waiting
+                        else "blocked" if blocked else "partial")
+    if batch_waiting:
+        state["waiting_batch"] = len(batch_waiting)
+    else:
+        state.pop("waiting_batch", None)
+    state.update(phase="complete" if state["complete"] else "waiting_batch" if batch_waiting else "partial",
+                 finished_at=now_tw().isoformat())
     write_json(path, state)
     write_daily_summary(root, state)
-    print(f"Daily {date}: requested={len(tickers)} completed={state['completed']} excluded={len(state['excluded'])} pending={len(state['pending'])}", flush=True)
+    print(f"Daily {date}: requested={len(tickers)} completed={state['completed']} excluded={len(state['excluded'])} pending={len(state['pending'])}"
+          + (f" waiting_batch={len(batch_waiting)}" if batch_waiting else ""), flush=True)
     return 0 if state["complete"] else (result or 3)
 
 
 def _notify(root):
-    """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。"""
+    """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。
+
+    等待 Message Batch（phase=waiting_batch）時不送：那時還沒有任何結果，會送出一則「完成 0 檔」。
+    """
     from bot.research_notify import notify
     from bot.runtime_state import read_json
     date = now_tw().date().isoformat()

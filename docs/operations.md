@@ -104,6 +104,19 @@ uv run --no-sync python -m bot.system_preflight_cli --root C:\skymiku\stock --js
 `stock-data-audit` 也一樣。最終報告（含 `--json` 的 stdout）與結束碼不變。只想快速確認記憶、模型與
 同步設定時加 `--skip-audit`（約半分鐘）。
 
+SQLite 完整性檢查分兩級。日常預檢（`stock-data-audit`、`stock-system-preflight` 不加 `--skip-audit`、
+排程器經預檢呼叫的稽核）預設只跑 `PRAGMA quick_check`，耗時遠低於完整檢查；它不檢查索引與資料表
+內容是否一致。完整的 `PRAGMA integrity_check` 只在加 `--full-integrity` 時執行（兩個指令都支援），
+建議每週離峰跑一次：
+
+```powershell
+uv run --no-sync stock-data-audit --root C:\skymiku\stock --full-integrity --json
+uv run --no-sync stock-system-preflight --root C:\skymiku\stock --full-integrity --json
+```
+
+兩者判定方式相同（回傳單列 `ok` 為通過）。報告的 `database.integrity.sqlite.check` 會標明
+這次跑的是 `quick_check` 還是 `integrity_check`。
+
 ## 〇・一、研究衍生鏈隔離（預設 dry-run）
 
 已知錯誤的 research／evidence／claim 衍生鏈可用 `stock-research-quarantine`
@@ -531,7 +544,7 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
   執行 `--config config/smile_watch.json --max-minutes 50`；每輪 50 分鐘正常結束、下一分鐘再啟動，
   避開 `scheduler_job_timeout_seconds`）。`SCHEDULER_SMILE_WATCH_ENABLED=false` 可停用。
   改名單不用重啟排程器（下一輪就會讀到）；第一次新增名單檔才要重啟。盤中這個工作幾乎一直是
-  running，重啟排程器前「沒有工作在執行」的檢查可以不算它（中斷只會少盯幾十秒）。
+  running，重啟排程器前「沒有工作在執行」的檢查可以不算它（重啟時它會跟著排程器結束，新排程器約 1 分鐘內重新啟動）。
 - 名單格式：`{"targets": [{"symbol": "1514", "reference": 105}]}`；每筆可加 `stop_loss_pct`
   （覆寫 `SMILE_SYMBOL_STOP_LOSS_PCT`）與 `holding`（`"4@85.65"`，手動給張數與均價、不讀券商）。
 - 啟動時與之後每 30 分鐘唯讀查詢一次券商實際庫存（只登入與列出持股），整個部位視為一批、
@@ -640,6 +653,13 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
     做 `Start-`／`Stop-ScheduledTask`，停止時等排程器程序（`scheduler_status.json` 的 pid）結束，
     最多 30 秒。停止與重啟會先跳確認視窗；**有工作正在執行（盯盤除外）時拒絕**，避免打斷收集或研究。
     盯盤不算在內（盤中整段都在跑），所以盤中重啟會讓盯盤中斷到下一分鐘被重新啟動。
+    排程器啟動的工作子行程（`smile_watch`、`quote_stream`、`research`、`daily_inputs`…，連同它們再起的子孫）
+    都在排程器持有的 Windows job object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）裡：排程器一結束——包括
+    `Stop-ScheduledTask` 強制結束、信號處理程式來不及跑——OS 就把它們一併結束，不會留下舊的盯盤或串流
+    跟新排程器派送的重複執行。所以盤中重啟時盯盤與永豐串流會中斷約 1 分鐘，新排程器啟動後照原本邏輯重新派送；
+    狀態檔裡原本 `running` 的工作會標成 `interrupted`。放進 job 失敗（例如外層 job 不允許巢狀）時排程器日誌記一次
+    警告「無法放進 job object」，子行程照常執行，但排程器結束時不會跟著結束（退回舊行為）。
+    只有排程器啟動的工作在 job 內；系統匣、儀表板啟動的程序與 `SCHEDULER_SUPERVISE_MONITOR` 的監測子行程不受影響。
   - **盯盤（實際持股提醒）**：點一下切換啟用／暫停（打勾＝啟用）。暫停後排程器不再啟動盯盤、執行中的
     盯盤下一輪就結束，**停損與獲利訊號都不會判斷**，直到恢復；暫停時圖示變黃。`--once` 手動查詢不受影響。
   - **盯盤通知 → 暫停 1 小時／暫停到今天結束／恢復通知**：期間盯盤照常判斷、照常寫
@@ -923,7 +943,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
   - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。
   - 只有一組價格。當天換過模型、或拒答後援改由另一個模型回答時，那些呼叫也用同一組價格算，金額會有誤差。
   - 價格只在顯示時套用，沒有存進執行紀錄：改了價格後，重新產生的當天摘要會用新價格；`status.json` 裡已寫入的數字不會回頭重算。
-  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；批次折扣、長輸入加價等計費規則也沒有納入。
+  - API 在產生內容前就失敗的呼叫沒有用量紀錄，不在金額內；長輸入加價等計費規則沒有納入。經 Message Batches 送出的呼叫（`usage.processing` 是 `batch`）以半價計算，見下面「每日研究改用 Message Batches」。
 - 預設模型 `claude-opus-5-5`、努力度 `high`（`CLAUDE_API_MODEL`、`CLAUDE_API_EFFORT`）。想省錢先調低努力度（`medium`、`low`），再考慮換 `claude-sonnet-5-5` 或 `claude-haiku-5-5`。
 - 變數名稱用 `CLAUDE_API_*`，不是 `CLAUDE_*`。為什麼：Claude Code 自己會設 `CLAUDE_EFFORT` 這類環境變數，同名會蓋掉 `.env` 的值。
 - 沿用 Codex、閘道同一套熔斷與排隊（`data/llm_availability.json`）：同時只有一個模型呼叫；失敗後 30 分鐘內不再呼叫（排程器每 5 分鐘做一次不計費的健康檢查，通過就提早恢復）。例外：拒答只算那一則輸入失敗，不會暫停其他模型工作。
@@ -932,6 +952,19 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 執行紀錄 `llm_runs.started_at` 是用結束時間減掉耗時回推的（2026-12-11 起的新紀錄；之前的紀錄 `started_at` 等於 `finished_at`）。
 - 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
 - 日誌與狀態檔不記金鑰。
+
+**每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
+- 只有每日研究（`stock-daily-research` 會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
+- 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
+- 等待：批次還沒結束時研究回 3，`status.json` 的 `phase`／`outcome` 是 `waiting_batch`、`next_retry_epoch` 是下次查詢時間（`CLAUDE_API_BATCH_POLL_SECONDS`，預設 600 秒）；排程器的研究工作顯示 `waiting`，到時間就回來查，不必等滿 `SCHEDULER_DAILY_ALL_INTERVAL_MIN`。這段期間不送研究摘要通知。
+- 取回：結果依 `custom_id` 對應，驗證、計次、寫報告與同步路徑相同；執行紀錄（JSONL、`llm_runs`）格式不變，`usage` 多 `processing: "batch"` 與 `batch_id`，`latency_ms` 是送出到取回的時間。拒答的那一批立刻改走同步（有後援）重送一次；`invalid_request` 計一次失敗；伺服器錯誤、過期不計次，留給下一輪同步重送；等待期間輸入資料變了的標的也改走同步。
+- 截止時間 `CLAUDE_API_BATCH_DEADLINE`（台北時間，預設 07:30）：這個時間之後不再送出批次（當天整天走同步）；已送出而還沒結束的批次會被取消，已完成的結果照常採用（取消前完成的部分照樣計費），被取消的改走同步。取消一定要成功才會改走同步：取消或查詢失敗時每分鐘重試，不會讓批次繼續計費的同時又用同步付一次。取消成功後 15 分鐘還沒結束，就先改走同步（`abandoned`），但保留批次 ID：之後批次結束時，還沒完成的標的仍會採用它已完成的結果。
+- 取回途中中斷：已處理的 `custom_id` 記在狀態檔的 `processed`，下一輪不會重記執行紀錄、重複計次。
+- 建立批次時關掉 SDK 的自動重試（建立沒有冪等鍵，自動重送可能建出兩個批次）。逾時、連線錯誤、5xx、429 都當成「不確定有沒有建立」，下一輪先用 `batches.list` 確認；只有其他 4xx 才確定失敗，當輪改走同步。
+- 跨午夜：每一輪都會看前一天的 `pending-batch.json`，直到它變成終態：前一天還沒結束的批次直接取消（結果不採用，因為報告只收當天的），狀態改成 `closed_next_day`；API 暫時失敗就下一輪再試。前一天停在 `submitting`／`lookup_failed` 的，用同一套 `batches.list` 確認，確認是自己的才取消；找不到或無法確認就記一行警告並標成 `closed_next_day`，不再重查。
+- 已送出的批次連續 3 輪查詢／取回都遇到確定性錯誤（4xx，例如換了 workspace 的金鑰而回 404）：日誌記一行 `ERROR`，標成 `abandoned`（保留批次 ID），剩下的標的改走同步。逾時、5xx 等暫時性錯誤仍照「取消成功前不走同步」的規則。
+- 狀態檔遺失或送出時連線中斷：先用 `batches.list` 找當天的批次，不會直接重送。已結束的批次看 `custom_id` 前綴確認；還在處理的看不到 `custom_id`，有送出前的紀錄時比對建立時間與請求數，完全沒有紀錄時保守地當成自己的繼續等（這種批次在截止時間不會被取消，到時直接改走同步）。對應的標的從輸入收據找回。
+- 送出時遇到餘額、額度或金鑰問題，和同步呼叫一樣熔斷（`data/llm_availability.json`），研究標成 `blocked`。
 
 設定（只需做一次）：
 1. 到 Claude Console 建立 API 金鑰，自己貼進 `.env`：`ANTHROPIC_API_KEY=<金鑰>`。
@@ -1050,6 +1083,11 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 電子憑證到期前重新申請
 - API Key 如有安全疑慮，重新產生
 - 檢查 `.gitignore` 是否涵蓋所有敏感檔案
+- raw 登錄恢復預覽（`stock-source-recovery`，細節見 [source-registration-recovery.md](source-registration-recovery.md)）：
+  預設不驗證「已登錄且已確認」收據的 raw hash（資料庫已有同一份文件與確認紀錄者直接歸為 `registered`），
+  預覽輸出的 `registered_hash_check` 會寫 `skipped`；raw 正確性交給資料稽核（`stock-data-audit`）。
+  要完整驗證加 `--verify-registered`（已登錄的也重算 hash，較慢，輸出為 `verified`）。
+  未登錄或狀態不明的收據一律照舊重算 hash；`--apply` 前仍會重新驗證每一份待套用的 raw。
 
 ## 六、清理命令
 

@@ -105,6 +105,98 @@ def test_canonical_keeps_year_to_date_when_prior_quarter_is_cached(tmp_path: Pat
         db.close()
 
 
+def _cached_raw(year, quarter, *, revenue, eps, retrieved_at):
+    return {"year": year, "quarter": quarter, "sector": "", "cum_revenue": revenue,
+            "cum_gross": None if revenue is None else revenue * 0.4,
+            "cum_op_income": None if revenue is None else revenue * 0.2,
+            "cum_net_income": 100000.0, "cum_eps": eps,
+            "source_document_id": "", "source_url": "https://example.test/mops",
+            "retrieved_at": retrieved_at, "quality_status": "ok"}
+
+
+def _seed_cache_and_db(tmp_path: Path, cached: list, reports: list) -> None:
+    from bot.stock_db import QuarterlyReport
+
+    cache = tmp_path / "data" / "fundamentals" / "2330"
+    cache.mkdir(parents=True)
+    (cache / "quarterlies_raw.json").write_text(json.dumps(cached), encoding="utf-8")
+    db = StockDB.open(root=tmp_path)
+    try:
+        for fields in reports:
+            db.upsert_quarterly_report(QuarterlyReport(symbol="2330", **fields))
+    finally:
+        db.close()
+
+
+def test_older_cached_quarter_does_not_overwrite_newer_canonical(tmp_path: Path):
+    """快取的舊季別比資料庫舊（例如 8421 2026Q3）：保留資料庫較新的值。"""
+    _seed_cache_and_db(
+        tmp_path,
+        [_cached_raw(2025, 3, revenue=986460.0, eps=0.48,
+                     retrieved_at="2026-11-18T11:29:46+08:00")],
+        [dict(period="2025Q3", eps=0.48, revenue=1014856.0, gross_margin=21.24,
+              op_margin=5.02, net_margin=3.05, note="公開資料自動 (累計，缺前季)",
+              retrieved_at="2026-12-17T00:15:05+08:00", quality_status="ok")],
+    )
+
+    fetch_quarterly_financials("2330", root=tmp_path, session=FakeSession())
+
+    db = StockDB.open(root=tmp_path)
+    try:
+        q3 = db.get_quarterly_report("2330", "2025Q3")[0]
+        assert q3.revenue == 1014856.0
+        assert q3.retrieved_at == "2026-12-17T00:15:05+08:00"
+        assert db.get_quarterly_report("2330", "2026Q2")[0].revenue == 1000000.0  # 新抓的季別照寫
+    finally:
+        db.close()
+
+
+def test_cached_empty_revenue_does_not_blank_canonical_revenue(tmp_path: Path):
+    """快取營收空值（舊解析器存的其他業／保險業，例如 1409 2026Q2）：即使快取時間較晚也不清掉。"""
+    _seed_cache_and_db(
+        tmp_path,
+        [_cached_raw(2025, 2, revenue=None, eps=1.18,
+                     retrieved_at="2026-11-06T03:59:13+08:00")],
+        [dict(period="2025Q2", eps=1.18, revenue=22040585.0, net_margin=11.33,
+              note="公開資料自動 (累計，缺前季)",
+              retrieved_at="2026-11-01T00:28:58+08:00", quality_status="ok")],
+    )
+
+    fetch_quarterly_financials("2330", root=tmp_path, session=FakeSession())
+
+    db = StockDB.open(root=tmp_path)
+    try:
+        q2 = db.get_quarterly_report("2330", "2025Q2")[0]
+        assert q2.revenue == 22040585.0
+        assert q2.net_margin == 11.33
+    finally:
+        db.close()
+
+
+def test_same_source_single_quarter_row_is_still_rewritten_to_year_to_date(tmp_path: Path):
+    """#97：資料庫是同一份來源解出的單季值、快取是累計原始值，取得時間相同仍要改回累計。"""
+    at = "2026-11-10T12:25:25+08:00"
+    _seed_cache_and_db(
+        tmp_path,
+        [_cached_raw(2025, 1, revenue=400000.0, eps=2.0, retrieved_at=at),
+         _cached_raw(2025, 2, revenue=1000000.0, eps=5.0, retrieved_at=at)],
+        [dict(period="2025Q2", eps=3.0, revenue=600000.0, gross_margin=40.0,
+              op_margin=20.0, net_margin=0.0, note="公開資料自動 (單季)",
+              retrieved_at=at, quality_status="ok")],
+    )
+
+    fetch_quarterly_financials("2330", root=tmp_path, session=FakeSession())
+
+    db = StockDB.open(root=tmp_path)
+    try:
+        q2 = db.get_quarterly_report("2330", "2025Q2")[0]
+        assert q2.revenue == 1000000.0
+        assert q2.eps == 5.0
+        assert "累計" in q2.note
+    finally:
+        db.close()
+
+
 def test_quarterly_published_at_does_not_fallback_to_period(tmp_path: Path) -> None:
     """季報期間只能寫在 as_of；缺發布時間時 published_at 必須空白。"""
     from bot.quarterly_research import materialize_quarterly_slice

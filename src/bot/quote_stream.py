@@ -28,11 +28,15 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from bot.runtime_state import FileLock, atomic_json, read_json
+from bot.process_lock import ProcessLock, busy_message
+from bot.runtime_state import atomic_json, read_json
 from bot.utils import configure_utf8_stdio, get_logger, now_tw
 
 MAX_SUBSCRIPTIONS = 200          # 永豐文件記載的訂閱上限（docs/quote-strategy.md）
 STATE_REL = "data/quotes/stream.json"
+REQUESTS_REL = "data/quotes/stream_requests.json"   # 其他行程想要串流加訂的代號（當日有效）
+REQUESTS_MAX = 300
+REFRESH_SECONDS = 60          # 每隔多久重讀一次訂閱名單、加訂新的代號
 LOCK_REL = "data/quotes/stream.lock"
 TICKS_REL = "data/ticks"
 CONFIG_REL = "config/quote_stream.json"
@@ -71,11 +75,36 @@ def load_config(root: Path) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def load_symbols(root: Path, extra: Sequence[str] = ()) -> Tuple[List[str], bool]:
+def _requested(root: Path, today: dt.date) -> List[str]:
+    data = read_json(Path(root) / REQUESTS_REL, {})
+    if not isinstance(data, dict) or data.get("date") != today.isoformat():
+        return []
+    rows = data.get("symbols")
+    return [str(s) for s in rows if isinstance(s, str) and s.strip()] if isinstance(rows, list) else []
+
+
+def request_symbols(root: Path, symbols: Iterable[str], now: Optional[dt.datetime] = None) -> List[str]:
+    """登記「希望串流加訂」的代號（當日有效，隔天自動清空）。回傳這次新登記的代號。
+
+    只寫一個小檔，不連線；串流行程每 ``REFRESH_SECONDS`` 秒重讀名單時才真的訂閱。額度不夠時這些排在最後。
+    """
+    now = now or now_tw()
+    have = _requested(root, now.date())
+    added = [s for s in dict.fromkeys(str(x).strip() for x in symbols) if s and s not in have]
+    added = added[:max(0, REQUESTS_MAX - len(have))]
+    if added:
+        path = Path(root) / REQUESTS_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(path, {"date": now.date().isoformat(), "symbols": have + added,
+                           "updated_at": now.isoformat(timespec="seconds")})
+    return added
+
+
+def load_symbols(root: Path, extra: Sequence[str] = (), today: Optional[dt.date] = None) -> Tuple[List[str], bool]:
     """要訂閱的代號（依優先順序）與是否訂五檔。
 
-    順序：命令列指定 → 實際持股（盯盤寫的 holdings.json）→ 盯盤名單 → ``config/quote_stream.json`` 的 symbols。
-    持股排最前面：額度不夠時最後才被擠掉。
+    順序：命令列指定 → 實際持股（盯盤寫的 holdings.json）→ 盯盤名單 → ``config/quote_stream.json`` 的 symbols
+    → 其他行程當天登記的代號（``request_symbols``）。持股排最前面：額度不夠時最後才被擠掉。
     """
     root = Path(root)
     config = load_config(root)
@@ -92,6 +121,7 @@ def load_symbols(root: Path, extra: Sequence[str] = ()) -> Tuple[List[str], bool
     listed = config.get("symbols")
     if isinstance(listed, list):
         symbols.extend(str(s) for s in listed if isinstance(s, (str, int)) and not isinstance(s, bool))
+    symbols.extend(_requested(root, today or now_tw().date()))
     return list(dict.fromkeys(s.strip() for s in symbols if s.strip())), bool(config.get("bidask", True))
 
 
@@ -344,19 +374,33 @@ def read_day(root: Path, day: str, symbol: str) -> Iterable[dict]:
 
 
 # ---- 給報價層讀的 ----
-def read_stream_quotes(root: Path, symbols: Sequence[str], now: dt.datetime,
-                       max_age: float = HEARTBEAT_MAX_AGE) -> Dict[str, dict]:
-    """串流行程還活著（心跳夠新、連線中）而且設定允許供價時，回傳它手上這些代號的最新報價；否則回空的。"""
+def _serving_state(root: Path, now: dt.datetime, max_age: float = HEARTBEAT_MAX_AGE) -> Optional[dict]:
     state = read_json(Path(root) / STATE_REL, {})
     if not isinstance(state, dict) or not state.get("connected") or not state.get("serve_quotes"):
-        return {}
+        return None
     try:
         beat = dt.datetime.fromisoformat(str(state.get("heartbeat")))
     except ValueError:
-        return {}
+        return None
     if beat.tzinfo is None:
         beat = beat.replace(tzinfo=now.tzinfo)
-    if not -5 <= (now - beat).total_seconds() <= max_age:
+    return state if -5 <= (now - beat).total_seconds() <= max_age else None
+
+
+def request_missing(root: Path, symbols: Sequence[str], now: dt.datetime) -> List[str]:
+    """串流正在供價、但沒有訂這些代號時，登記請它加訂。串流沒在跑就什麼都不做。"""
+    state = _serving_state(root, now)
+    if state is None:
+        return []
+    held = set(state.get("symbols") or []) | set(state.get("dropped") or [])
+    return request_symbols(root, [s for s in symbols if s not in held], now)
+
+
+def read_stream_quotes(root: Path, symbols: Sequence[str], now: dt.datetime,
+                       max_age: float = HEARTBEAT_MAX_AGE) -> Dict[str, dict]:
+    """串流行程還活著（心跳夠新、連線中）而且設定允許供價時，回傳它手上這些代號的最新報價；否則回空的。"""
+    state = _serving_state(root, now, max_age)
+    if state is None:
         return {}
     quotes = state.get("quotes")
     if not isinstance(quotes, dict):
@@ -405,6 +449,21 @@ class StreamSession:
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError("串流登入或訂閱失敗：" + type(exc).__name__) from None
 
+    def add(self, extra: Dict[str, List[str]]) -> None:
+        """盤中加訂。一檔失敗只記在 failed，不影響已經訂好的。"""
+        api = self.api
+        if api is None:
+            return
+        constant = None
+        if self._factory is None:
+            import shioaji as sj
+            constant = sj.constant
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for kind in ("tick", "bidask"):
+                for symbol in extra.get(kind, []):
+                    if symbol not in self.subscribed[kind]:
+                        self._subscribe(api, constant, kind, symbol)
+
     def _subscribe(self, api: Any, constant: Any, kind: str, symbol: str) -> None:
         try:
             contract = api.Contracts.Stocks[symbol]
@@ -443,7 +502,9 @@ class StreamSession:
 def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optional[dt.datetime] = None,
         serve_quotes: bool = False, api_factory: Optional[Callable[[], Any]] = None, now: Callable[[], dt.datetime] = now_tw,
         sleep: Callable[[float], None] = time.sleep, archive: bool = True, logger=None,
-        heartbeat: float = HEARTBEAT_SECONDS, stall_seconds: float = STALL_SECONDS) -> dict:
+        heartbeat: float = HEARTBEAT_SECONDS, stall_seconds: float = STALL_SECONDS,
+        refresh: Optional[Callable[[], Sequence[str]]] = None,
+        refresh_seconds: float = REFRESH_SECONDS) -> dict:
     """訂閱到 ``until`` 為止。回傳當天的摘要（也寫進 ``_summary.json``）。同一個資料夾同時只能跑一個。"""
     root = Path(root)
     logger = logger or get_logger("quote_stream", log_dir=root / "log")
@@ -452,9 +513,10 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
         raise ValueError("沒有要訂閱的代號")
     state_path = root / STATE_REL
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(root / LOCK_REL)
+    # 在登入券商之前拿鎖：重複登入、重複訂閱會吃連線數與 200 個訂閱額度。
+    lock = ProcessLock(root / LOCK_REL)
     if not lock.acquire():
-        raise StreamBusy("已經有一個串流行程在跑（data/quotes/stream.lock）")
+        raise StreamBusy(busy_message("串流行程", lock))
     started = now()
     until = until or dt.datetime.combine(started.date(), DEFAULT_UNTIL, tzinfo=started.tzinfo)
     compressed = compress_old(root, started.date())
@@ -462,7 +524,32 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
     writer = TickArchive(root, logger) if archive else None
     reconnects, failures, session = 0, 0, None
     connected_at: Optional[dt.datetime] = None
-    retry_at = started
+    retry_at = refreshed_at = started
+    added_total = 0
+
+    def grow(moment: dt.datetime) -> None:
+        """重讀名單：已經訂的維持原順序不動，新的排後面；超出額度的記在 dropped。"""
+        nonlocal added_total
+        try:
+            latest = [str(s) for s in refresh()]
+        except Exception as exc:  # noqa: BLE001 - 名單讀不到就沿用現在的
+            logger.warning("訂閱名單重讀失敗：%s", type(exc).__name__)
+            return
+        new = [s for s in dict.fromkeys(latest) if s and s not in plan["tick"]]
+        room = MAX_SUBSCRIPTIONS - len(plan["tick"]) - len(plan["bidask"])
+        ticks = new[:max(0, room)]
+        books = ticks[:max(0, room - len(ticks))] if bidask else []
+        plan["dropped"] = new[len(ticks):]
+        extra = {"tick": ticks, "bidask": books}
+        if not ticks:
+            return
+        plan["tick"], plan["bidask"] = plan["tick"] + ticks, plan["bidask"] + books
+        added_total += len(extra["tick"])
+        if session is not None:
+            session.add(extra)
+            state.contracts.update(session.contracts)
+        logger.info("加訂 tick %d 檔、五檔 %d 檔（合計 tick %d 檔）",
+                    len(extra["tick"]), len(extra["bidask"]), len(plan["tick"]))
 
     def on_event(kind: str, event: Any) -> None:
         received = now()
@@ -520,6 +607,9 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
                     session.close()
                     session, reconnects = None, reconnects + 1
                     retry_at = moment
+            if refresh is not None and (moment - refreshed_at).total_seconds() >= refresh_seconds:
+                refreshed_at = moment
+                grow(moment)
             publish(session is not None)
             sleep(heartbeat)
     except KeyboardInterrupt:
@@ -540,7 +630,7 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
                "ended_at": now().isoformat(timespec="seconds"), "symbols": plan["tick"],
                "bidask_symbols": plan["bidask"], "dropped": plan["dropped"], "failed": session_failed,
                "reconnects": reconnects, "login_failures": failures, "session_events": session_events,
-               "compressed_old_files": compressed,
+               "compressed_old_files": compressed, "added_during_session": added_total,
                "archive": {"written": writer.written, "errors": writer.errors} if writer else None,
                **stats, "orders_sent": 0}
     if archive:
@@ -607,7 +697,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         summary = run(root, symbols=symbols, bidask=bidask and not args.no_bidask, until=until,
                       serve_quotes=bool(load_config(root).get("serve_quotes", False)),
-                      archive=not args.no_archive)
+                      archive=not args.no_archive,
+                      refresh=lambda: load_symbols(root, args.symbols)[0])
     except StreamBusy as exc:
         # 排程器每分鐘會再啟動一次；已經有一個在跑是正常情況，不算失敗
         print(json.dumps({"skipped": str(exc)}, ensure_ascii=False))

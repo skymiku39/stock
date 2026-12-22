@@ -40,7 +40,8 @@ from bot.config import (
 from bot.events import SchedulerJobCompleted, SchedulerStarted
 from bot.events.protocols import EventPublisher
 from bot.events.wiring import publish_if_bus
-from bot.job_process import run_with_deadline
+from bot.job_process import create_child_process_job, run_with_deadline
+from bot.process_lock import ProcessLock
 from bot.runtime_state import read_json, code_identity, git_head, loaded_bot_modules
 from bot.utils import get_logger, now_tw
 
@@ -72,49 +73,11 @@ def _resolve_cmd(console_script: str, module: str, extra: List[str]) -> List[str
     return base + [module] + extra  # python -m <module>
 
 
-class _ProcessLock:
+class _ProcessLock(ProcessLock):
     """Hold a non-blocking OS file lock for this scheduler process lifetime."""
 
     def __init__(self, project_root: Path):
-        self.path = project_root / "data" / ".scheduler.lock"
-        self._handle = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+b")
-        try:
-            if self.path.stat().st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        self._handle = handle
-        return True
-
-    def release(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        try:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            handle.close()
+        super().__init__(project_root / "data" / ".scheduler.lock")
 
 
 @dataclass
@@ -135,6 +98,8 @@ class Job:
     last_run_key: str = ""
     consecutive_failures: int = 0
     next_retry_epoch: float = 0.0
+    # 每日研究在等 Message Batch 的結果：照 next_retry_epoch 回來查，不必再等一整個間隔
+    waiting_batch: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def is_running(self) -> bool:
@@ -176,6 +141,8 @@ class Scheduler:
         self.jobs: List[Job] = self._build_jobs()
         self._restore_job_state()
         self._monitor_runner = None  # 延遲建立，避免無謂 import
+        # run() 開始時建立；排程器結束（含被強制結束）時 OS 關閉 handle，工作子行程一併結束。
+        self._child_job = None
 
     def _env_mtime(self) -> float:
         try:
@@ -214,12 +181,13 @@ class Scheduler:
             return
         for job in self.jobs:
             prior = jobs.get(job.name, {})
-            if prior.get("state") not in {"succeeded", "failed", "timed_out", "partial", "blocked", "busy"}:
+            if prior.get("state") not in {"succeeded", "failed", "timed_out", "partial", "blocked", "busy", "waiting"}:
                 continue
             try:
                 job.last_run_epoch = dt.datetime.fromisoformat(prior["finished_at"]).timestamp()
                 job.consecutive_failures = int(prior.get("consecutive_failures", 0))
                 job.next_retry_epoch = float(prior.get('next_retry_epoch', 0))
+                job.waiting_batch = prior.get("state") == "waiting"
             except (KeyError, ValueError, TypeError):
                 continue
 
@@ -679,7 +647,8 @@ class Scheduler:
                 return False
             retrying = 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
             delay = self.settings.scheduler_failure_retry_seconds if retrying else job.interval_min * 60
-            if (not once or retrying) and (time.time() - job.last_run_epoch) < delay:
+            if ((not once or retrying) and not job.waiting_batch
+                    and (time.time() - job.last_run_epoch) < delay):
                 return False
             if job.window_start is not None and not self._job_in_window(job, now):
                 return False
@@ -759,7 +728,7 @@ class Scheduler:
                 rc = run_with_deadline(
                     cmd, cwd=str(self.project_root), env=env,
                     stdout=fp, timeout=timeout,
-                    on_start=started,
+                    on_start=started, child_job=getattr(self, "_child_job", None),
                 )
                 fp.write(f"\n# ---\n# exit_code: {rc}\n")
                 job_state = "succeeded" if rc == 0 else "failed"
@@ -772,7 +741,10 @@ class Scheduler:
                     error = "partial（exit_code=3）：當天的收集還沒全部完成，下一輪再補"
                 elif job.name == 'research' and rc == 3:
                     state = read_json(self.project_root / 'data/daily_research' / now_tw().date().isoformat() / 'status.json')
-                    job_state = 'blocked' if state.get('outcome') == 'blocked' else 'partial'
+                    outcome = state.get('outcome')
+                    # waiting：Message Batch 還沒結束（daily_research 的 outcome=waiting_batch），照 next_retry_epoch 回來查
+                    job_state = ('blocked' if outcome == 'blocked' else 'waiting' if outcome == 'waiting_batch'
+                                 else 'partial')
                     retryable = False
                     next_retry = float(state.get('next_retry_epoch') or 0)
                     detail = str(state.get('error') or '').strip()[:300]
@@ -803,8 +775,9 @@ class Scheduler:
         finally:
             if retryable and rc != 0:
                 job.consecutive_failures += 1
-            elif job_state in {'succeeded', 'partial'}:
+            elif job_state in {'succeeded', 'partial', 'waiting'}:
                 job.consecutive_failures = 0
+            job.waiting_batch = job_state == 'waiting'
             job.last_run_epoch = time.time()
             delay = (self.settings.scheduler_failure_retry_seconds
                      if retryable and 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
@@ -918,6 +891,9 @@ class Scheduler:
     def run(self, *, once: bool = False) -> int:
         self.runtime_identity = code_identity(self.project_root)
         self.logger.info("=== Scheduler 啟動 (once=%s, dry_run=%s) ===", once, self.dry_run)
+        if not self.dry_run and getattr(self, "_child_job", None) is None:
+            # 工作子行程放進 KILL_ON_JOB_CLOSE 的 job object（只限 Windows）；建立失敗只記警告。
+            self._child_job = create_child_process_job(self.logger)
         self._write_status("starting", run_once=once)
         publish_if_bus(
             self._publisher,

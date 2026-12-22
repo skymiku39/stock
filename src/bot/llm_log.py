@@ -429,7 +429,8 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
     （deferred）的呼叫沒有執行紀錄，所以不計入。``calls_without_usage`` 是提供者沒有
     回報用量的呼叫數（Codex、閘道，或 API 在產生內容前就失敗），這些不在 token 加總裡。
     ``priced`` 是其中可以換算金額的部分：只收模型名稱以 ``claude`` 開頭、而且有用量的呼叫
-    （見 ``add_cost``）。
+    （見 ``add_cost``）。``priced_batch`` 是 ``priced`` 裡經 Message Batches 送出的部分
+    （``usage.processing == "batch"``，半價）；沒有這種呼叫時不出現。
     """
     import sqlite3
 
@@ -477,6 +478,13 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
             totals["calls_without_usage"] += 1
         elif priced:
             totals["priced"]["calls"] += 1
+            if usage.get("processing") == "batch":
+                batch = totals.setdefault("priced_batch", {"calls": 0, **{key: 0 for key in USAGE_TOKEN_KEYS}})
+                batch["calls"] += 1
+                for key in USAGE_TOKEN_KEYS:
+                    value = usage.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        batch[key] += value
         if usage.get("truncated"):
             totals["truncated"] += 1
     return totals
@@ -494,6 +502,10 @@ _PRICE_FIELDS = (("input", "input_tokens", "llm_price_input_per_mtok"),
                  ("output", "output_tokens", "llm_price_output_per_mtok"),
                  ("cache_write", "cache_creation_input_tokens", "llm_price_cache_write_per_mtok"),
                  ("cache_read", "cache_read_input_tokens", "llm_price_cache_read_per_mtok"))
+
+
+# Message Batches 的價格是原價的一半：扣掉的比例
+BATCH_DISCOUNT = 0.5
 
 
 def prices_from(settings: Any) -> Dict[str, float]:
@@ -539,10 +551,17 @@ def estimate_cost(usage: Optional[Dict[str, Any]], prices: Optional[Dict[str, fl
 
 
 def add_cost(usage: Dict[str, Any], prices: Optional[Dict[str, float]]) -> Dict[str, Any]:
-    """在 ``usage_for_date`` 的結果加上 ``estimated_cost_usd``；估不出來就不加這個欄位。"""
+    """在 ``usage_for_date`` 的結果加上 ``estimated_cost_usd``；估不出來就不加這個欄位。
+
+    Message Batches 的呼叫（``priced_batch``）打五折：先照原價算全部，再扣掉批次那部分的一半。
+    """
     priced = usage.get("priced") if isinstance(usage, dict) else None
     if isinstance(priced, dict) and int(priced.get("calls") or 0) > 0:
         cost = estimate_cost(priced, prices)
+        batch = usage.get("priced_batch")
+        if cost is not None and isinstance(batch, dict) and int(batch.get("calls") or 0) > 0:
+            batch_cost = estimate_cost(batch, prices)
+            cost = None if batch_cost is None else cost - batch_cost * BATCH_DISCOUNT
         if cost is not None:
             usage["estimated_cost_usd"] = round(cost, 4)
     return usage

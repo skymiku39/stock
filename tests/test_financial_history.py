@@ -282,3 +282,19 @@ def test_default_still_rewrites_existing_rows(tmp_path):
     result = _backfill(tmp_path, _MonthSession(), allow_missing=True)
     assert _row(tmp_path) != before and 'kept' not in result
     assert [m['symbol'] for m in result['monthly']] == ['2330']
+
+
+def test_symbols_file_reads_symbols_key_objects_and_strings(tmp_path):
+    path = tmp_path / 'universe.json'
+    path.write_text(json.dumps({'symbols': [{'symbol': '1101', 'name': '台泥'}, {'symbol': '2002'}]}),
+                    encoding='utf-8')
+    assert fh.load_symbols_file(path) == ['1101', '2002']
+    path.write_text(json.dumps({'symbols': ['1101', '2002', '1101']}), encoding='utf-8')
+    assert fh.load_symbols_file(path) == ['1101', '2002']
+
+
+def test_symbols_file_reads_real_config_universes():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / 'config'
+    for name in ('lowprice_universe', 'revenue_rule_universe', 'backtest_universe'):
+        assert fh.load_symbols_file(root / f'{name}.json')

@@ -86,18 +86,23 @@ class ClaudeClient:
         return result
 
     # -- 產生 --------------------------------------------------------------
-    def generate(self, prompt: str) -> tuple[str, Dict[str, Any]]:
-        import anthropic
+    def build_request(self, prompt: str) -> Dict[str, Any]:
+        """一則請求的參數；同步呼叫與 Message Batches（``bot.claude_batch``）共用，兩邊才會一致。
 
-        started = time.monotonic()
-        metadata: Dict[str, Any] = {"sdk": "claude", "model": self.model, "effort": self.effort}
-        request: Dict[str, Any] = {
+        不含 ``stream`` 與 ``fallbacks``：批次不接受這兩個參數，同步呼叫另外加上。
+        """
+        return {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "thinking": {"type": "adaptive"},
             "output_config": {"effort": self.effort},
             "messages": [{"role": "user", "content": prompt}],
         }
+
+    def generate(self, prompt: str) -> tuple[str, Dict[str, Any]]:
+        started = time.monotonic()
+        metadata: Dict[str, Any] = {"sdk": "claude", "model": self.model, "effort": self.effort}
+        request = self.build_request(prompt)
         try:
             sdk = self._sdk()
             if self.fallbacks:
@@ -107,49 +112,11 @@ class ClaudeClient:
                 stream_cm = sdk.messages.stream(**request)
             with stream_cm as stream:
                 message = stream.get_final_message()
-        except anthropic.AuthenticationError:
-            return "", self._failed(metadata, started, "authentication: API 金鑰無效")
-        except anthropic.PermissionDeniedError as exc:
-            if _is_billing(exc):
-                return "", self._failed(metadata, started, f"billing: HTTP 403: {_brief(exc)}")
-            return "", self._failed(metadata, started, f"permission denied: {_brief(exc)}")
-        except anthropic.NotFoundError:
-            return "", self._failed(metadata, started, f"model not found: {self.model}")
-        except anthropic.RateLimitError as exc:
-            return "", self._failed(metadata, started, f"rate limit: {_brief(exc)}")
-        except anthropic.APIStatusError as exc:
-            detail = _brief(exc)
-            # 餘額用完是 400（帳單問題也可能是 402／403），不是 429。ModelAvailability 以錯誤字串分類：
-            # 開頭是 billing 的歸成「餘額／帳單」，等滿熔斷時間、不做提早恢復探測（健康檢查看不到餘額）。
-            prefix = "billing: " if _is_billing(exc) else ""
-            return "", self._failed(metadata, started, f"{prefix}HTTP {exc.status_code}: {detail}")
-        except anthropic.APIConnectionError as exc:
-            return "", self._failed(metadata, started, f"unreachable: {type(exc).__name__}")
-        except Exception as exc:  # noqa: BLE001
-            return "", self._failed(metadata, started, f"{type(exc).__name__}: {str(exc)[:200]}")
+        except Exception as exc:  # noqa: BLE001 - 分類見 describe_error
+            return "", self._failed(metadata, started, describe_error(exc, self.model))
 
         metadata["latency_ms"] = int((time.monotonic() - started) * 1000)
-        metadata["model"] = str(getattr(message, "model", "") or self.model)
-        metadata["stop_reason"] = str(getattr(message, "stop_reason", "") or "")
-        usage = getattr(message, "usage", None)
-        if usage is not None:
-            for name in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                         "cache_creation_input_tokens"):
-                value = getattr(usage, name, None)
-                if isinstance(value, int):
-                    metadata[name] = value
-        text = "".join(block.text for block in (getattr(message, "content", None) or [])
-                       if getattr(block, "type", "") == "text")
-        if metadata["stop_reason"] == "refusal":
-            details = getattr(message, "stop_details", None)
-            category = getattr(details, "category", None) or "unspecified"
-            metadata["error"] = f"refusal: 模型拒絕回答（{category}）"
-            return "", metadata
-        if metadata["stop_reason"] == "max_tokens":
-            metadata["truncated"] = True
-        if not text.strip():
-            metadata["error"] = "Claude returned an empty reply"
-        return text, metadata
+        return read_message(message, metadata, self.model)
 
     @staticmethod
     def _failed(metadata: Dict[str, Any], started: float, error: str) -> Dict[str, Any]:
@@ -172,6 +139,61 @@ def _is_billing(exc: Any) -> bool:
         return True
     low = _brief(exc).lower()
     return status in (400, 403) and ("credit balance" in low or "billing" in low)
+
+
+def describe_error(exc: Any, model: str) -> str:
+    """把 SDK 的例外寫成錯誤字串；``ModelAvailability``（``model_availability.error_kind``）以字串分類。
+
+    同步呼叫與批次（建立、查詢、取回）共用，帳單、額度、金鑰問題的歸類才會一致。
+    """
+    import anthropic
+
+    if isinstance(exc, anthropic.AuthenticationError):
+        return "authentication: API 金鑰無效"
+    if isinstance(exc, anthropic.PermissionDeniedError):
+        if _is_billing(exc):
+            return f"billing: HTTP 403: {_brief(exc)}"
+        return f"permission denied: {_brief(exc)}"
+    if isinstance(exc, anthropic.NotFoundError):
+        return f"model not found: {model}"
+    if isinstance(exc, anthropic.RateLimitError):
+        return f"rate limit: {_brief(exc)}"
+    if isinstance(exc, anthropic.APIStatusError):
+        # 餘額用完是 400（帳單問題也可能是 402／403），不是 429。ModelAvailability 以錯誤字串分類：
+        # 開頭是 billing 的歸成「餘額／帳單」，等滿熔斷時間、不做提早恢復探測（健康檢查看不到餘額）。
+        prefix = "billing: " if _is_billing(exc) else ""
+        return f"{prefix}HTTP {exc.status_code}: {_brief(exc)}"
+    if isinstance(exc, anthropic.APIConnectionError):
+        return f"unreachable: {type(exc).__name__}"
+    return f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+def read_message(message: Any, metadata: Dict[str, Any], model: str) -> tuple[str, Dict[str, Any]]:
+    """從回應（``Message``）取出文字與 metadata：實際回答的模型、stop_reason、用量、拒答與截斷。
+
+    同步呼叫與批次結果共用，拒答、截斷、空回覆的判斷才會一致。
+    """
+    metadata["model"] = str(getattr(message, "model", "") or model)
+    metadata["stop_reason"] = str(getattr(message, "stop_reason", "") or "")
+    usage = getattr(message, "usage", None)
+    if usage is not None:
+        for name in ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                     "cache_creation_input_tokens"):
+            value = getattr(usage, name, None)
+            if isinstance(value, int):
+                metadata[name] = value
+    text = "".join(block.text for block in (getattr(message, "content", None) or [])
+                   if getattr(block, "type", "") == "text")
+    if metadata["stop_reason"] == "refusal":
+        details = getattr(message, "stop_details", None)
+        category = getattr(details, "category", None) or "unspecified"
+        metadata["error"] = f"refusal: 模型拒絕回答（{category}）"
+        return "", metadata
+    if metadata["stop_reason"] == "max_tokens":
+        metadata["truncated"] = True
+    if not text.strip():
+        metadata["error"] = "Claude returned an empty reply"
+    return text, metadata
 
 
 def client_from_settings(settings: Any) -> ClaudeClient:

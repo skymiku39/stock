@@ -489,14 +489,18 @@ def refresh_revenue_corrections(root: Path, *, now=None, session=None, sleep=Non
 
 
 def load_symbols_file(path: Path) -> list[str]:
-    """JSON（lowprice_universe 的輸出，取 rows 的所有代號，不只通過流動性的）或純文字一行一個代號。"""
+    """JSON（lowprice_universe 的輸出，取 rows 的所有代號，不只通過流動性的；也接受 config 名單檔的 symbols 鍵）或純文字一行一個代號。"""
     text = Path(path).read_text(encoding='utf-8-sig')
     try:
         data = json.loads(text)
     except ValueError:
         data = None
     if isinstance(data, dict):
-        symbols = [str(row['symbol']).strip() for row in data.get('rows') or []]
+        if data.get('rows') is not None:
+            symbols = [str(row['symbol']).strip() for row in data['rows']]
+        else:  # config/*_universe.json：symbols 元素可能是字串或含 symbol 的物件
+            symbols = [str(row.get('symbol') if isinstance(row, dict) else row).strip()
+                       for row in data.get('symbols') or []]
     elif isinstance(data, list):
         symbols = [str(row.get('symbol') if isinstance(row, dict) else row).strip() for row in data]
     else:

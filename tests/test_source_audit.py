@@ -232,9 +232,9 @@ def test_repeated_report_packets_share_replay_checks_only_within_one_audit(tmp_p
                 quality_status="ok", evidence_json=json.dumps([packet, packet])))
     calls = []
     original = source_audit_cli.is_source_document_replayable
-    def check(*args):
+    def check(*args, **kwargs):
         calls.append(True)
-        return original(*args)
+        return original(*args, **kwargs)
     monkeypatch.setattr(source_audit_cli, "is_source_document_replayable", check)
     first = audit_project(tmp_path)
     assert calls == [True]
@@ -437,3 +437,77 @@ def test_project_audit_does_not_double_count_malformed_daily_report_evidence(
 
     assert report["database"]["llm_daily_reports_with_unresolved_evidence"] == 1
     assert report["database"]["llm_daily_reports_without_evidence"] == 0
+
+
+def _traced_pragmas(monkeypatch, tmp_path, *, full_integrity=None):
+    from bot import source_audit_cli
+    from bot.stock_db import StockDB
+
+    StockDB(tmp_path / "data" / "stock.db")
+    seen = []
+    original = source_audit_cli._open_readonly
+
+    def traced(path):
+        conn = original(path)
+        conn.set_trace_callback(
+            lambda sql: seen.append(sql) if "_check" in sql else None
+        )
+        return conn
+
+    monkeypatch.setattr(source_audit_cli, "_open_readonly", traced)
+    kwargs = {} if full_integrity is None else {"full_integrity": full_integrity}
+    report = source_audit_cli.audit_project(tmp_path, **kwargs)
+    return report, seen
+
+
+def test_audit_defaults_to_quick_check(monkeypatch, tmp_path):
+    report, seen = _traced_pragmas(monkeypatch, tmp_path)
+    assert seen == ["PRAGMA quick_check"]
+    sqlite_report = report["database"]["integrity"]["sqlite"]
+    assert sqlite_report["status"] == "ok"
+    assert sqlite_report["details"] == ["ok"]
+    assert sqlite_report["check"] == "quick_check"
+
+
+def test_audit_full_integrity_runs_integrity_check(monkeypatch, tmp_path):
+    report, seen = _traced_pragmas(monkeypatch, tmp_path, full_integrity=True)
+    assert seen == ["PRAGMA integrity_check"]
+    sqlite_report = report["database"]["integrity"]["sqlite"]
+    assert sqlite_report["status"] == "ok"
+    assert sqlite_report["check"] == "integrity_check"
+
+
+def test_audit_cli_full_integrity_flag_is_forwarded(monkeypatch, tmp_path):
+    from bot import source_audit_cli
+
+    calls = []
+
+    def fake(root, **kwargs):
+        calls.append(kwargs)
+        return {"root": str(root), "gaps": [], "database": {
+            "path": "x", "exists": True, "schema_version": 1}, "artifacts": {"raw": {"files": 0}}}
+
+    monkeypatch.setattr(source_audit_cli, "audit_project", fake)
+    source_audit_cli.main(["--root", str(tmp_path), "--json"])
+    source_audit_cli.main(["--root", str(tmp_path), "--json", "--full-integrity"])
+    assert [c["full_integrity"] for c in calls] == [False, True]
+
+
+def test_preflight_passes_full_integrity_only_when_requested(monkeypatch, tmp_path):
+    from bot import system_preflight
+
+    calls = []
+
+    def fake(root, **kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(system_preflight, "audit_project", fake)
+    monkeypatch.setattr(system_preflight, "_audit_checks", lambda *a: [])
+    monkeypatch.setattr(system_preflight, "_memory_checks", lambda *a: [])
+    monkeypatch.setattr(system_preflight, "_service_checks", lambda *a: [])
+    from types import SimpleNamespace
+    settings = SimpleNamespace()
+    system_preflight.run_system_preflight(tmp_path, settings=settings)
+    system_preflight.run_system_preflight(tmp_path, settings=settings, full_integrity=True)
+    assert calls == [{}, {"full_integrity": True}]

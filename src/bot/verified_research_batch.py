@@ -103,16 +103,82 @@ def capped_result(entry):
             'reason': f"{reason}；當天已拒收 {entry['count']} 次，停到隔天"}
 
 
-def model_view(batch):
-    """Payload sent to the model. Only evidence_id and row are kept per source:
-    the model copies values from row, and validate_report matches on evidence_id.
-    Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json."""
+def model_view_v1(batch):
+    """2026-12-11 版的送出內容。舊的輸入收據是用它存的，稽核時仍要認得。"""
     view = []
     for item in batch:
         clean = {k: v for k, v in item.items() if k != 'sources'}
         clean['sources'] = [{'evidence_id': s['evidence_id'], 'row': s['row']} for s in item['sources']]
         view.append(clean)
     return view
+
+
+# SEC 列裡對摘要沒有用、模型也不該引用的識別欄位
+SEC_ROW_DROP = ('accn', 'CIK', 'taxonomy')
+# 月營收比較 → row 裡交易所已給的同一個百分比欄位；row 有這欄時比較就是重複
+MONTHLY_PCT_FIELD = {'month_over_month': '營業收入-上月比較增減(%)',
+                     'year_over_year': '營業收入-去年同月增減(%)'}
+ANALYSIS_DROP = ('version', 'input_fingerprint')
+
+
+def _sec_issuer(sources):
+    names = {s['row'].get('issuer') for s in sources if s.get('format') == 'sec_fact'}
+    return names.pop() if len(names) == 1 and None not in names else None
+
+
+def _view_row(source, issuer):
+    row = source['row']
+    if source.get('format') != 'sec_fact':
+        return row
+    drop = SEC_ROW_DROP + (('issuer',) if issuer is not None else ())
+    return {k: v for k, v in row.items() if k not in drop}
+
+
+def _view_analysis(analysis, sources):
+    rows = {s['evidence_id']: s['row'] for s in sources}
+    out = {k: v for k, v in analysis.items() if k not in ANALYSIS_DROP}
+    comparisons = []
+    for comparison in analysis.get('comparisons', []):
+        if comparison.get('metric') == 'monthly_revenue':
+            field = MONTHLY_PCT_FIELD.get(comparison.get('comparison'))
+            ids = comparison.get('evidence_ids') or []
+            if field and ids and all(field in rows.get(i, {}) for i in ids):
+                continue
+        if isinstance(comparison.get('change_pct'), float):
+            comparison = {**comparison, 'change_pct': round(comparison['change_pct'], 2)}
+        comparisons.append(comparison)
+    if 'comparisons' in analysis:
+        out['comparisons'] = comparisons
+    return out
+
+
+def model_view(batch):
+    """Payload sent to the model. Only evidence_id and row are kept per source:
+    the model copies values from row, and validate_report matches on evidence_id.
+    Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json.
+
+    2026-12-16 再瘦身（12-15 的 56 次呼叫共 383 萬字）：
+    - 月營收的月增、年增比較拿掉（row 已有交易所公布的同一個百分比，1,000 筆全都有）；
+    - SEC 列去掉 accn、CIK、taxonomy；同一檔的 issuer 都相同時只在 item 上放一次；
+    - analysis 去掉 version、input_fingerprint；change_pct 取兩位。
+    完整的 item（含 analysis）仍存在 inputs.json，驗證與稽核都用完整版。
+    """
+    view = []
+    for item in batch:
+        sources = item['sources']
+        issuer = _sec_issuer(sources)
+        clean = {k: v for k, v in item.items() if k not in ('sources', 'analysis')}
+        if issuer is not None:
+            clean['issuer'] = issuer
+        if 'analysis' in item:
+            clean['analysis'] = _view_analysis(item['analysis'], sources)
+        clean['sources'] = [{'evidence_id': s['evidence_id'], 'row': _view_row(s, issuer)} for s in sources]
+        view.append(clean)
+    return view
+
+
+# 稽核時接受的送出版本：新的在前
+MODEL_VIEWS = (model_view, model_view_v1)
 
 
 def dedupe_sec_issuers(foreign, inputs, exclusions):
@@ -227,7 +293,12 @@ def validate_report(report, item):
     from bot.research_analysis import validate_analysis
     if not isinstance(report, dict) or report.get('ticker') != item['ticker']:
         raise ValueError('ticker mismatch')
-    validate_analysis(report, item)
+    # 模型若把看到的 analysis（model_view 的精簡版）原樣抄回，視同沒有改動；
+    # 其餘情況（含存檔的完整版）仍須與重新計算的結果完全一致。
+    echoed = ('analysis' in report and 'analysis' in item
+              and report['analysis'] == _view_analysis(item['analysis'], item['sources']))
+    if not echoed:
+        validate_analysis(report, item)
     if not isinstance(report.get('summary'), str) or not report['summary'].strip():
         raise ValueError('missing summary')
     if not isinstance(report.get('limitations'), list) or not report['limitations']:
@@ -264,6 +335,527 @@ def revalidate(root, items):
                     raise ValueError('company row changed before model call')
 
 
+# ----------------------------------------------------------------------
+# Message Batches（CLAUDE_API_BATCH，#125）：當天第一輪的研究整批送出，半價
+# ----------------------------------------------------------------------
+# 狀態檔在輸出目錄（每日研究是 data/daily_research/<日期>/verified/）。status：
+#   submitting  已寫好請求、正要送出（行程在這之後中斷，下一輪先用 batches.list 確認有沒有送出）
+#   submitted   已送出，等結果
+#   retrieved   已取回；之後的重送一律走同步
+#   submit_failed  送出失敗（確定沒有建立批次），下一輪可以再送
+#   lookup_failed  截止時間後 batches.list 一直失敗（計 api_errors 次），還不能確定有沒有送過
+#   skipped／foreign  當天不用批次（截止時間已過；找回的批次不是自己的）
+#   abandoned  截止時間後已成功取消、等不到結束，改走同步；保留 batch_id，之後每輪仍先取回已完成的結果
+#   closed_next_day  隔天才處理到的前一天批次（已取消；結果不採用，因為報告只收當天的）
+# processed 記已處理完的 custom_id：取回途中中斷，下一輪不會重記執行紀錄、重複計次。
+PENDING_BATCH_FILE = 'pending-batch.json'
+# 截止時間後要求取消；處理中的請求做完才會 ended。取消成功後等這麼久還沒結束，就改走同步。
+BATCH_CANCEL_GRACE_SECONDS = 900
+BATCH_CANCEL_POLL_SECONDS = 60
+# 截止時間後還不能確定有沒有送出過批次（list 失敗）時，最多重試幾輪才改走同步
+BATCH_LOOKUP_ERROR_LIMIT = 3
+# 已送出的批次查詢／取回連續遇到確定性錯誤（4xx，例如 404）幾輪後放手改走同步
+BATCH_DEFINITE_ERROR_LIMIT = 3
+BATCH_PROMPT_ID = 'verified_research_batch'
+
+
+def message_batch_enabled(settings, client, requested=False):
+    """呼叫端要求（--message-batch，只有每日研究會給）、開關打開、提供者是 Claude API，
+    而且 client 真的是 Claude 用戶端時才走批次。
+
+    其他入口（auto_research、手動 CLI）一律同步：它們的輸出目錄每次不同、之後也沒有人來輪詢，
+    送出的批次會沒人取回。
+    """
+    return (requested is True and getattr(settings, 'claude_api_batch', False) is True
+            and getattr(settings, 'llm_provider', '') == 'claude'
+            and getattr(client, '_mode', '') == 'claude'
+            and getattr(client, '_client', None) is not None)
+
+
+def _batch_deadline(settings, today):
+    from datetime import date, datetime
+    return datetime.combine(date.fromisoformat(today), settings.claude_api_batch_deadline,
+                            tzinfo=now_tw().tzinfo)
+
+
+def _load_pending_batch(path):
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            raise ValueError('not an object')
+        return data
+    except (OSError, ValueError) as exc:
+        # 讀不到就當成遺失：下一步會用 batches.list 找回，不會直接重送
+        print(f'WARNING: {path} unreadable ({type(exc).__name__}: {exc}); looking up batches instead', flush=True)
+        return None
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _receipt_variables(root, document_id):
+    from bot.foreign_research_sources import read_source
+    with SourceRegistry(root) as registry:
+        _source, raw = read_source(root, registry.db, document_id)
+    return json.loads(raw)
+
+
+def _entry_from_receipt(root, cid, todo):
+    """狀態檔遺失時，從 custom_id 找回那一批的輸入收據（source_ref 結尾是 :<attempt_id>:<batch_id>）。"""
+    from bot.claude_batch import parse_custom_id
+    parsed = parse_custom_id(cid)
+    if parsed is None:
+        return None
+    attempt, batch = parsed
+    with SourceRegistry(root) as registry:
+        row = registry.db.conn.execute(
+            "SELECT document_id FROM source_documents WHERE source='verified_research_input' "
+            "AND source_ref LIKE ? ORDER BY created_at DESC LIMIT 1", ('%:' + attempt + ':' + batch,)).fetchone()
+    if row is None:
+        return None
+    sent = json.loads(_receipt_variables(root, row['document_id'])['inputs_json'])
+    # 指紋只給現在輸入和收據完全相同的標的；其餘視為資料已變，改走同步
+    fingerprints = {i['ticker']: i['analysis']['input_fingerprint'] for i in todo
+                    if model_view([i])[0] in sent}
+    return {'batch': batch, 'attempt_id': attempt, 'tickers': [v.get('ticker') for v in sent],
+            'fingerprints': fingerprints, 'receipt': row['document_id'], 'prompt_sha256': None}
+
+
+def _record_batch_call(root, entry, text, meta, model):
+    """批次結果用同一個記錄函式寫 JSONL 與 llm_runs；prompt 從輸入收據重新渲染。
+
+    回傳 False 表示重新渲染的 prompt 和送出時的雜湊不同（等待期間 prompt 檔被改了）。
+    """
+    from bot.llm_analyzer import prepare_call, record_call
+    variables = _receipt_variables(root, entry['receipt'])
+    sent = json.loads(variables['inputs_json'])
+    evidence_ids = [s['evidence_id'] for view in sent for s in view['sources']]
+    prompt, record_metadata = prepare_call(BATCH_PROMPT_ID, root=root, variables=variables, metadata={
+        'task': BATCH_PROMPT_ID, 'evidence_ids': evidence_ids, 'input_source_document_id': entry['receipt']})
+    rendered = prompt.render(**dict(variables))
+    same = not entry.get('prompt_sha256') or _sha256(rendered) == entry['prompt_sha256']
+    if not same:
+        record_metadata['prompt_changed_while_pending'] = True
+    record_call(prompt, model=model, rendered=rendered, text=text, meta=meta,
+                record_metadata=record_metadata, root=root)
+    return same
+
+
+def _recover_batch(sdk, model, today, marker):
+    """狀態檔遺失（或停在 submitting）時，用 batches.list 找當天自己送出的批次；找不到回 None。
+
+    已結束的批次看結果的 custom_id 前綴；還在處理的看不到 custom_id：有送出前的紀錄時，
+    建立時間與請求數都對得上才認；完全沒有紀錄時保守地認下來（verified=False），
+    結束後再看前綴，不是自己的就放手，而且這種批次不會被取消。
+    """
+    from datetime import datetime, timedelta
+    from bot import claude_batch
+    tz = now_tw().tzinfo
+    prefix = claude_batch.day_prefix(today)
+    after = (datetime.fromisoformat(marker['created_after']) - timedelta(minutes=5)) if marker else None
+    for found in claude_batch.recent(sdk, model=model):
+        created = found.created_at.astimezone(tz)
+        if created.date().isoformat() != today or (after is not None and created < after):
+            continue
+        if found.processing_status == 'ended':
+            rows = claude_batch.results(sdk, found.id, model=model)
+            if not any(str(getattr(r, 'custom_id', '')).startswith(prefix) for r in rows):
+                continue
+            verified = True
+        elif marker is not None:
+            counts = found.request_counts
+            total = sum(int(getattr(counts, k, 0) or 0)
+                        for k in ('processing', 'succeeded', 'errored', 'canceled', 'expired'))
+            if total != len(marker.get('requests') or {}):
+                continue
+            verified = True
+        else:
+            verified = False
+        return {'date': today, 'status': 'submitted', 'batch_id': found.id, 'recovered': True,
+                'verified': verified, 'attempt_id': (marker or {}).get('attempt_id'),
+                'created_after': (marker or {}).get('created_after') or created.isoformat(),
+                'submitted_at': created.isoformat(), 'requests': (marker or {}).get('requests')}
+    return None
+
+
+def _settle_previous_day(sdk, model, out, today):
+    """每日研究的輸出目錄按日期分：跨午夜才回來時讀不到前一天的狀態檔。每一輪都看前一天同名目錄的
+    狀態檔，直到它變成終態為止：還沒結束的批次取消掉（結果不採用：報告只收當天的）。
+
+    前一天停在 submitting／lookup_failed（不確定有沒有送出）時，用和今天相同的 batches.list 邏輯找回；
+    找得到而且確認是自己的才取消，找不到或無法確認就記一行警告、標成終態，不再每輪重查。
+    API 暫時失敗時不改狀態，下一輪再試。
+    """
+    from datetime import date, timedelta
+    from bot import claude_batch
+    out = Path(out)
+    try:
+        if date.fromisoformat(out.parent.name).isoformat() != today:
+            return
+    except ValueError:
+        return                      # 不是 <日期>/<名稱> 的目錄結構（例如手動指定的輸出目錄）
+    previous = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+    path = out.parent.parent / previous / out.name / PENDING_BATCH_FILE
+    record = _load_pending_batch(path)
+    if not record:
+        return
+    status = record.get('status')
+    if status in {'submitting', 'lookup_failed'}:
+        marker = record if status == 'submitting' and record.get('created_after') else None
+        try:
+            found = _recover_batch(sdk, model, previous, marker)
+        except claude_batch.BatchError as exc:
+            print(f'WARNING: cannot look up the batch from {previous}: {exc}; retrying next round', flush=True)
+            return
+        if found is None or not found.get('verified'):
+            print(f'WARNING: the batch from {previous} could not be confirmed '
+                  f'({"not found" if found is None else "unverified " + found["batch_id"]}); '
+                  'not canceled, no further checks', flush=True)
+            record.update(status='closed_next_day', closed_at=now_tw().isoformat(),
+                          reason='previous-day batch could not be confirmed')
+            write_json(path, record)
+            return
+        record.update(batch_id=found['batch_id'], verified=True)
+    elif (status not in {'submitted', 'abandoned'} or not record.get('batch_id')
+          or record.get('verified', True) is False):
+        return
+    try:
+        info = claude_batch.retrieve(sdk, record['batch_id'], model=model)
+        if info.processing_status == 'in_progress':
+            claude_batch.cancel(sdk, record['batch_id'], model=model)
+    except claude_batch.BatchError as exc:
+        print(f'WARNING: cannot close previous-day batch {record["batch_id"]}: {exc}; retrying next round',
+              flush=True)
+        return
+    record.update(status='closed_next_day', closed_at=now_tw().isoformat())
+    write_json(path, record)
+    print(f'Message batch {record["batch_id"]} from {previous}: closed (results not used)', flush=True)
+
+
+def run_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, todo, state, settings,
+                      client, hooks):
+    """每日研究的 Message Batches 階段；回傳 {'action': 'wait', 'next_retry_at'} 或 {'action': 'sync', 'items'}。
+
+    wait：批次還沒結束（或剛送出），呼叫端回 3，排程器在 next_retry_at 再跑。
+    sync：批次已處理完（或今天不用批次），items 是這一輪還要走同步的標的（拒答、取消、資料已變）。
+    驗證、計次與寫報告都經由 hooks（和同步路徑同一套函式）。
+    """
+    from datetime import datetime
+    from bot import claude_batch
+    from bot.claude_client import read_message
+    from bot.model_availability import ModelAvailability, error_kind
+    claude = client._client
+    model = claude.model
+    sdk = claude_batch.sdk_for(claude)
+    path = Path(out) / PENDING_BATCH_FILE
+    now = now_tw()
+    deadline = _batch_deadline(settings, today)
+    poll = int(settings.claude_api_batch_poll_seconds)
+    by_ticker = {item['ticker']: item for item in todo}
+
+    def save(record):
+        record['updated_at'] = now_tw().isoformat()
+        write_json(path, record)
+
+    def wait(record, seconds, items=None):
+        retry_at = now.timestamp() + seconds
+        if now < deadline:
+            retry_at = min(retry_at, deadline.timestamp() + 1)
+        batch_ref = (record or {}).get('batch_id')
+        targets = items if items is not None else [
+            by_ticker[t] for e in ((record or {}).get('requests') or {}).values()
+            for t in e['tickers'] if t in by_ticker] or todo
+        for item in targets:
+            state['results'][item['ticker']] = {
+                'status': 'waiting_batch', 'batch_id': batch_ref, 'next_retry_at': retry_at,
+                'input_fingerprint': item['analysis']['input_fingerprint']}
+        state['message_batch'] = {'batch_id': batch_ref, 'status': (record or {}).get('status'),
+                                  'next_retry_at': retry_at}
+        print(f'Message batch {batch_ref or "(not confirmed)"}: waiting; next check at '
+              f'{datetime.fromtimestamp(retry_at, now.tzinfo).isoformat()}', flush=True)
+        return {'action': 'wait', 'next_retry_at': retry_at}
+
+    def sync(items, reason=''):
+        if reason:
+            print(f'Message batch: {reason}', flush=True)
+        return {'action': 'sync', 'items': list(items)}
+
+    def not_counted(items, reason):
+        # 不是這份輸入的問題（伺服器錯誤、過期、沒有結果）：不計次，留給下一輪同步重送
+        for item in items:
+            failed = rejected_entry_failed(item)
+            state['results'][item['ticker']] = {'status': 'failed', 'reason': reason, 'failed_today': failed,
+                                                'not_counted': True}
+
+    def rejected_entry_failed(item):
+        counts = load_rejected_counts(out, today)
+        return rejected_entry(counts, item['ticker'], item['analysis']['input_fingerprint']).get('failed_count', 0)
+
+    def api_trouble(record, exc):
+        error = str(exc)
+        if error_kind(error) in {'quota', 'billing', 'authentication'}:
+            reason, retry, _kind = ModelAvailability(root, claude).record_failure(error)
+            hooks['mark_blocked'](todo, reason, retry)
+            return sync([], f'blocked: {reason}')
+        print(f'Message batch API error: {error}', flush=True)
+        if record is not None and record.get('status') == 'submitted':
+            # 確定性錯誤（例如換了 workspace 的金鑰，查詢回 404）：等下去也不會好。連續 N 輪就放手改走同步
+            if getattr(exc, 'definite', False):
+                record['definite_errors'] = int(record.get('definite_errors') or 0) + 1
+                if record['definite_errors'] >= BATCH_DEFINITE_ERROR_LIMIT:
+                    record.update(status='abandoned', reason=f'batch API kept refusing: {error}')
+                    save(record)
+                    print(f'ERROR: Message batch {record.get("batch_id")}: {record["definite_errors"]} rounds of '
+                          f'{error}; synchronous calls instead (batch id kept)', flush=True)
+                    return sync(todo)
+                save(record)
+            elif record.get('definite_errors'):
+                record['definite_errors'] = 0     # 只算連續的確定性錯誤
+                save(record)
+        if now < deadline:
+            return wait(record, poll)
+        if record is not None and record.get('status') == 'submitted':
+            # 已確認送出：沒有成功取消前不放手（否則批次繼續計費、同步又付一次），下一輪再試
+            return wait(record, BATCH_CANCEL_POLL_SECONDS)
+        # 還不能確定有沒有送出過（list 失敗）：重試幾輪，仍失敗才改走同步
+        record = dict(record or {'date': today, 'status': 'lookup_failed'})
+        record['api_errors'] = int(record.get('api_errors') or 0) + 1
+        if record['api_errors'] < BATCH_LOOKUP_ERROR_LIMIT:
+            save(record)
+            return wait(record, BATCH_CANCEL_POLL_SECONDS)
+        record.update(status='abandoned', reason=f'batch lookup kept failing after the deadline: {error}')
+        save(record)
+        return sync(todo, f'API error after the deadline ({error}); synchronous calls instead')
+
+    try:
+        _settle_previous_day(sdk, model, out, today)
+    except Exception as exc:  # 收拾前一天的批次失敗，不能擋住今天的研究
+        print(f'WARNING: previous-day batch check failed: {exc}', flush=True)
+    record = _load_pending_batch(path)
+    if record is not None and record.get('date') != today:
+        # 別天留下的批次（輸出目錄固定時才會遇到）：還在處理就取消，紀錄移到 attempts/，今天重新算第一輪
+        if record.get('status') == 'submitted' and record.get('batch_id') and record.get('verified', True):
+            try:
+                claude_batch.cancel(sdk, record['batch_id'], model=model)
+            except claude_batch.BatchError as exc:
+                print(f'WARNING: cannot cancel stale batch {record["batch_id"]}: {exc}', flush=True)
+        write_json(Path(out) / 'attempts' / (attempt_id + '-previous-' + PENDING_BATCH_FILE), record)
+        path.unlink()
+        record = None
+    if record is None or record.get('status') in {'submitting', 'lookup_failed'}:
+        # 狀態檔遺失或送出時中斷：先找有沒有已經送出的批次，絕不重送
+        try:
+            marker = record if record is not None and record.get('status') == 'submitting' else None
+            found = _recover_batch(sdk, model, today, marker)
+        except claude_batch.BatchError as exc:
+            return api_trouble(record, exc)
+        if found is not None:
+            print(f'Message batch {found["batch_id"]}: recovered from batches.list', flush=True)
+            record = found
+            save(record)
+        elif record is not None:
+            record = None   # 停在 submitting 而 list 找不到：確定沒有建立，可以重送
+    if record is None or record.get('status') == 'submit_failed':
+        return _submit_message_batch(root=root, out=out, today=today, attempt_id=attempt_id,
+                                     source_ref=source_ref, batch_size=batch_size, todo=todo,
+                                     settings=settings, claude=claude, sdk=sdk, hooks=hooks, now=now,
+                                     deadline=deadline, poll=poll, save=save, wait=wait, sync=sync)
+    if record.get('status') == 'abandoned':
+        # 已取消、改走同步的批次：之後結束了，還沒完成的標的仍可用它已完成的結果
+        if not record.get('batch_id') or record.get('verified', True) is False:
+            return sync(todo)
+        try:
+            info = claude_batch.retrieve(sdk, record['batch_id'], model=model)
+        except claude_batch.BatchError as exc:
+            return sync(todo, f'cannot check abandoned batch ({exc}); synchronous calls')
+        if info.processing_status != 'ended':
+            return sync(todo)
+    elif record.get('status') != 'submitted':
+        return sync(todo)     # 今天的批次已經處理過：重送一律走同步
+    else:
+        try:
+            info = claude_batch.retrieve(sdk, record['batch_id'], model=model)
+        except claude_batch.BatchError as exc:
+            return api_trouble(record, exc)
+    batch_id = record['batch_id']
+
+    def clear_definite_errors():
+        if record.get('definite_errors'):
+            record['definite_errors'] = 0     # 只算連續的確定性錯誤
+            save(record)
+    if info.processing_status != 'ended':
+        clear_definite_errors()
+        if now < deadline:
+            return wait(record, poll)
+        if record.get('verified', True) is False:
+            # 找回來卻認不出是不是自己的批次：不取消別人的東西，直接改走同步
+            record.update(status='abandoned', reason='unverified batch still running at the deadline')
+            save(record)
+            return sync(todo, f'{batch_id} not confirmed as ours; synchronous calls instead')
+        if not record.get('cancel_requested_at'):
+            try:
+                claude_batch.cancel(sdk, batch_id, model=model)
+            except claude_batch.BatchError as exc:
+                # 取消沒成功：不記取消時間，下一輪再取消；在取消成功前不改走同步
+                print(f'WARNING: cannot cancel batch {batch_id}: {exc}; retrying next round', flush=True)
+                return wait(record, BATCH_CANCEL_POLL_SECONDS)
+            record['cancel_requested_at'] = now.isoformat()
+            save(record)
+            print(f'Message batch {batch_id}: deadline {deadline.isoformat()} passed; cancel requested', flush=True)
+        requested = datetime.fromisoformat(record['cancel_requested_at'])
+        if (now - requested).total_seconds() < BATCH_CANCEL_GRACE_SECONDS:
+            return wait(record, BATCH_CANCEL_POLL_SECONDS)
+        record.update(status='abandoned', reason='canceled batch did not end in time')
+        save(record)
+        return sync(todo, f'{batch_id} did not end after cancel; synchronous calls instead')
+    try:
+        rows = claude_batch.results(sdk, batch_id, model=model)
+    except claude_batch.BatchError as exc:
+        if record.get('status') == 'abandoned':
+            return sync(todo, f'cannot read abandoned batch results ({exc}); synchronous calls')
+        return api_trouble(record, exc)
+    clear_definite_errors()
+
+    requests = record.get('requests')
+    started = datetime.fromisoformat(record.get('submitted_at') or record.get('created_after') or now.isoformat())
+    latency = max(0, int((now - started).total_seconds() * 1000))
+    sync_now, seen = [], set()
+    processed = set(record.get('processed') or [])
+    for row in rows:
+        result = claude_batch.outcome(row)
+        cid = result['custom_id']
+        entry = (requests or {}).get(cid)
+        if entry is None and requests is None and cid.startswith(claude_batch.day_prefix(today)):
+            entry = _entry_from_receipt(root, cid, todo)
+        if entry is None or cid in seen:
+            continue
+        seen.add(cid)
+        if cid in processed:
+            continue        # 上一次取回途中中斷前已處理：不重記執行紀錄、不重複計次
+        items = [by_ticker[t] for t in entry['tickers'] if t in by_ticker]
+        fresh = [i for i in items if entry['fingerprints'].get(i['ticker']) == i['analysis']['input_fingerprint']]
+        stale = [i for i in items if i not in fresh]
+        if stale:
+            # 等待期間資料更新：這份結果對不上現在的輸入，改走同步（不計次）
+            print('Message batch: input changed while pending for ' + ', '.join(i['ticker'] for i in stale), flush=True)
+            sync_now.extend(stale)
+        label = 'batch-' + str(entry.get('batch'))
+        if result['type'] == 'succeeded':
+            text, meta = read_message(result['message'], {'sdk': 'claude', 'model': model,
+                                                          'effort': claude.effort}, model)
+            meta.update(latency_ms=latency, processing='batch', batch_id=batch_id)
+            if meta.get('error'):
+                meta['error_kind'] = error_kind(meta['error'])
+            raw = text if text and not meta.get('error') else None
+            try:
+                same_prompt = _record_batch_call(root, entry, raw, meta, model)
+                write_json(Path(out) / ('response-' + str(entry.get('attempt_id') or record.get('attempt_id'))
+                                        + '-' + str(entry.get('batch')) + '.json'), {'raw': raw, 'info': meta})
+                if not same_prompt:
+                    sync_now.extend(fresh)   # 送出後 prompt 檔改了：這份輸出不採用，改走同步（不計次）
+                elif meta.get('error_kind') == 'content':
+                    sync_now.extend(fresh)   # 拒答：批次沒有後援模型，立刻改走同步（有後援）重送一次
+                elif meta.get('error'):
+                    raise ValueError(str(meta['error']))
+                else:
+                    hooks['accept_reply'](fresh, entry['receipt'], raw, meta)
+            except Exception as exc:
+                hooks['fail_batch'](fresh, exc)
+        elif result['type'] == 'errored':
+            reason = f"batch request errored ({result.get('error_type') or 'unknown'}): {result.get('error')}"
+            if result.get('error_type') == 'invalid_request_error':
+                hooks['fail_batch'](fresh, ValueError(reason))
+            else:
+                not_counted(fresh, reason)
+        elif result['type'] == 'canceled':
+            sync_now.extend(fresh)           # 截止時間取消：這一輪改走同步
+        else:
+            not_counted(fresh, f"batch request {result['type'] or 'ended without a result'}")
+        processed.add(cid)
+        record['processed'] = sorted(processed)
+        save(record)
+        hooks['report_progress'](items, label)
+    if requests is None and not seen:
+        record.update(status='foreign', reason='recovered batch has no request of ours')
+        save(record)
+        return sync(todo, f'{batch_id} has no request of ours; synchronous calls instead')
+    for cid, entry in (requests or {}).items():
+        if cid not in seen and cid not in processed:
+            not_counted([by_ticker[t] for t in entry['tickers'] if t in by_ticker
+                         and entry['fingerprints'].get(t) == by_ticker[t]['analysis']['input_fingerprint']],
+                        'no result for this batch request')
+    record.update(status='retrieved', retrieved_at=now.isoformat(),
+                  counts={k: int(getattr(info.request_counts, k, 0) or 0)
+                          for k in ('succeeded', 'errored', 'canceled', 'expired')})
+    save(record)
+    state['message_batch'] = {'batch_id': batch_id, 'status': 'retrieved'}
+    return sync(sync_now)
+
+
+def _submit_message_batch(*, root, out, today, attempt_id, source_ref, batch_size, todo, settings, claude,
+                          sdk, hooks, now, deadline, poll, save, wait, sync):
+    from bot import claude_batch
+    from bot.llm_analyzer import prepare_call
+    from bot.model_availability import ModelAvailability, error_kind
+    if now >= deadline:
+        save({'date': today, 'status': 'skipped', 'reason': f'after the batch deadline {deadline.isoformat()}'})
+        return sync(todo, f'after the deadline {deadline.isoformat()}; synchronous calls today')
+    block = ModelAvailability(root, claude).current_block()
+    if block is not None:
+        reason, retry_at, _kind = block
+        hooks['mark_blocked'](todo, reason, retry_at)
+        return sync([], f'model blocked: {reason}')
+    requests, entries, submitted = [], {}, []
+    for offset in range(0, len(todo), batch_size):
+        batch = todo[offset:offset + batch_size]
+        batch_id = str(offset // batch_size + 1).zfill(3)
+        try:
+            revalidate(root, batch)
+            variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
+            with SourceRegistry(root) as registry:
+                receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
+                    source_ref=source_ref + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
+            prompt, _metadata = prepare_call(BATCH_PROMPT_ID, root=root, variables=variables, metadata={
+                'task': BATCH_PROMPT_ID, 'input_source_document_id': receipt.document_id})
+            rendered = prompt.render(**dict(variables))
+        except Exception as exc:
+            hooks['fail_batch'](batch, exc)
+            continue
+        cid = claude_batch.custom_id(attempt_id, batch_id)
+        requests.append({'custom_id': cid, 'params': claude.build_request(rendered)})
+        entries[cid] = {'batch': batch_id, 'attempt_id': attempt_id, 'tickers': [i['ticker'] for i in batch],
+                        'fingerprints': {i['ticker']: i['analysis']['input_fingerprint'] for i in batch},
+                        'receipt': receipt.document_id, 'prompt_sha256': _sha256(rendered)}
+        submitted.extend(batch)
+    if not requests:
+        return sync([])
+    record = {'date': today, 'status': 'submitting', 'attempt_id': attempt_id, 'created_after': now.isoformat(),
+              'deadline': deadline.isoformat(), 'requests': entries}
+    save(record)
+    try:
+        created = claude_batch.create(sdk, requests, model=claude.model)
+    except claude_batch.BatchError as exc:
+        error = str(exc)
+        if not exc.definite:
+            # 逾時、連線錯誤、5xx、429：伺服器可能已經建立了。維持 submitting，下一輪先用 batches.list 確認
+            print(f'Message batch create uncertain ({error}); checking again next round', flush=True)
+            return wait(record, poll, submitted)
+        record.update(status='submit_failed', reason=error)
+        save(record)
+        if error_kind(error) in {'quota', 'billing', 'authentication'}:
+            reason, retry_at, _kind = ModelAvailability(root, claude).record_failure(error)
+            hooks['mark_blocked'](submitted, reason, retry_at)
+            return sync([], f'blocked: {reason}')
+        return sync(submitted, f'create failed ({error}); synchronous calls instead')
+    record.update(status='submitted', batch_id=created.id, submitted_at=now.isoformat())
+    save(record)
+    print(f'Message batch {created.id}: submitted {len(requests)} requests for {len(submitted)} tickers', flush=True)
+    return wait(record, poll, submitted)
+
+
 def _main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=Path.cwd())
@@ -277,6 +869,8 @@ def _main(argv=None):
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--foreign', action='store_true', help='Research the exact previously excluded foreign backlog')
     parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--message-batch', action='store_true',
+                        help='Daily research only: first round via the Message Batches API when CLAUDE_API_BATCH is on')
     args = parser.parse_args(argv)
     root = args.root.resolve()
     if not 1 <= args.batch_size <= 12:
@@ -429,8 +1023,91 @@ def _main(argv=None):
             state['results'][item['ticker']] = {'status': 'failed', 'reason': 'model unavailable'}
         summarize(root, out, state)
         return 2
-    for offset in range(0, len(pending), args.batch_size):
-        batch = pending[offset:offset + args.batch_size]
+
+    def accept_reply(batch, receipt_id, raw, info):
+        """驗證一批的回覆並寫報告；拒答與截斷整批丟出例外（由 fail_batch 計次）。"""
+        # 拒答與截斷只影響這一批：標成失敗（下一輪重試），其餘批次照常進行。
+        if info.get('error_kind') == 'content':
+            raise ValueError(str(info.get('error') or 'model refused this batch'))
+        if info.get('truncated'):
+            raise ValueError('model output truncated at max_tokens; batch not parsed')
+        parsed = extract_json(raw or '')
+        reports = parsed.get('reports', []) if isinstance(parsed, dict) else []
+        revalidate(root, batch)
+        for item in batch:
+            matches = [r for r in reports if isinstance(r, dict) and r.get('ticker') == item['ticker']]
+            try:
+                if len(matches) != 1:
+                    raise ValueError('missing or duplicate ticker output')
+                validate_report(matches[0], item)
+                report = {**matches[0], 'input': item, 'input_receipt': receipt_id,
+                          'analysis': item['analysis'], 'conclusions_verified': False,
+                          'scope': state['scope'], 'generated_at': now_tw().isoformat()}
+                verify_saved(root, report, item)
+                write_json(out / 'reports' / (item['ticker'] + '.json'), report)
+                write_json(cache / (item['ticker'] + '.json'), report)
+                state['results'][item['ticker']] = {'status': 'completed', 'evidence_count': len(item['sources'])}
+            except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
+                fingerprint = item['analysis']['input_fingerprint']
+                count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+                if count >= REJECTED_OUTPUT_DAILY_LIMIT:
+                    # 這次就用完當天的次數：直接標成已達上限，這一輪不再為它立即重試。
+                    state['results'][item['ticker']] = capped_result(
+                        rejected_entry(rejected_counts, item['ticker'], fingerprint))
+                    print(f"{item['ticker']}: output rejected {count} times today for the same input "
+                          f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data",
+                          flush=True)
+                else:
+                    state['results'][item['ticker']] = {'status': 'rejected_output', 'reason': str(exc),
+                                                        'rejected_today': count}
+
+    def fail_batch(batch, exc):
+        # 拒答、截斷、執行例外：這一批每一檔各計一次；滿 FAILED_OUTPUT_DAILY_LIMIT 次就停到隔天。
+        for item in batch:
+            fingerprint = item['analysis']['input_fingerprint']
+            count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+            if count >= FAILED_OUTPUT_DAILY_LIMIT:
+                state['results'][item['ticker']] = capped_failure(
+                    rejected_entry(rejected_counts, item['ticker'], fingerprint))
+                print(f"{item['ticker']}: model call failed {count} times today for the same input "
+                      f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data", flush=True)
+            else:
+                state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc),
+                                                    'failed_today': count}
+
+    def mark_blocked(items, reason, retry_at):
+        for item in items:
+            state['results'][item['ticker']] = {'status': 'blocked', 'reason': str(reason),
+                'input_fingerprint': item['analysis']['input_fingerprint'], 'next_retry_at': retry_at}
+        state['model_blocked'] = True
+        state['updated_at'] = now_tw().isoformat()
+        write_json(out / 'status.json', state)
+
+    def report_progress(batch, batch_id):
+        state['updated_at'] = now_tw().isoformat()
+        write_json(out / 'status.json', state)
+        if on_batch is not None:
+            try:
+                on_batch(state)
+            except Exception as exc:  # 進度回報失敗不能中斷研究
+                print(f'progress hook failed: {exc}', flush=True)
+        print(f'Batch {batch_id}: ' + str({i['ticker']: state['results'][i['ticker']]['status'] for i in batch}), flush=True)
+
+    todo = pending
+    if message_batch_enabled(settings, client, requested=args.message_batch):
+        hooks = {'accept_reply': accept_reply, 'fail_batch': fail_batch, 'mark_blocked': mark_blocked,
+                 'report_progress': report_progress}
+        step = run_message_batch(root=root, out=out, today=today, attempt_id=attempt_id,
+                                 source_ref=args.source_run or 'explicit', batch_size=args.batch_size,
+                                 todo=pending, state=state, settings=settings, client=client, hooks=hooks)
+        if step['action'] == 'wait':
+            state['updated_at'] = now_tw().isoformat()
+            write_json(out / 'status.json', state)
+            summarize(root, out, state)
+            return 3
+        todo = step['items']
+    for offset in range(0, len(todo), args.batch_size):
+        batch = todo[offset:offset + args.batch_size]
         batch_id = str(offset // args.batch_size + 1).zfill(3)
         try:
             revalidate(root, batch)
@@ -444,68 +1121,12 @@ def _main(argv=None):
                     'input_source_document_id': receipt.document_id}, **variables)
             write_json(out / ('response-' + attempt_id + '-' + batch_id + '.json'), {'raw': raw, 'info': info})
             if info.get('deferred') or info.get('error_kind') in {'quota', 'billing', 'authentication', 'provider'}:
-                for item in pending[offset:]:
-                    state['results'][item['ticker']] = {'status': 'blocked', 'reason': str(info.get('error', 'model paused')),
-                        'input_fingerprint': item['analysis']['input_fingerprint'], 'next_retry_at': info.get('next_retry_at')}
-                state['model_blocked'] = True
-                state['updated_at'] = now_tw().isoformat()
-                write_json(out / 'status.json', state)
+                mark_blocked(todo[offset:], info.get('error', 'model paused'), info.get('next_retry_at'))
                 break
-            # 拒答與截斷只影響這一批：標成失敗（下一輪重試），其餘批次照常進行。
-            if info.get('error_kind') == 'content':
-                raise ValueError(str(info.get('error') or 'model refused this batch'))
-            if info.get('truncated'):
-                raise ValueError('model output truncated at max_tokens; batch not parsed')
-            parsed = extract_json(raw or '')
-            reports = parsed.get('reports', []) if isinstance(parsed, dict) else []
-            revalidate(root, batch)
-            for item in batch:
-                matches = [r for r in reports if isinstance(r, dict) and r.get('ticker') == item['ticker']]
-                try:
-                    if len(matches) != 1:
-                        raise ValueError('missing or duplicate ticker output')
-                    validate_report(matches[0], item)
-                    report = {**matches[0], 'input': item, 'input_receipt': receipt.document_id,
-                              'analysis': item['analysis'], 'conclusions_verified': False,
-                              'scope': state['scope'], 'generated_at': now_tw().isoformat()}
-                    verify_saved(root, report, item)
-                    write_json(out / 'reports' / (item['ticker'] + '.json'), report)
-                    write_json(cache / (item['ticker'] + '.json'), report)
-                    state['results'][item['ticker']] = {'status': 'completed', 'evidence_count': len(item['sources'])}
-                except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
-                    fingerprint = item['analysis']['input_fingerprint']
-                    count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
-                    if count >= REJECTED_OUTPUT_DAILY_LIMIT:
-                        # 這次就用完當天的次數：直接標成已達上限，這一輪不再為它立即重試。
-                        state['results'][item['ticker']] = capped_result(
-                            rejected_entry(rejected_counts, item['ticker'], fingerprint))
-                        print(f"{item['ticker']}: output rejected {count} times today for the same input "
-                              f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data",
-                              flush=True)
-                    else:
-                        state['results'][item['ticker']] = {'status': 'rejected_output', 'reason': str(exc),
-                                                            'rejected_today': count}
+            accept_reply(batch, receipt.document_id, raw, info)
         except Exception as exc:
-            # 拒答、截斷、執行例外：這一批每一檔各計一次；滿 FAILED_OUTPUT_DAILY_LIMIT 次就停到隔天。
-            for item in batch:
-                fingerprint = item['analysis']['input_fingerprint']
-                count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
-                if count >= FAILED_OUTPUT_DAILY_LIMIT:
-                    state['results'][item['ticker']] = capped_failure(
-                        rejected_entry(rejected_counts, item['ticker'], fingerprint))
-                    print(f"{item['ticker']}: model call failed {count} times today for the same input "
-                          f"(limit {FAILED_OUTPUT_DAILY_LIMIT}); stopped until tomorrow or new data", flush=True)
-                else:
-                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc),
-                                                        'failed_today': count}
-        state['updated_at'] = now_tw().isoformat()
-        write_json(out / 'status.json', state)
-        if on_batch is not None:
-            try:
-                on_batch(state)
-            except Exception as exc:  # 進度回報失敗不能中斷研究
-                print(f'progress hook failed: {exc}', flush=True)
-        print(f'Batch {batch_id}: ' + str({i['ticker']: state['results'][i['ticker']]['status'] for i in batch}), flush=True)
+            fail_batch(batch, exc)
+        report_progress(batch, batch_id)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
     summary = summarize(root, out, state)

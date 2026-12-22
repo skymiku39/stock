@@ -19,12 +19,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from bot import watch_control
+from bot.process_lock import ProcessLock, busy_message
 from bot.quotes import MID_MAX_SPREAD_TICKS, tick_size
 from bot.smile_curve import SmileCurveEngine, SmileLot
 from bot.trade_cost import buy_cash_required
@@ -41,9 +43,11 @@ USABLE_PRICE_BASIS = ("last_trade", "previous_trade", "bid_ask_mid")
 # 委買委賣中間價的買賣價差超過這麼多檔，就不拿它觸發提醒，改問富果的成交價。
 # 冷門股價差很寬時，中間價離真正成交得到的價格很遠，會誤觸停損或提醒。門檻和報價層（bot.quotes）一致。
 MAX_MID_SPREAD_TICKS = MID_MAX_SPREAD_TICKS
+STREAM_MAX_AGE = 180.0   # 串流這一檔超過幾秒沒有任何更新（成交或五檔）就不用它，改問 MIS
 PRIMARY_SOURCE = "primary"
 FUGLE_SOURCE = "fugle"
 OPEN_GAP_SIGNAL = "open_gap"
+LOCK_NAME = ".smile_watch.lock"  # 放在 --out-dir 底下（排程器用 data/smile_watch）
 DEFAULT_OPEN_GAP_PCT = 3.0  # config/smile_watch.json 的 open_gap_alert_pct；0＝停用
 
 
@@ -225,7 +229,8 @@ class SmileWatcher:
 
     def _write(self, path: Path, payload) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
+        # 暫存檔名帶 PID：兩個行程同時寫同一個檔時，不會在 Windows 上搶同一個暫存檔（PermissionError）。
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False),
                         encoding="utf-8")
         temp.replace(path)
@@ -554,6 +559,34 @@ def wide_mid_spread(quote: Optional[dict]) -> Optional[float]:
     return ticks if ticks > MAX_MID_SPREAD_TICKS else None
 
 
+def stream_first_quotes(root: Path, symbols, now: dt.datetime, reader=None) -> dict:
+    """永豐串流（``bot.quote_stream``）手上可以直接拿來判斷的報價；其餘代號照舊問 MIS。
+
+    只收當日、真的成交價（不是試撮、不是委買委賣中間價）、而且這檔在 STREAM_MAX_AGE 秒內還有更新的。
+    串流沒在跑、設定沒開供價、或讀取出錯都回空的，盯盤行為和沒有串流時完全一樣。
+    """
+    if reader is None:
+        from bot.quote_stream import read_stream_quotes as reader
+    try:
+        got = reader(root, list(symbols), now) or {}
+    except Exception:  # noqa: BLE001 - 串流有問題不能影響盯盤
+        return {}
+    out = {}
+    for symbol, quote in got.items():
+        if (not isinstance(quote, dict) or quote.get("price_basis") != "last_trade" or quote.get("mis_trial")
+                or quote.get("quote_date") != now.date().isoformat()):
+            continue
+        try:
+            seen = dt.datetime.fromisoformat(str(quote.get("fetched_at")))
+        except ValueError:
+            continue
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=now.tzinfo)
+        if -5 <= (now - seen).total_seconds() <= STREAM_MAX_AGE:
+            out[symbol] = quote
+    return out
+
+
 def build_fugle_client(settings):
     """有富果金鑰才建立 client；沒有（或空白）回 None，之後完全不查。"""
     key = (getattr(settings, "fugle_api_key", "") or "").strip()
@@ -626,12 +659,6 @@ def main(argv=None) -> int:
     parser.add_argument("--out-dir", default="data/smile_watch")
     args = parser.parse_args(argv)
 
-    from bot.config import Settings
-    from bot.local_notify import LocalNotifier
-    from bot.market_source import TwsePublicMarketSource
-    from bot.discord_notify import DiscordNotifier
-    from bot.notifier import TelegramNotifier
-
     logger = get_logger("smile-watch")
     root = Path.cwd()
     if not args.once and watch_control.watch_paused(root):
@@ -648,6 +675,29 @@ def main(argv=None) -> int:
                                parse_holding(args.symbol, args.holding) if args.holding else None)]
     else:
         parser.error("要給 --config，或 --symbol 與 --reference")
+    if args.once:
+        return _watch(args, targets, root, logger)
+    # 常駐模式同時只能有一個：要在登入券商、連交易所報價之前拿鎖。
+    # 排程器重啟時舊的盯盤行程不會跟著結束，兩個一起跑會重複提醒、互相覆寫 state.json。
+    lock = ProcessLock(Path(args.out_dir) / LOCK_NAME)
+    if not lock.acquire():
+        # 結束碼用 0：排程器只把 research／collection 類工作的 4 當成 busy，
+        # smile_watch 回 4 會被記成失敗；回 0 照一般間隔（1 分鐘）再啟動，等舊的結束後接手。
+        logger.info(busy_message("微笑盯盤", lock))
+        return 0
+    try:
+        return _watch(args, targets, root, logger)
+    finally:
+        lock.release()
+
+
+def _watch(args, targets, root: Path, logger) -> int:
+    from bot.config import Settings
+    from bot.local_notify import LocalNotifier
+    from bot.market_source import TwsePublicMarketSource
+    from bot.discord_notify import DiscordNotifier
+    from bot.notifier import TelegramNotifier
+
     base_settings = Settings()
     target_settings = {
         t.symbol: base_settings if t.stop_loss_pct is None else base_settings.model_copy(
@@ -716,6 +766,7 @@ def main(argv=None) -> int:
     fugle = build_fugle_client(base_settings)
     logger.info("富果報價備援 %s", "已啟用" if fugle else "未設定金鑰，不啟用")
     last_source: dict = {}
+    last_streamed: Optional[list] = None
     started = refreshed = time.monotonic()
     last_logged = float("-inf")
     while True:
@@ -745,8 +796,18 @@ def main(argv=None) -> int:
                                        {s: (h.lots, h.avg_price) for s, h in latest.items()})
                         holdings, engines = latest, build_engines(latest)
                     extra_held = other_holdings()
-                    source.symbols = target_symbols + sorted(extra_held)
-            quotes = source.get_quotes() if engines or extra_held else {}
+            quotes = {}
+            if engines or extra_held:
+                wanted = target_symbols + sorted(extra_held)
+                quotes = stream_first_quotes(root, wanted, now)
+                rest = [s for s in wanted if s not in quotes]
+                if rest:
+                    source.symbols = rest
+                    quotes.update(source.get_quotes())
+                streamed = sorted(quotes.keys() - set(rest))
+                if streamed != last_streamed:
+                    logger.info("報價來源：永豐串流 %s｜MIS %s", "、".join(streamed) or "無", "、".join(rest) or "無")
+                    last_streamed = streamed
             log_now = args.once or time.monotonic() - last_logged >= 300
             if gap_pct > 0:
                 gap_held = {s: f"{h.lots} 張、均價 {h.avg_price:.2f}" for s, h in holdings.items()

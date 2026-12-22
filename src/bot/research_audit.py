@@ -9,12 +9,36 @@ replacement source or silently rewriting a derived document.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from bot.raw_hash_cache import RawHashCache
+
+# Python ``str.strip()`` 去掉的字元就是 ``isspace()`` 為真的字元。把同一組字元交給
+# SQLite ``trim(X, Y)``，SQL 端就能判斷「strip 後是否為空」而不必把整段內文讀進 Python。
+# 測試會核對這組字元與目前 Python 的 isspace() 完全相同。
+_PY_WHITESPACE = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0 "
+    "           "
+    "    　"
+)
+_REPLACEMENT_CHARACTER = "\ufffd"
+
+# 研究文件只讀稽核用到的欄位。canonical_text 平均數 KB、共數十萬列，
+# 只有「可能為空」「含 U+FFFD」或型別不是 text 的列才把內文讀回 Python，
+# 其餘列在 SQL 端就已確定：strip 後非空，且沒有 replacement character。
+_RESEARCH_AUDIT_SQL = (
+    "SELECT document_id, source_document_id, document_type, published_at, "
+    "metadata_json, typeof(canonical_text) AS canonical_text_type, "
+    "CASE WHEN typeof(canonical_text) <> 'text' "
+    "OR instr(canonical_text, char(65533)) > 0 "
+    "OR trim(canonical_text, ?) = '' "
+    "THEN canonical_text END AS canonical_text "
+    "FROM research_documents ORDER BY document_id"
+)
 
 
 def _parse_temporal(value: Any) -> Optional[dt.datetime]:
@@ -105,8 +129,13 @@ def audit_research_database(
     path: Path,
     *,
     root: Optional[Path] = None,
+    hash_cache: Optional[RawHashCache] = None,
 ) -> Dict[str, Any]:
-    """Audit research/source identity without changing SQLite or raw files."""
+    """Audit research/source identity without changing SQLite or raw files.
+
+    ``hash_cache``：同一次稽核共用的 raw hash 快取（見 ``bot.raw_hash_cache``）；
+    不給就建一個只在這次呼叫內有效的。
+    """
     db_path = Path(path)
     if not db_path.exists():
         return {
@@ -126,6 +155,7 @@ def audit_research_database(
         }
 
     project_root = Path(root) if root is not None else db_path.parent.parent
+    hash_cache = hash_cache if hash_cache is not None else RawHashCache()
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
@@ -165,7 +195,7 @@ def audit_research_database(
         source_cache = {str(row["document_id"]): row for row in source_rows}
 
         research_rows = conn.execute(
-            "SELECT * FROM research_documents ORDER BY document_id"
+            _RESEARCH_AUDIT_SQL, (_PY_WHITESPACE,)
         ).fetchall()
         chunk_counts = {
             str(row["document_id"]): int(row["n"])
@@ -180,7 +210,14 @@ def audit_research_database(
         for research in research_rows:
             document_id = str(research["document_id"] or "")
             source_id = str(research["source_document_id"] or "").strip()
-            canonical_text = str(research["canonical_text"] or "").strip()
+            if (
+                research["canonical_text_type"] == "text"
+                and research["canonical_text"] is None
+            ):
+                # SQL 已確認：strip 後非空且不含 U+FFFD；下面兩個內文檢查都不會觸發。
+                canonical_text = None
+            else:
+                canonical_text = str(research["canonical_text"] or "").strip()
             research_metadata = _load_json(research["metadata_json"])
             quarantined = isinstance(research_metadata.get("quarantine"), dict)
             if not source_id:
@@ -199,7 +236,7 @@ def audit_research_database(
                 ))
                 continue
 
-            if not canonical_text:
+            if canonical_text is not None and not canonical_text:
                 findings.append(_finding(
                     "research_text_empty", "error",
                     "研究文件 canonical_text 為空。",
@@ -264,7 +301,7 @@ def audit_research_database(
                 if raw_path is None or not raw_path.is_file():
                     source_replay_cache[source_id] = (False, "raw_missing_or_outside_root")
                 else:
-                    digest = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+                    digest = hash_cache.sha256(raw_path)
                     expected = str(source["content_hash"] or "").strip().lower()
                     ok = bool(expected and digest == expected)
                     source_replay_cache[source_id] = (ok, "" if ok else "hash_mismatch")
@@ -304,7 +341,9 @@ def audit_research_database(
                     details={"content_path": relative, "mime_type": str(source["mime_type"] or "")},
                 ))
 
-            replacement_count = canonical_text.count("\ufffd")
+            replacement_count = (
+                canonical_text.count(_REPLACEMENT_CHARACTER) if canonical_text else 0
+            )
             if replacement_count and replacement_count / max(1, len(canonical_text)) >= 0.01:
                 findings.append(_finding(
                     "research_text_encoding_suspect", "warning",
