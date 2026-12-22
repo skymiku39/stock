@@ -114,6 +114,50 @@ def test_discovery_rejects_future_release_before_model_input(monkeypatch):
         discovery.collect_official('4062 JP',fetch,'2026-10-16')
 
 
+# Cover-page excerpts from Infineon's own releases (infpr202608-125e, infpr2026-11.025e).
+IFX_Q3_COVER = ('Q3 FY 2026: Revenue €4.172 billion, Segment Result €797 million, Segment Result Margin '
+                '19.1 percent – Neubiberg, 5 August 2026 – Infineon Technologies AG today announced results '
+                'for the third quarter of the 2026 fiscal year, ended 30 June 2026.')
+IFX_Q4_COVER = ('– Q4 FY 2026: Revenue of €4.706 billion, Segment Result of €1.119 billion, Segment Result '
+                'Margin of 23.8 percent – FY 2026: Revenue of €16.353 billion, up 12 percent year on year '
+                'Neubiberg, 10 November 2026 – Infineon Technologies AG today announced its results for the '
+                'fourth quarter and fiscal year 2026, both of which ended on 30 September 2026.')
+
+
+def collect_ifx(monkeypatch, cover):
+    from bot import official_release_discovery as discovery, foreign_research_sources as foreign
+    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[None]))
+    monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:cover + ' ticker symbol: IFX Infineon')
+    table = json.dumps({'data':[{'rowData':[{'value':'Press Release <a href="/press/infpr202611-025e.pdf">pdf</a>'}]}]})
+    def fetch(url, source):
+        if source == 'foreign_official_issuer':
+            content = b'%PDF test'
+        elif 'dataApi' in url:
+            content = table
+        else:
+            content = b'<div data-component="generictable" data-api="/dataApi/table.json"></div>'
+        return SimpleNamespace(document_id=url, content_hash='hash', url=url), content
+    return discovery.collect_official('IFX GY', fetch, '2026-12-17')
+
+
+def test_ifx_quarter_and_fiscal_year_end_releases_are_both_recognized(monkeypatch):
+    q3 = collect_ifx(monkeypatch, IFX_Q3_COVER)['row']
+    assert q3['financial_excerpt'] == ('Q3 FY 2026: Revenue €4.172 billion, Segment Result €797 million, '
+                                       'Segment Result Margin 19.1 percent')
+    assert q3['period_excerpt'] == 'third quarter of the 2026 fiscal year, ended 30 June 2026'
+    q4_entry = collect_ifx(monkeypatch, IFX_Q4_COVER)
+    assert q4_entry['publication_date'] == '2026-11-10'
+    q4 = q4_entry['row']
+    assert q4['financial_excerpt'] == ('Q4 FY 2026: Revenue of €4.706 billion, Segment Result of €1.119 billion, '
+                                       'Segment Result Margin of 23.8 percent')
+    assert q4['period_excerpt'] == 'fourth quarter and fiscal year 2026, both of which ended on 30 September 2026'
+
+
+def test_unrecognized_release_text_raises_a_clear_error(monkeypatch):
+    with pytest.raises(ValueError, match='release text not recognized'):
+        collect_ifx(monkeypatch, 'Neubiberg, 10 November 2026 – Annual Report 2026')
+
+
 def test_forced_refresh_never_falls_back_to_previous_success(tmp_path, monkeypatch):
     import requests
     from bot import foreign_research_sources as foreign
