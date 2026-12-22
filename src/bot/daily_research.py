@@ -9,7 +9,7 @@ from bot.config import Settings
 from bot.daily_collection import collect_daily_inputs, write_daily_summary
 from bot.utils import now_tw
 from bot.verified_research_batch import write_json
-from bot.research_symbols import supported_ticker, unsupported_reason
+from bot.research_symbols import permanent_exclusion, supported_ticker, unsupported_reason
 
 
 def tracked_tickers(root, settings):
@@ -57,7 +57,18 @@ def _tally(state, tickers):
     results = state["results"]
     state["completed"] = sum(v.get("status") == "completed" for v in results.values())
     state["excluded"] = [t for t, v in results.items() if v.get("status") == "excluded"]
-    state["pending"] = [t for t in tickers if results.get(t, {}).get("status") != "completed"]
+    # 排除分兩種：重跑也不會變的（沒有來源、同公司重複代號）不算待完成；
+    # 其餘的排除（連線逾時、當天沒收集到、解析失敗）下一輪會再試，仍算待完成。
+    breakdown = {}
+    for t in state["excluded"]:
+        label = permanent_exclusion(results[t].get("reason"))
+        if label:
+            breakdown.setdefault(label, []).append(t)
+    state["excluded_breakdown"] = {label: len(items) for label, items in breakdown.items()}
+    state["excluded_permanent"] = sorted(t for items in breakdown.values() for t in items)
+    permanent = set(state["excluded_permanent"])
+    state["pending"] = [t for t in tickers if t not in permanent
+                        and results.get(t, {}).get("status") != "completed"]
     # 當天拒收已達上限、停到隔天的標的（仍算在 pending 裡，因為沒有產出；但不會再送模型）。
     state["rejected_capped"] = [t for t in tickers if results.get(t, {}).get("capped")
                                 and results[t].get("status") != "failed"]
@@ -218,7 +229,12 @@ def run_daily(root, collect_only=False):
             state["error"] += f"; retry after {retry.isoformat()}"
     _tally(state, tickers)
     state["llm_usage"] = _llm_usage(root, date)
-    state["complete"] = now_tw().date().isoformat() == date and bool(tickers) and not state["research_pending"] and state.get("collection_complete", False) and state.get("official_complete", False) and state["daily_inputs"].get("complete", False)
+    # 完成＝能做的都做完、資料收集齊全。「研究條件齊備」不列入：那是資料目標湊不湊得齊，
+    # 重跑不會改變，列進來會讓每天都停在部分完成（2026-12-14 有 154 檔做完但不齊備）。
+    state["complete"] = (now_tw().date().isoformat() == date and state["completed"] > 0
+                         and not state["pending"]
+                         and state.get("collection_complete", False) and state.get("official_complete", False)
+                         and state["daily_inputs"].get("complete", False))
     state["outcome"] = ("complete" if state["complete"] else "waiting_batch" if batch_waiting
                         else "blocked" if blocked else "partial")
     if batch_waiting:

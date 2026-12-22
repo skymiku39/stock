@@ -40,7 +40,8 @@ from bot.config import (
 from bot.events import SchedulerJobCompleted, SchedulerStarted
 from bot.events.protocols import EventPublisher
 from bot.events.wiring import publish_if_bus
-from bot.job_process import run_with_deadline
+from bot.job_process import create_child_process_job, run_with_deadline
+from bot.process_lock import ProcessLock
 from bot.runtime_state import read_json, code_identity, git_head, loaded_bot_modules
 from bot.utils import get_logger, now_tw
 
@@ -72,49 +73,11 @@ def _resolve_cmd(console_script: str, module: str, extra: List[str]) -> List[str
     return base + [module] + extra  # python -m <module>
 
 
-class _ProcessLock:
+class _ProcessLock(ProcessLock):
     """Hold a non-blocking OS file lock for this scheduler process lifetime."""
 
     def __init__(self, project_root: Path):
-        self.path = project_root / "data" / ".scheduler.lock"
-        self._handle = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+b")
-        try:
-            if self.path.stat().st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        self._handle = handle
-        return True
-
-    def release(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        try:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            handle.close()
+        super().__init__(project_root / "data" / ".scheduler.lock")
 
 
 @dataclass
@@ -178,6 +141,8 @@ class Scheduler:
         self.jobs: List[Job] = self._build_jobs()
         self._restore_job_state()
         self._monitor_runner = None  # 延遲建立，避免無謂 import
+        # run() 開始時建立；排程器結束（含被強制結束）時 OS 關閉 handle，工作子行程一併結束。
+        self._child_job = None
 
     def _env_mtime(self) -> float:
         try:
@@ -763,7 +728,7 @@ class Scheduler:
                 rc = run_with_deadline(
                     cmd, cwd=str(self.project_root), env=env,
                     stdout=fp, timeout=timeout,
-                    on_start=started,
+                    on_start=started, child_job=getattr(self, "_child_job", None),
                 )
                 fp.write(f"\n# ---\n# exit_code: {rc}\n")
                 job_state = "succeeded" if rc == 0 else "failed"
@@ -926,6 +891,9 @@ class Scheduler:
     def run(self, *, once: bool = False) -> int:
         self.runtime_identity = code_identity(self.project_root)
         self.logger.info("=== Scheduler 啟動 (once=%s, dry_run=%s) ===", once, self.dry_run)
+        if not self.dry_run and getattr(self, "_child_job", None) is None:
+            # 工作子行程放進 KILL_ON_JOB_CLOSE 的 job object（只限 Windows）；建立失敗只記警告。
+            self._child_job = create_child_process_job(self.logger)
         self._write_status("starting", run_once=once)
         publish_if_bus(
             self._publisher,

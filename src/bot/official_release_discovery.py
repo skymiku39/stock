@@ -56,6 +56,13 @@ def publication(text):
     raise ValueError('invalid publication date')
 
 
+def release_excerpt(pattern, text, flags=0):
+    match = re.search(pattern, text, flags)
+    if not match:
+        raise ValueError('release text not recognized')
+    return match.group()
+
+
 def collect_official(ticker, fetch, cutoff):
     # Imports here keep source replay usable without a discovery/network dependency.
     from bot.foreign_research_sources import official_text, OFFICIAL_IDENTITIES, OFFICIAL_ALIASES
@@ -115,17 +122,21 @@ def collect_official(ticker, fetch, cutoff):
         if page < 0:
             raise ValueError('earnings table not recognized')
         financial = official_text(raw, True, page)
-        period = re.search(r'Q[1-4] 20\d{2} Earnings Result', cover).group()
+        period = release_excerpt(r'Q[1-4] 20\d{2} Earnings Result', cover)
     elif ticker == 'IFX GY':
-        financial = re.search(r'Q[1-4] FY 20\d{2}: Revenue .*?Margin [\d.]+ percent', cover).group()
-        period = re.search(r'(?:first|second|third|fourth) quarter of the 20\d{2} fiscal year, ended \d+ \w+ 20\d{2}', cover).group()
+        # Q4 releases also close the fiscal year and word both excerpts differently:
+        # "Segment Result Margin of 23.8 percent" and "the fourth quarter and
+        # fiscal year 2026, both of which ended on 30 September 2026".
+        financial = release_excerpt(r'Q[1-4] FY 20\d{2}: Revenue .*?Margin (?:of )?[\d.]+ percent', cover)
+        period = release_excerpt(r'(?:first|second|third|fourth) quarter (?:of the 20\d{2} fiscal year, ended'
+                                 r'|and fiscal year 20\d{2}, both of which ended on) \d+ \w+ 20\d{2}', cover)
     else:
         start = 'Net sales' if ticker != '6981 JP' else 'Revenue Operating profit'
         financial = cover[cover.index(start):cover.index('Basic earnings', cover.index(start))].strip()
         patterns = {'4062 JP': r'FY 20\d{2} (?:1st|2nd|3rd|4th) quarter',
                     '6857 JP': r'Period ended \w+ \d+, 20\d{2}',
                     '6981 JP': r'(?:Three|Six|Nine|Twelve) Months Ended \w+ \d+, 20\d{2}'}
-        period = re.search(patterns[ticker], cover, re.I).group()
+        period = release_excerpt(patterns[ticker], cover, re.I)
     return {'format': 'official_excerpt', 'source_document_id': source.document_id,
             'sha256': source.content_hash, 'url': source.url, 'pdf': True, 'page': page,
             'identity_source_id': identity_source.document_id, 'identity_sha256': identity_source.content_hash,

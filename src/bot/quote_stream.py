@@ -28,7 +28,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from bot.runtime_state import FileLock, atomic_json, read_json
+from bot.process_lock import ProcessLock, busy_message
+from bot.runtime_state import atomic_json, read_json
 from bot.utils import configure_utf8_stdio, get_logger, now_tw
 
 MAX_SUBSCRIPTIONS = 200          # 永豐文件記載的訂閱上限（docs/quote-strategy.md）
@@ -512,9 +513,10 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
         raise ValueError("沒有要訂閱的代號")
     state_path = root / STATE_REL
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(root / LOCK_REL)
+    # 在登入券商之前拿鎖：重複登入、重複訂閱會吃連線數與 200 個訂閱額度。
+    lock = ProcessLock(root / LOCK_REL)
     if not lock.acquire():
-        raise StreamBusy("已經有一個串流行程在跑（data/quotes/stream.lock）")
+        raise StreamBusy(busy_message("串流行程", lock))
     started = now()
     until = until or dt.datetime.combine(started.date(), DEFAULT_UNTIL, tzinfo=started.tzinfo)
     compressed = compress_old(root, started.date())

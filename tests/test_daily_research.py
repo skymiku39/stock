@@ -120,10 +120,11 @@ def test_daily_successes_are_not_resubmitted_with_pending_symbols(tmp_path, monk
         write_json(out / "verified/verification-summary.json", {"results": {"2317": {"status": "completed"}}})
         return 0
     monkeypatch.setattr(verified_research_batch, "main", verified)
-    assert daily.run_daily(tmp_path) == 3
+    assert daily.run_daily(tmp_path) == 0
     result = json.loads((out / "status.json").read_text())
     assert result["completed"] == 2 and result["results"]["2330"]["reused"]
-    assert result["research_completed"] == 0 and not result["complete"]
+    # 研究條件不齊備另外列出，不擋「完成」（2026-12-17 起）
+    assert result["research_completed"] == 0 and result["complete"] and len(result["research_pending"]) == 2
 
 
 def test_missing_news_blocks_daily_completion_and_has_readable_summary(tmp_path, monkeypatch):
@@ -383,3 +384,40 @@ def test_capped_failures_are_listed_separately_from_capped_rejections(tmp_path, 
     state = json.loads((out / "status.json").read_text(encoding="utf-8"))
     assert state["failed_capped"] == []
     assert "已達上限" not in (out / "summary.txt").read_text(encoding="utf-8")
+
+
+def test_permanent_exclusions_do_not_keep_the_day_partial(tmp_path, monkeypatch):
+    """沒有財報來源、同公司重複代號重跑也不會變：不算待完成；抓不到資料的排除仍要重試。"""
+    from bot import verified_research_batch
+    from bot.research_symbols import permanent_exclusion, unsupported_reason
+    date = daily.now_tw().date().isoformat()
+    out = tmp_path / "data/daily_research" / date
+    tickers = ["2330", "8411 JP", "ABN NA", "IFX GY", "NVDA", "NVDA US"]
+    write_json(out / "status.json", {"collection_complete": True, "official_complete": True, "tickers": tickers})
+    monkeypatch.setattr(daily, "Settings", lambda **kw: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(daily, "tracked_tickers", lambda *a: tickers)
+    monkeypatch.setattr(daily, "collect_daily_inputs", lambda *a: {"complete": True})
+    done = {"status": "completed", "research_ready": False}      # 做完但研究條件不齊備：不擋完成
+    results = {"2330": done, "NVDA": done,
+               "NVDA US": {"status": "excluded", "reason": "same SEC issuer as NVDA; researched once"},
+               "8411 JP": {"status": "excluded", "reason": "official issuer release adapter not configured for 8411 JP"},
+               "IFX GY": {"status": "excluded", "reason": "HTTPSConnectionPool(host='x'): Max retries exceeded"}}
+
+    def verified(args):
+        write_json(out / "verified/verification-summary.json", {"results": results})
+        return 3
+
+    monkeypatch.setattr(verified_research_batch, "main", verified)
+    assert daily.run_daily(tmp_path) == 3
+    state = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert state["pending"] == ["IFX GY"] and not state["complete"] and len(state["excluded"]) == 4
+    assert state["excluded_permanent"] == ["8411 JP", "ABN NA", "NVDA US"]
+    assert state["excluded_breakdown"] == {"同公司重複代號": 1, "該公司沒有設定財報來源": 1, "該市場沒有財報來源": 1}
+    assert "不研究 3（" in (out / "summary.txt").read_text(encoding="utf-8")
+    results["IFX GY"] = dict(done)
+    assert daily.run_daily(tmp_path) == 0
+    state = json.loads((out / "status.json").read_text(encoding="utf-8"))
+    assert state["complete"] and state["pending"] == [] and state["research_completed"] == 0
+    assert state["outcome"] == "complete" and len(state["research_pending"]) == 6
+    assert permanent_exclusion(unsupported_reason("ABN NA")) and permanent_exclusion(unsupported_reason("??"))
+    assert permanent_exclusion("not collected today") is None and permanent_exclusion(None) is None

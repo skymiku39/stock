@@ -367,7 +367,7 @@ def test_full_audit_reports_each_stage_without_changing_the_report(tmp_path, cap
     assert len(lines) == 2 * len(started)
     assert all(l.startswith("[稽核] ") for l in lines)
     assert all(l.endswith(" 秒）") for l in lines if "：完成（" in l)  # 結束行帶耗時
-    assert any("integrity_check" in name for name in started)
+    assert any("quick_check" in name for name in started)
     assert any("raw hash" in name for name in started)
 
     def broken(line):
