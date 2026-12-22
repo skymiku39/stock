@@ -177,6 +177,14 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     - 額度：設定檔 181 檔加當時的盯盤名單共 182 檔 tick、18 檔五檔、沒有被擠掉的；剩 18 個額度給盤中加訂（`stream_requests.json`），超過時排在最後的加訂代號會被擠掉。研究名單大多只有 tick、沒有五檔。
     - 還沒驗證：180 檔的實際資料量（12-17 三檔 36 MB，其中 0050 的五檔占 29 MB；一般個股 tick 約 0.2 MB／天，但常大跌的股票成交較密，估計每天數十到數百 MB，隔天會壓成 gz）、訂閱 200 檔時的延遲與漏接。12-17 當天 C 槽只剩 34 GB（97% 已用），生效後第一天要看 `data/ticks/<日期>/` 的大小。
     - 生效條件：合併到排程器執行的那個工作目錄之後，下一次串流啟動（或盤中 60 秒內重讀名單）生效。
+- **2026-12-16 研究輸入第二次瘦身（分支 `perf/research-input-trim`；`verified_research_batch.model_view`、`verified_research_audit.verify_saved`）**：
+  - 起因：Claude Opus 研究每天約 56 次呼叫、376 萬字輸入，持續計費。量 12-15 的組成：`analysis.comparisons` 32.5%，其中月營收的月增、年增比較 2,000 筆；SEC 列的 `accn`、`CIK`、`taxonomy`、`issuer` 合計約 8%。
+  - 改了什麼（只改送進模型的內容；`inputs.json` 的完整 item、驗證、稽核都不變）：(1) 月營收比較在來源 row 已有交易所公布的同一個百分比欄（`營業收入-上月比較增減(%)`、`營業收入-去年同月增減(%)`）時不送；12-15 的 1,000 筆月營收 row 全都有這兩欄。(2) SEC 列去掉 `accn`、`CIK`、`taxonomy`；同一檔的 `issuer` 都相同時只在 item 上放一次。(3) `analysis` 去掉 `version`、`input_fingerprint`；`change_pct` 取兩位。`frame`、`form`、`fy`、`fp` 保留。
+  - 為什麼可以拿掉：模型要逐字引用的是 row 裡的值，月增年增的百分比 row 本來就有；拿掉的 SEC 欄位是申報編號與分類代號，對摘要沒有用。提示詞沒改（v1.6）。
+  - 稽核：舊收據是用舊版送出內容存的，`verify_saved` 改成新舊兩版（`MODEL_VIEWS`）任一對得上就算，舊紀錄的稽核不會因此失敗。
+  - 效果（用 12-14、12-15 呼叫記錄裡的實際輸入重算）：376 萬 → 286 萬字，兩天都是 −24%。
+  - 還沒驗證：上線後模型的摘要品質與驗證拒收率有沒有變；上線後用 `scripts/check_llm_calls.py` 與每日的拒收數字比較。合併要開 PR，待使用者確認。
+  - 同日其他：刪除 20 個 `worktree-agent-*` 本地分支（都已在 origin/master，遠端沒有）；兩個修正分支 #97、#98 的全套測試在合併前另外跑過（2,526、2,527 passed，只有借 venv 造成的 `test_test_cli.py` 3 個）；v1.6 禁止 code fence 在 12-14～12-16 的 125 筆呼叫都沒有 fence。
 - **2026-12-16 合併 #96、查 FinMind 不一致（使用者要求「做一切能完成的工作」）**：
   - 測試：整合分支全套 2,525 passed、3 failed；失敗的三個都在 `tests/test_test_cli.py`（`Failed to spawn: stock-test`），原因是在沒有自己 venv 的 worktree 借主目錄的 venv 跑；同樣三個測試在主目錄用標準指令 20 passed，兩邊的檔案相同。之後 PR #96 以合併 commit 合併，#95 自動關閉。
   - 清理：體檢的 19 個分支（`audit/*`、`fix/*`、`feat/*`、`integration/audit-2026-12-10`）的 worktree、本地與遠端分支都刪了。`feat/89-revenue-growth-rule` 的 worktree 沒刪：裡面有未追蹤的 `work/revenue-rule/`，五個檔案已複製到主目錄的 `work/revenue-rule/`（內容相同），刪 worktree 要 `--force`，待使用者同意。另有 20 個 `worktree-agent-*` 本地分支（沒有 worktree、內容都在 master），不是這次的分支，沒動。
@@ -206,7 +214,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 決策：送進模型的每筆 source 只留 `evidence_id` 與 `row`；完整記錄仍存在 `inputs.json`，驗證用的也是完整版。同一 SEC 代號只研究第一個，其餘標記為排除（`duplicate_of`）。為什麼：模型只需要從 `row` 逐字抄值，包裝欄位對摘要沒有用；驗證依 `evidence_id` 比對，不需要包裝欄位。
   - 稽核：`verify_saved` 原本要求送出的快照包含完整 item，改為比對 `model_view([item])`，否則稽核會失敗。
   - 效果（用 12/11 兩筆真實輸入量測）：小檔 5.8 萬 → 4.2 萬字（-27%），大檔 24.9 萬 → 10.0 萬字（-60%）；去重另外省掉重複代號的整檔呼叫。
-  - 還沒做：`row` 內仍有 `accn`、`CIK`、`taxonomy`、`frame` 等欄位，以及約 4 萬字的 `analysis` 區塊，未動。
+  - 還沒做：`row` 內仍有 `accn`、`CIK`、`taxonomy`、`frame` 等欄位，以及約 4 萬字的 `analysis` 區塊，未動。（12-16 已在 `perf/research-input-trim` 處理，見上方）
   - 測試：全套 2241 通過（`uv run --offline --no-sync pytest -q`）。
 - **2026-12-10 全專案體檢（整合分支 `integration/audit-2026-12-10`；七個部位各自的分支是 `audit/*`）**：把七個已完成的分支（#84、#85、#86、#88、#92、#93、#94）合成 `integration/2026-12-10` 當基準，七個部位分頭檢查與修正後再合起來驗證。全套測試從 2,239 增加到約 2,380。沒有送出通知、沒有登入券商、沒有寫入正式 `data/`；模型只做過不計費的健康檢查。
   - **資料收集**：`database is locked` 的原因是整批寫入（`fundamentals_research_batch`、`financial_history`）一筆接一筆、餓死其他行程，不是逾時太短；改成每 2 秒讓出 0.25 秒，用暫存資料庫實驗證實有效。其他連續寫入的批次仍可能發生，根本解法是放進 `StockDB.transaction`（12-15 已併入，見本段最後）。`history_fetch` 寫入失敗曾被記成成功（8099 的 2026-11 日 K 因此是 0 根，待補）。RSS 被拒與 cnyes 逾時改成一行警告、cnyes 重試一次；新鮮度會列出長期被拒的 RSS 來源。

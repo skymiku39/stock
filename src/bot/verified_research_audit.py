@@ -38,7 +38,7 @@ def exclusive_run(root):
 
 def verify_saved(root, report, item):
     from bot.foreign_research_sources import read_source
-    from bot.verified_research_batch import model_view, revalidate, validate_report
+    from bot.verified_research_batch import MODEL_VIEWS, revalidate, validate_report
     if report.get('input') != item or report.get('conclusions_verified') is not False:
         raise ValueError('saved report input or conclusion status mismatch')
     validate_report(report, item)
@@ -56,7 +56,9 @@ def verify_saved(root, report, item):
             if meta.get('row_sha256') and meta['row_sha256'] != hashlib.sha256(encoded.encode('utf-8')).hexdigest():
                 raise ValueError('full evidence row hash mismatch')
         source, raw = read_source(root, registry.db, report['input_receipt'])
-        if source.source != 'verified_research_input' or model_view([item])[0] not in json.loads(json.loads(raw)['inputs_json']):
+        sent = json.loads(json.loads(raw)['inputs_json'])
+        # 收據可能是較早版本的送出格式（見 MODEL_VIEWS），任一版本對得上就算
+        if source.source != 'verified_research_input' or not any(view([item])[0] in sent for view in MODEL_VIEWS):
             raise ValueError('model input receipt mismatch')
         runs = registry.db.conn.execute(
             "SELECT run_id FROM llm_runs WHERE status='ok' AND json_extract(metadata_json,'$.input_source_document_id')=?",
