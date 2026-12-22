@@ -419,6 +419,28 @@ def test_rejections_across_changing_inputs_stop_at_the_ticker_limit(tmp_path, mo
     assert batch.rejected_total(batch.load_rejected_counts(out, batch.now_tw().date().isoformat()), '2330') == 0
 
 
+def test_row_whose_2000th_character_is_a_space_still_verifies(tmp_path, monkeypatch):
+    # 存檔的摘錄截到 2,000 字後會去掉結尾空白；驗證端沒去空白時，這種列永遠對不上。
+    # 0050 的持股明細 2026-12-19、12-21 就是這樣，12-21 被拒收 42 次。
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    padded = {'zz_note': 'x' * 1984, '公司代號': '2330', '營收': '100', '資料年月': '11509'}
+    encoded = json.dumps(padded, ensure_ascii=False, sort_keys=True)
+    assert len(encoded) > 2000 and encoded[1999] == ' ' and encoded[1998] != ' '
+    with SourceRegistry(tmp_path) as registry:
+        registry.capture_document('monthly_revenue_上市', json.dumps([
+            padded, {'公司代號': '1101', '營收': '100', '資料年月': '11509'},
+            {'公司代號': '2454', '營收': '100', '資料年月': '11509'}]),
+            source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    main(args)
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['status'] == 'completed', results['2330']
+    assert len(calls) == 1 and not (out / 'rejected-output-counts.json').exists()
+    with SourceRegistry(tmp_path) as registry:
+        lengths = [r[0] for r in registry.db.conn.execute(
+            "SELECT length(excerpt) FROM evidence_items WHERE excerpt LIKE '%zz_note%'")]
+    assert lengths == [1999]                                 # 存檔確實少一個字
+
+
 def test_one_rejection_below_the_limit_keeps_the_existing_retry(tmp_path, monkeypatch):
     calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2454' and n == 1)
     assert main(args) == 3                                  # 第二次通過：報告齊全（研究條件不足所以是 3）

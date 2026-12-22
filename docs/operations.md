@@ -234,7 +234,8 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   日誌是 `Skip <代號>: output rejected N times today across inputs ...`。
   為什麼：0050 的輸入每一輪都不同，上面的上限數不到——2026-12-21 它被拒收 42 次
   （都是 `stored evidence does not match the original model input`），當天 96 次模型呼叫裡 40 次是它重送。
-  這只是止住費用；0050 為什麼會整天對不上還沒查出來（12-19、12-21 發生，12-20、12-22 沒有）。
+  根因同一天也修了：存檔的證據摘錄截到 2,000 字後會去掉結尾空白，驗證端沒有，
+  持股明細第 2,000 個字剛好是空白的那幾天（12-19、12-21）就整天對不上。總上限留著當保險。
 - 次數記在輸出目錄的 `rejected-output-counts.json`（每日研究是
   `data\daily_research\<日期>\verified\rejected-output-counts.json`），鍵是日期＋標的＋輸入指紋。
   檔案損毀時當成 0 次並在工作日誌印 `WARNING ... rejected-output counts restart from 0`。
