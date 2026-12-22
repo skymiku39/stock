@@ -539,6 +539,44 @@ def test_failed_batches_stop_for_the_day_after_the_limit(tmp_path, monkeypatch, 
     assert main(args) == 2 and len(calls) == 5
 
 
+def test_local_database_lock_before_the_model_call_is_not_a_counted_failure(tmp_path, monkeypatch, capsys):
+    # 2026-12-23 01:17：別的工作握著寫入鎖，兩批在送模型前就 database is locked。
+    # 這不花模型費用，也不是輸入的問題；計入上限的話一天鎖三次就整天不研究。
+    import sqlite3
+    from bot import verified_research_batch as batch
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    real = batch.revalidate
+    monkeypatch.setattr(batch, 'revalidate',
+                        lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked')))
+    for _ in range(batch.FAILED_OUTPUT_DAILY_LIMIT):
+        assert main(args) == 2                               # 可重試的失敗
+    assert calls == []
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert all(r['status'] == 'failed' and r['local_busy'] and not r.get('capped') for r in results.values())
+    assert not (out / batch.REJECTED_COUNTS_FILE).exists()   # 沒有記任何次數
+    assert 'local database busy before the model call' in capsys.readouterr().out
+    monkeypatch.setattr(batch, 'revalidate', real)           # 鎖放開後照常研究
+    main(args)
+    assert calls == [['1101', '2330', '2454']]
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'completed'}
+
+
+def test_lock_after_the_model_call_still_counts(tmp_path, monkeypatch):
+    # 已經送出模型之後才出錯：錢花了，照舊計入上限。
+    import sqlite3
+    from bot import llm_analyzer, verified_research_batch as batch
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+
+    def generate(prompt, **kwargs):
+        calls.append('called')
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    assert main(args + ['--max-attempts', '1']) == 2
+    saved = json.loads((out / batch.REJECTED_COUNTS_FILE).read_text(encoding='utf-8'))
+    assert [e['failed_count'] for v in saved['counts'].values() for e in v.values()] == [1, 1, 1]
+
+
 def test_blocked_model_does_not_count_towards_the_failure_limit(tmp_path, monkeypatch):
     from bot import verified_research_batch as batch
     for kind, error in (('quota', 'rate limit: slow down'), ('billing', 'billing: HTTP 400: credit balance'),

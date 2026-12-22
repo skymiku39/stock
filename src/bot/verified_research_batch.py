@@ -68,6 +68,12 @@ def rejected_entry(counts, ticker, fingerprint):
     return counts.get(ticker, {}).get(fingerprint, {'count': 0})
 
 
+def local_database_busy(exc):
+    """本機 SQLite 被別的行程鎖住（等了 busy timeout 還拿不到）。"""
+    import sqlite3
+    return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ('locked', 'busy'))
+
+
 def rejected_total(counts, ticker):
     """這一檔當天各份輸入被拒收的次數合計。"""
     return sum(entry.get('count', 0) for entry in counts.get(ticker, {}).values())
@@ -1138,6 +1144,7 @@ def _main(argv=None):
     for offset in range(0, len(todo), args.batch_size):
         batch = todo[offset:offset + args.batch_size]
         batch_id = str(offset // args.batch_size + 1).zfill(3)
+        reached_model = False
         try:
             revalidate(root, batch)
             variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
@@ -1145,6 +1152,7 @@ def _main(argv=None):
                 receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
                     source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
             evidence_ids = [s['evidence_id'] for item in batch for s in item['sources']]
+            reached_model = True
             raw, info = gemini_call('verified_research_batch', client=client, root=root,
                 metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
                     'input_source_document_id': receipt.document_id}, **variables)
@@ -1154,7 +1162,15 @@ def _main(argv=None):
                 break
             accept_reply(batch, receipt.document_id, raw, info)
         except Exception as exc:
-            fail_batch(batch, exc)
+            if not reached_model and local_database_busy(exc):
+                # 還沒送模型就被本機資料庫的寫入鎖擋下（別的工作正在寫）：沒有花費、也不是這份輸入的問題，
+                # 不計入每日失敗上限——否則一天被鎖三次，這一批就整天不再研究。照樣標成 failed，讓這一輪回 2 重試。
+                for item in batch:
+                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc), 'local_busy': True}
+                print(f"Batch {batch_id}: local database busy before the model call ({exc}); "
+                      'not counted towards the daily failure limit', flush=True)
+            else:
+                fail_batch(batch, exc)
         report_progress(batch, batch_id)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
