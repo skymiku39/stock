@@ -18,6 +18,9 @@ def test_discovery_ranks_releases_and_rejects_other_hosts():
         'https://www.ibiden.com/ir/items/tannshinn2025Q3.pdf']
     assert publication('July. 30. 2026 Q2 Results')[1].isoformat() == '2026-07-30'
     assert publication('Neubiberg, 5 August 2026')[1].isoformat() == '2026-08-05'
+    # 三星電機 2026Q3 封面的月份是縮寫；同一段文字有完整月份時仍以完整月份為準。
+    assert publication('Oct. 28. 2026 Q3 2026 Earnings Result SEMCO') == ('Oct. 28. 2026', publication('October 28, 2026')[1])
+    assert publication('Sep 30 2026 results, published November 13, 2026')[1].isoformat() == '2026-11-13'
     with pytest.raises(ValueError):
         publication('unknown date')
 

@@ -27,6 +27,10 @@ _PERMANENT_EXCLUSIONS = (
     ('official source adapter not configured', '該市場沒有財報來源'),
     ('official issuer release adapter not configured', '該公司沒有設定財報來源'),
     ('unrecognized ticker identity', '代號無法辨識'),
+    # 以下兩種都是名錄與申報資料抓到之後才判定的（抓不到時是別的錯誤訊息），當天重跑結果相同：
+    # ETF 之類不在美國證管會公司名錄裡的代號（REM US），以及剛掛牌、還沒有任何財報數字的公司（ANT）。
+    ('missing or ambiguous directory identity', '美國證管會名錄沒有這個代號'),
+    ('no accounting facts or supported financial release', '該公司還沒有可用的財報'),
 )
 
 

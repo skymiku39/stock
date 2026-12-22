@@ -421,3 +421,9 @@ def test_permanent_exclusions_do_not_keep_the_day_partial(tmp_path, monkeypatch)
     assert state["outcome"] == "complete" and len(state["research_pending"]) == 6
     assert permanent_exclusion(unsupported_reason("ABN NA")) and permanent_exclusion(unsupported_reason("??"))
     assert permanent_exclusion("not collected today") is None and permanent_exclusion(None) is None
+    # 2026-12-22 每天留在待完成的 REM US（ETF）與 ANT（還沒有財報）也算不研究；解析失敗仍算待完成。
+    assert permanent_exclusion("missing or ambiguous directory identity") == "美國證管會名錄沒有這個代號"
+    assert permanent_exclusion(
+        "no accounting facts or supported financial release with exact filing links") == "該公司還沒有可用的財報"
+    assert permanent_exclusion("publication date not recognized") is None
+    assert permanent_exclusion("SEC ticker directory unavailable") is None

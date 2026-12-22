@@ -19,7 +19,9 @@ INDEXES = {
     '8306 JT': ('https://www.mufg.jp/english/ir/index.html', r'summary(\d{2})(\d{2})_en\.pdf'),
     '8309 JP': ('https://www.smtg.jp/english/investors/report/fs', r'E(\d{2})(\d{2})_01\.pdf'),
     '6787 JP': ('https://www.meiko-elec.com/english/ir/library/presentations.html', r'/statements/(20\d{2})/Q([1-4])\.pdf'),
-    '8750 JP': ('https://www.daiichilife-group.com/en/investor/library/download/', r'/earning/pdf/(20\d{2})/(?:20\d{2}_quarter_00([1-3])|index_005)\.pdf'),
+    # 檔名每年不同（2025 年度的半年報是 index_005.pdf，2026 年度是 2026_hanki_001.pdf，同名的
+    # index_005.pdf 變成補充資料），所以只認連結文字，期別用同年度在頁面上的順序。
+    '8750 JP': ('https://www.daiichilife-group.com/en/investor/library/download/', r'/earning/pdf/(20\d{2})/()[^/]+\.pdf'),
     '8766 JP': ('https://www.tokiomarinehd.com/en/ir/download/', r'/presentation/(20\d{2})/[^/]+/([1-4])Q_FY\d{4}_Summary_Report_e\.pdf'),
 }
 
@@ -30,12 +32,17 @@ def release_links(html, base, ticker):
     for a in BeautifulSoup(html, 'html.parser').select('a[href]'):
         if ticker == '7167 JP' and not a.get_text(' ', strip=True).startswith('Financial Results for'):
             continue
+        if ticker == '8750 JP' and not a.get_text(' ', strip=True).startswith('Consolidated Financial Results'):
+            continue
         url = urljoin(base, a['href'])
         match = re.search(pattern, url, re.I)
         if match and urlparse(url).hostname == urlparse(INDEXES[ticker][0]).hostname:
             year, period = match.groups()
             if ticker == '009150 KS':
                 year, period = period, year
+            if ticker == '8750 JP' and url not in found:
+                # 頁面上同一年度由舊到新排列：第幾份就是第幾期。
+                period = str(sum(1 for y, _ in found.values() if y == int(year)) + 1)
             found.setdefault(url, (int(year) + (2000 if len(year) == 2 else 0), int(period or 4)))
     return sorted(found, key=lambda url: found[url], reverse=True)
 
@@ -44,11 +51,17 @@ def publication(text):
     months = 'January February March April May June July August September October November December'.split()
     pattern = r'\b(?:' + '|'.join(months) + r')[.,]?\s+\d{1,2}[,.]?\s+20\d{2}\b|\b\d{1,2}\s+(?:' + '|'.join(months) + r')\s+20\d{2}\b'
     match = re.search(pattern, text)
+    formats = ('%B %d %Y', '%d %B %Y')
+    if not match:
+        # 完整月份名找不到才認縮寫（三星電機封面寫「Oct. 28. 2026」），既有來源的比對結果不變。
+        short = 'Jan Feb Mar Apr Jun Jul Aug Sep Oct Nov Dec'.split()
+        match = re.search(r'\b(?:' + '|'.join(short) + r')\.?\s+\d{1,2}[,.]?\s+20\d{2}\b', text)
+        formats = ('%b %d %Y',)
     if not match:
         raise ValueError('publication date not recognized')
     original = match.group()
     clean = original.replace('.', '').replace(',', '')
-    for fmt in ('%B %d %Y', '%d %B %Y'):
+    for fmt in formats:
         try:
             return original, datetime.strptime(clean, fmt).date()
         except ValueError:

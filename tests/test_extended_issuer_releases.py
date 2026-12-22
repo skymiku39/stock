@@ -38,3 +38,23 @@ def test_index_refresh_follows_only_explicit_same_origin_metadata():
     assert index_refresh_url('<script>location.href="/hidden"</script>', base) is None
     with pytest.raises(ValueError, match='origin'):
         index_refresh_url('<meta http-equiv="refresh" content="0;URL=https://other.invalid/report">', base)
+
+
+def test_daiichi_links_follow_link_text_and_page_order_not_file_names():
+    # 2026 年度的半年報是 2026_hanki_001.pdf，同年度的 index_005.pdf 是補充資料（2025 年度它才是半年報）。
+    base = 'https://www.daiichilife-group.com/en/investor/library/download/'
+    html = """
+    <a href="/en/investor/library/earning/pdf/2026/2026_quarter_001.pdf">Consolidated Financial Results [PDF:286KB]</a>
+    <a href="/en/investor/library/earning/pdf/2026/2026_hanki_001.pdf">Consolidated Financial Results [PDF:244KB]</a>
+    <a href="/en/investor/library/earning/pdf/2026/index_005.pdf">Material [PDF:209KB]</a>
+    <a href="/en/investor/library/earning/pdf/2025/2025_quarter_001.pdf">Consolidated Financial Results [PDF:311KB]</a>
+    <a href="/en/investor/library/earning/pdf/2025/index_005.pdf">Consolidated Financial Results [PDF:233KB]</a>
+    <a href="/en/investor/library/earning/pdf/2025/index_011.pdf">Consolidated Financial Results [PDF:295KB]</a>
+    <a href="/en/investor/library/earning/pdf/2025/2025_001.pdf">Consolidated Financial Results [PDF:444KB]</a>
+    <a href="https://example.com/en/investor/library/earning/pdf/2027/x.pdf">Consolidated Financial Results</a>
+    """
+    root = 'https://www.daiichilife-group.com/en/investor/library/earning/pdf/'
+    assert release_links(html, base, '8750 JP') == [
+        root + '2026/2026_hanki_001.pdf', root + '2026/2026_quarter_001.pdf',
+        root + '2025/2025_001.pdf', root + '2025/index_011.pdf',
+        root + '2025/index_005.pdf', root + '2025/2025_quarter_001.pdf']
