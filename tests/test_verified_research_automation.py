@@ -21,6 +21,11 @@ def test_discovery_ranks_releases_and_rejects_other_hosts():
     # 三星電機 2026Q3 封面的月份是縮寫；同一段文字有完整月份時仍以完整月份為準。
     assert publication('Oct. 28. 2026 Q3 2026 Earnings Result SEMCO') == ('Oct. 28. 2026', publication('October 28, 2026')[1])
     assert publication('Sep 30 2026 results, published November 13, 2026')[1].isoformat() == '2026-11-13'
+    # Recruit 網頁版把日期的兩位數拆開；要認得它，不能跳到後面的期末日。
+    split = publication('Tokyo, November 1 1, 2026 - results for the six months ended September 30, 2026')
+    assert split == ('November 1 1, 2026', publication('November 11, 2026')[1])
+    assert publication('April 1, 2026 to September 30, 2026')[1].isoformat() == '2026-04-01'
+    assert publication('July 3, 2026')[1].isoformat() == '2026-07-03'
     with pytest.raises(ValueError):
         publication('unknown date')
 
@@ -108,13 +113,34 @@ def test_help_does_not_need_lock_and_busy_run_returns_distinct_status(tmp_path):
 
 def test_discovery_rejects_future_release_before_model_input(monkeypatch):
     from bot import official_release_discovery as discovery, foreign_research_sources as foreign
-    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[None]))
+    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:'August 4, 2050')]))
     monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:'August 4, 2050')
     def fetch(url, source):
         content=b'<a href="/ir/items/tannshinn2050Q1.pdf">new</a>' if source=='foreign_official_index' else b'%PDF test'
         return SimpleNamespace(document_id='fixture'),content
     with pytest.raises(ValueError,match='future'):
         discovery.collect_official('4062 JP',fetch,'2026-10-16')
+
+
+def test_publication_date_is_the_standalone_cover_line_not_the_period_end(monkeypatch):
+    # 愛德萬 FY2026 2Q 封面（E_FR_FY2026_2Q.pdf）：期末日排在發布日前面，原本把 9/30 當成發布日。
+    from bot import official_release_discovery as discovery, foreign_research_sources as foreign
+    lines = ['FY2026 Second Quarter (Semi-Annual) Consolidated Financial Results',
+             '(Period ended September 30, 2026)', 'October 28, 2026', 'Company Name : Advantest Corporation',
+             'Stock Code Number : 6857', 'Net sales 100 Basic earnings per share 1']
+    monkeypatch.setattr(discovery, 'PdfReader',
+                        lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:'\n'.join(lines))]))
+    monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:' '.join(lines))
+    monkeypatch.setitem(foreign.OFFICIAL_IDENTITIES, '6857 JP', ('www.advantest.com', '6857', 'Advantest Corporation'))
+    def fetch(url, source):
+        content = (b'<a href="/document/E_FR_FY2026_2Q.pdf">2Q</a>' if source == 'foreign_official_index'
+                   else b'%PDF test')
+        return SimpleNamespace(document_id=url, content_hash='hash', url=url), content
+    try:
+        entry = discovery.collect_official('6857 JP', fetch, '2026-12-23')
+    except ValueError as exc:                       # 期別等後段欄位不是這個測試要驗的
+        pytest.fail(f'unexpected: {exc}')
+    assert entry['publication_date'] == '2026-10-28' and entry['row']['publication_excerpt'] == 'October 28, 2026'
 
 
 # Cover-page excerpts from Infineon's own releases (infpr202608-125e, infpr2026-11.025e).
@@ -129,7 +155,7 @@ IFX_Q4_COVER = ('– Q4 FY 2026: Revenue of €4.706 billion, Segment Result of 
 
 def collect_ifx(monkeypatch, cover):
     from bot import official_release_discovery as discovery, foreign_research_sources as foreign
-    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[None]))
+    monkeypatch.setattr(discovery, 'PdfReader', lambda raw:SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda:cover)]))
     monkeypatch.setattr(foreign, 'official_text', lambda *a,**kw:cover + ' ticker symbol: IFX Infineon')
     table = json.dumps({'data':[{'rowData':[{'value':'Press Release <a href="/press/infpr202611-025e.pdf">pdf</a>'}]}]})
     def fetch(url, source):

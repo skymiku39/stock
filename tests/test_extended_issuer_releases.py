@@ -58,3 +58,17 @@ def test_daiichi_links_follow_link_text_and_page_order_not_file_names():
         root + '2026/2026_hanki_001.pdf', root + '2026/2026_quarter_001.pdf',
         root + '2025/2025_001.pdf', root + '2025/index_011.pdf',
         root + '2025/index_005.pdf', root + '2025/2025_quarter_001.pdf']
+
+
+def test_recruit_links_accept_the_html_file_form():
+    base = 'https://recruit-holdings.com/en/ir/financials/'
+    html = """
+    <a href="https://file.recruit-holdings.com/files/en/Recruit_202703Q2_earnings_en.pdf">PDF</a>
+    <a href="/en/ir/library/upload/Recruit_202703Q2_earnings_en.html">HTML</a>
+    <a href="/en/ir/library/upload/Recruit_202703Q1_earnings_en.html">HTML</a>
+    <a href="/en/ir/library/upload/recruit_202603Q4_earnings_en/">old form</a>
+    """
+    root = 'https://recruit-holdings.com/en/ir/library/upload/'
+    assert release_links(html, base, '6098 JP') == [
+        root + 'Recruit_202703Q2_earnings_en.html', root + 'Recruit_202703Q1_earnings_en.html',
+        root + 'recruit_202603Q4_earnings_en/']
