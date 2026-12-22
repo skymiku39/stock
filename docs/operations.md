@@ -267,6 +267,8 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   （`database is locked`，結果標 `failed`、`local_busy: true`，日誌
   `Batch NNN: local database busy before the model call ...`）。後者沒有花費，照結束碼 `2` 重試；
   2026-12-23 01:17 就有兩批這樣失敗。已經送出模型之後才出錯的仍然計入。
+  要查是誰握著鎖：在同一時間各工作的日誌找 `write transaction held the database for`
+  （`StockDB.transaction` 握超過 15 秒就會記，含行程編號與呼叫端）。
 - **模型被擋（`blocked`：服務不可用、限流、餘額或帳單問題、熔斷）不計入**，那不是這份輸入的問題；
   沒設定模型（`model unavailable`）也不計入。
 

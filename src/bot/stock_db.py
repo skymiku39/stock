@@ -78,6 +78,10 @@ def _db_path_lock(path: Path) -> threading.RLock:
 _DB_WRITE_PACERS: Dict[str, WriterPacer] = {}
 
 
+# 最外層寫入交易超過這個秒數就記一行警告。busy_timeout 是 30 秒，握到一半就值得知道。
+SLOW_WRITE_LOCK_SECONDS = 15.0
+
+
 def _db_write_pacer(path: Path) -> WriterPacer:
     key = str(path.resolve()).casefold()
     with _DB_PATH_LOCKS_GUARD:
@@ -1812,12 +1816,34 @@ class StockDB:
                     except sqlite3.Error:
                         pass
                     if not savepoint:
+                        self._warn_slow_write(pacer.now() - started)
                         pacer.record(started)  # the lock was held; count it, but never sleep on the error path
                 raise
             if not savepoint:
+                self._warn_slow_write(pacer.now() - started)
                 should_rest = pacer.record(started)
         if should_rest:
             pacer.rest()
+
+    def _warn_slow_write(self, held: float) -> None:
+        """最外層交易握著寫入鎖太久時，在這個行程的日誌留下是誰、握了多久。
+
+        其他行程等 busy_timeout（30 秒）拿不到鎖就會 ``database is locked``，而被擋的一方
+        看不到是誰握著（2026-12-23 01:17 研究連續兩批這樣失敗，事後查不出握鎖的是誰）。
+        只記錄，不改變交易行為；記錄失敗也不能讓已提交的交易變成例外。
+        """
+        if held < SLOW_WRITE_LOCK_SECONDS:
+            return
+        try:
+            import traceback
+            own = (os.path.basename(__file__), "contextlib.py")
+            callers = [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
+                       for f in traceback.extract_stack()
+                       if os.path.basename(f.filename) not in own]
+            self._log.warning("write transaction held the database for %.1fs (pid %d): %s",
+                              held, os.getpid(), " > ".join(callers[-4:]) or "unknown caller")
+        except Exception:
+            pass
 
     def close(self) -> None:
         c = getattr(self._local, "conn", None)
