@@ -27,6 +27,11 @@ def write_json(path, value):
 # 一輪內的立即重試（--max-attempts）也算次數；資料更新（指紋改變）或換日後重新計數。
 REJECTED_OUTPUT_DAILY_LIMIT = 2
 REJECTED_COUNTS_FILE = 'rejected-output-counts.json'
+# 同一檔當天不分輸入指紋的拒收總上限。為什麼另外要有這個：0050 的輸入每一輪都不同（指紋一直變），
+# 上面那個「同一份輸入」的上限永遠數不到 2——2026-12-21 它被拒收 42 次（每次都是
+# stored evidence does not match the original model input），當天 96 次模型呼叫裡 40 次是它重送。
+# 4 次＝容許資料更新兩次、每次立即重試一次。
+TICKER_REJECTED_DAILY_LIMIT = 4
 # 同一份輸入當天「失敗」（整批被模型拒答、輸出在 max_tokens 截斷、執行例外）滿這個次數後，同樣停到隔天。
 # 整批失敗時該批每一檔各計一次。模型被擋（blocked：服務不可用、限流、熔斷）不計入——那不是這份輸入的問題。
 # 次數記在同一個計數檔、同一筆紀錄的 failed_count 欄位（舊檔沒有這個欄位，當成 0）。
@@ -61,6 +66,20 @@ def load_rejected_counts(out, today):
 
 def rejected_entry(counts, ticker, fingerprint):
     return counts.get(ticker, {}).get(fingerprint, {'count': 0})
+
+
+def rejected_total(counts, ticker):
+    """這一檔當天各份輸入被拒收的次數合計。"""
+    return sum(entry.get('count', 0) for entry in counts.get(ticker, {}).values())
+
+
+def capped_ticker_result(counts, ticker):
+    """不分輸入、當天拒收總次數已達上限的結果；欄位與 capped_result 相同。"""
+    entries = sorted(counts.get(ticker, {}).values(), key=lambda e: str(e.get('last_rejected_at') or ''))
+    reason = str(entries[-1].get('last_reason') or 'rejected output') if entries else 'rejected output'
+    total = rejected_total(counts, ticker)
+    return {'status': 'rejected_output', 'capped': True, 'rejected_today': total,
+            'reason': f"{reason}；當天不同輸入合計已拒收 {total} 次，停到隔天"}
 
 
 def record_rejection(out, today, counts, ticker, fingerprint, reason):
@@ -986,7 +1005,12 @@ def _main(argv=None):
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 entry = rejected_entry(rejected_counts, ticker, item['analysis']['input_fingerprint'])
-                if entry['count'] >= REJECTED_OUTPUT_DAILY_LIMIT:
+                if rejected_total(rejected_counts, ticker) >= TICKER_REJECTED_DAILY_LIMIT:
+                    state['results'][ticker] = capped_ticker_result(rejected_counts, ticker)
+                    print(f"Skip {ticker}: output rejected {rejected_total(rejected_counts, ticker)} times today "
+                          f"across inputs (limit {TICKER_REJECTED_DAILY_LIMIT}); no model call until tomorrow",
+                          flush=True)
+                elif entry['count'] >= REJECTED_OUTPUT_DAILY_LIMIT:
                     state['results'][ticker] = capped_result(entry)
                     print(f"Skip {ticker}: output rejected {entry['count']} times today for the same input "
                           f"(limit {REJECTED_OUTPUT_DAILY_LIMIT}); no model call until tomorrow or new data",
@@ -1050,7 +1074,12 @@ def _main(argv=None):
             except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
                 fingerprint = item['analysis']['input_fingerprint']
                 count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
-                if count >= REJECTED_OUTPUT_DAILY_LIMIT:
+                if rejected_total(rejected_counts, item['ticker']) >= TICKER_REJECTED_DAILY_LIMIT:
+                    state['results'][item['ticker']] = capped_ticker_result(rejected_counts, item['ticker'])
+                    print(f"{item['ticker']}: output rejected {rejected_total(rejected_counts, item['ticker'])} "
+                          f"times today across inputs (limit {TICKER_REJECTED_DAILY_LIMIT}); stopped until tomorrow",
+                          flush=True)
+                elif count >= REJECTED_OUTPUT_DAILY_LIMIT:
                     # 這次就用完當天的次數：直接標成已達上限，這一輪不再為它立即重試。
                     state['results'][item['ticker']] = capped_result(
                         rejected_entry(rejected_counts, item['ticker'], fingerprint))

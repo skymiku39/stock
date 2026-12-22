@@ -386,6 +386,39 @@ def test_rejected_output_count_restarts_on_new_input_and_on_the_next_day(tmp_pat
     assert [e['count'] for e in saved['counts']['2330'].values()] == [2]
 
 
+def test_rejections_across_changing_inputs_stop_at_the_ticker_limit(tmp_path, monkeypatch, capsys):
+    # 2026-12-21：0050 的輸入每輪都不同，「同一份輸入 2 次」的上限數不到，被拒收 42 次、多送 40 次模型。
+    from bot import verified_research_batch as batch
+    assert batch.TICKER_REJECTED_DAILY_LIMIT == 4
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330')
+
+    def new_data(period, revenue):
+        with SourceRegistry(tmp_path) as registry:
+            registry.capture_document('monthly_revenue_上市', json.dumps([
+                {'公司代號': '2330', '營收': revenue, '資料年月': period}]),
+                source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json')
+    assert main(args) == 3
+    new_data('11510', '120')
+    assert main(args) == 3
+    assert sum('2330' in c for c in calls) == 4            # 兩份輸入各 2 次
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['capped'] is True and results['2330']['rejected_today'] == 4
+    assert '當天不同輸入合計已拒收 4 次，停到隔天' in results['2330']['reason']
+    capsys.readouterr()
+    new_data('11511', '130')                               # 第三份輸入：指紋是新的，但這一檔當天已用完
+    main(args)                                             # 其他標的照常送，2330 不再送
+    assert sum('2330' in c for c in calls) == 4
+    assert 'Skip 2330: output rejected 4 times today across inputs' in capsys.readouterr().out
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert results['2330']['status'] == 'rejected_output' and results['2330']['capped'] is True
+    # 隔天重新計數
+    path = out / batch.REJECTED_COUNTS_FILE
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    saved['date'] = '2000-01-01'
+    path.write_text(json.dumps(saved), encoding='utf-8')
+    assert batch.rejected_total(batch.load_rejected_counts(out, batch.now_tw().date().isoformat()), '2330') == 0
+
+
 def test_one_rejection_below_the_limit_keeps_the_existing_retry(tmp_path, monkeypatch):
     calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2454' and n == 1)
     assert main(args) == 3                                  # 第二次通過：報告齊全（研究條件不足所以是 3）

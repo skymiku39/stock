@@ -229,6 +229,12 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 2 次（`verified_research_batch.REJECTED_OUTPUT_DAILY_LIMIT`）；一輪內的立即重試（`--max-attempts`，預設 2）
 也算次數，所以第一輪用完 2 次後當天就停，隔天或資料更新（輸入指紋改變）後重新計數。
 
+- 另有不分輸入的總上限（2026-12-23）：同一檔當天各份輸入合計被拒收 4 次
+  （`TICKER_REJECTED_DAILY_LIMIT`）就停到隔天，原因寫「…；當天不同輸入合計已拒收 N 次，停到隔天」，
+  日誌是 `Skip <代號>: output rejected N times today across inputs ...`。
+  為什麼：0050 的輸入每一輪都不同，上面的上限數不到——2026-12-21 它被拒收 42 次
+  （都是 `stored evidence does not match the original model input`），當天 96 次模型呼叫裡 40 次是它重送。
+  這只是止住費用；0050 為什麼會整天對不上還沒查出來（12-19、12-21 發生，12-20、12-22 沒有）。
 - 次數記在輸出目錄的 `rejected-output-counts.json`（每日研究是
   `data\daily_research\<日期>\verified\rejected-output-counts.json`），鍵是日期＋標的＋輸入指紋。
   檔案損毀時當成 0 次並在工作日誌印 `WARNING ... rejected-output counts restart from 0`。
