@@ -1503,6 +1503,28 @@ def _decumulate_quarterlies(
     return out
 
 
+_QUARTERLY_VALUE_FIELDS = ("eps", "revenue", "gross_margin", "op_margin", "net_margin")
+
+
+def _cached_quarter_is_stale(existing: Any, report: Any) -> bool:
+    """滾動快取回寫 quarterly_report 前的防護：快取這筆會把資料庫改壞時回傳 True。
+
+    快取裡的舊季別可能比資料庫舊（之後別的路徑寫入了較新的來源），或是用舊版解析器存的
+    （例如其他業、保險業的營收當時抓不到而是空的）。兩種都不能覆蓋資料庫：
+    - 資料庫的 retrieved_at 比快取這筆晚；快取沒有時間而資料庫有，也視為較舊。
+    - 資料庫有值的欄位，快取這筆是空值（整列跳過，不混用兩個來源的欄位）。
+    取得時間相同時照寫，讓同一份來源的口徑修正（#97 單季→累計）仍會生效。
+    """
+    for name in _QUARTERLY_VALUE_FIELDS:
+        if getattr(report, name) is None and getattr(existing, name) is not None:
+            return True
+    existing_at = _parse_tw_datetime(existing.retrieved_at)
+    if existing_at is None:
+        return False
+    cached_at = _parse_tw_datetime(report.retrieved_at)
+    return cached_at is None or cached_at < existing_at
+
+
 def fetch_quarterly_financials(
     ticker: str,
     *,
@@ -1579,6 +1601,10 @@ def fetch_quarterly_financials(
                     quality_status=item.quality_status,
                     source_record_id=item.source_document_id,
                 )
+                existing = database.get_quarterly_report(report.symbol, report.period)
+                if existing and _cached_quarter_is_stale(existing[0], report):
+                    log.info("[%s] %s 快取較舊或缺值，保留資料庫既有季報", ticker, report.period)
+                    continue
                 database.upsert_quarterly_report(report)
                 if item.source_document_id:
                     materialize_quarterly_slice(
