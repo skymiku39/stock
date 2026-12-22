@@ -203,3 +203,33 @@ def test_second_process_can_write_while_another_writes_continuously(tmp_path: Pa
         db.close()
     assert len(waits) >= 15, waits
     assert max(waits) < 1.0, sorted(waits)[-5:]
+
+
+def test_long_write_transaction_logs_who_held_the_lock(tmp_path: Path, caplog):
+    """握鎖太久要在握鎖的行程留下紀錄：被擋的一方只看得到 database is locked。"""
+    import logging
+    db = StockDB.open(path=tmp_path / "slow.db")
+    clock = [0.0]
+    db._write_pacer = WriterPacer(every=1e9, pause=0.0, clock=lambda: clock[0])
+    try:
+        with caplog.at_level(logging.WARNING):
+            with db.transaction(immediate=True) as conn:        # 短交易：不記
+                conn.execute("INSERT INTO sync_meta(table_name) VALUES ('fast')")
+                clock[0] += 14.0
+            assert not [r for r in caplog.records if "held the database" in r.getMessage()]
+            with db.transaction(immediate=True) as conn:        # 巢狀只算最外層，記一次
+                with db.transaction() as inner:
+                    inner.execute("INSERT INTO sync_meta(table_name) VALUES ('slow')")
+                    clock[0] += 40.0
+            with pytest.raises(RuntimeError):                    # 失敗回復的交易一樣握過鎖
+                with db.transaction(immediate=True):
+                    clock[0] += 20.0
+                    raise RuntimeError("boom")
+        messages = [r.getMessage() for r in caplog.records if "held the database" in r.getMessage()]
+        assert len(messages) == 2
+        assert "40.0s" in messages[0] and "20.0s" in messages[1]
+        assert "test_db_write_pacer.py" in messages[0]           # 指得出呼叫端
+        assert "test_long_write_transaction_logs_who_held_the_lock" in messages[0]
+        assert db.conn.execute("SELECT COUNT(*) FROM sync_meta WHERE table_name IN ('fast','slow')").fetchone()[0] == 2
+    finally:
+        db.close()
