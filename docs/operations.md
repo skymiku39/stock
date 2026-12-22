@@ -263,6 +263,10 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
   多一行「N 檔當天失敗（拒答、截斷或執行例外）已達上限」。略過時工作日誌留一行
   `Skip <代號>: model call failed N times today ...`。
 - 剩下沒完成的都已達上限（拒收或失敗）時，同樣不建立模型連線、不呼叫模型，結束碼 `3`。
+- 不計入的情況：模型被擋（`blocked`），以及送模型之前就被本機資料庫的寫入鎖擋下
+  （`database is locked`，結果標 `failed`、`local_busy: true`，日誌
+  `Batch NNN: local database busy before the model call ...`）。後者沒有花費，照結束碼 `2` 重試；
+  2026-12-23 01:17 就有兩批這樣失敗。已經送出模型之後才出錯的仍然計入。
 - **模型被擋（`blocked`：服務不可用、限流、餘額或帳單問題、熔斷）不計入**，那不是這份輸入的問題；
   沒設定模型（`model unavailable`）也不計入。
 
