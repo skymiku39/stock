@@ -163,6 +163,14 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 12-23 傍晚使用者說「合併進 master」：兩個分支都已合併（`PROGRESS.md` 與 #133 的條目衝突，兩邊都保留）、分支與 worktree 已刪。當時每日研究還在跑，合併後只跑相關測試，全套交給 CI。
   - 待使用者決定：已合併、留著沒刪的 worktree（`agent-a3e272d81b4587c5e`、`intraday-drop`、`overnight-research`）要不要清；#134、#135 的分支（另一個對話做的）要不要開 PR。
   - Discord 現況（12-23 下午）：bot 已加進「股票投資討論」，使用者新開頻道「機器人通知」（`1585186516442030090`）並填進 `DISCORD_CHANNEL_IDS`；bot 在該頻道四項權限都有。`DISCORD_USER_ID` 使用者決定先不動（xyz445120 還沒加）。還沒送過測試訊息。
+- **2026-12-23 系統異常主動通知（issue #135；分支 `feat/135-health-notify`，疊在 `fix/134-discord-resend` 上，worktree `.claude/worktrees/health-notify`；還沒開 PR、還沒合併）**：
+  - 起因：排程工作失敗、`database is locked`、磁碟空間不足、模型被擋，原本只出現在日誌與儀表板，都是事後才發現。
+  - 新增 `src/bot/health_notify.py` 與排程工作 `health_notify`（每 15 分鐘；`SCHEDULER_HEALTH_NOTIFY_ENABLED`、`SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`）。來源是 `data/scheduler_status.json` 的工作狀態加上 `check_data_freshness`；送 Telegram 與 Discord。說明在 `docs/operations.md` 4.4.4。
+  - 決策：同一項異常連續兩次檢查都在才通知。為什麼：工作失敗後排程器 5 分鐘內會自動重試，重試成功的不值得吵人。
+  - 決策：新鮮度檢查只通知「落後」（FAIL），警告只挑磁碟空間與模型服務。為什麼：其他警告（例如排程器需要重啟）長期存在，通知了也只是噪音。
+  - 決策：通知過的工作異常要等工作到 `succeeded`／`partial`／`waiting` 才算恢復。為什麼：失敗後重試中的狀態是 `running`，照字面判斷會先報「已恢復」再報一次異常；研究一輪幾小時，很容易碰到。`partial` 算恢復是因為研究幾乎每天都停在部分完成，否則永遠不會恢復。
+  - 已知限制：排程器自己停掉時不會通知（它是排程器的工作）；沒有靜音時段；連假的資料落後會被當成異常；每 15 分鐘多一個 `log/scheduler_health_notify_*.log`（一天約 96 個，日誌目錄目前沒有清理機制）。
+  - 驗證：`tests/test_health_notify.py` 21 個測試，加上排程器、設定、新鮮度相關測試共 106 個通過。沒有跑全套測試，沒有對正式資料執行，沒有實際送出訊息。**要重啟排程器才會開始跑**（併入「待使用者決定」的排程器重啟）。
 - **2026-12-23 Discord 通知的連線重試與盯盤提醒補送（issue #134；分支 `fix/134-discord-resend`，worktree `.claude/worktrees/discord-resend`；還沒開 PR、還沒合併）**：
   - 起因：使用者問 Discord 機器人還缺什麼。盤點發現三種通知裡盯盤提醒最有時效性、保護卻最少：走背景執行緒的 `send`，送失敗只記日誌；連線失敗完全不重試。
   - 改動（`src/bot/discord_notify.py`）：`_post` 連線建立失敗（`requests.ConnectionError`，含連線逾時）等 1 秒重試一次；`send` 改成暫時性失敗時在背景依序等 30 秒、2 分鐘、5 分鐘補送，只補沒送到的目的地，訊息開頭標「（補送，原訂 HH:MM）」；補上錯誤代碼 50278 的提示。`send_plain`、`send_embed` 的回傳與行為不變。
