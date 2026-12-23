@@ -2027,6 +2027,22 @@ class StockDB:
             )
 
     @staticmethod
+    def _fts_row_count(conn: sqlite3.Connection, table: str) -> int:
+        """FTS5 表裡有幾筆文件，從 ``<表>_docsize`` 影子表數，不掃內容。
+
+        ``SELECT COUNT(*) FROM <fts 表>`` 會把整張 content 影子表讀過一遍。正式資料庫
+        2026-12-23 的 ``research_chunks_fts`` 內容有 1.6 GB、``memory_items_fts`` 0.45 GB，
+        而這個檢查在每個新行程的結構初始化裡、握著寫入鎖執行：磁碟快取是熱的時候 1.5 秒，
+        冷的時候實測 41 秒，超過其他行程的 busy_timeout（30 秒），就是 12 月反覆出現
+        ``database is locked`` 的握鎖來源。docsize 每筆文件一列（兩張表合計 12 MB），列數相同。
+        沒有 docsize（以 ``columnsize=0`` 建的表）時退回原本的數法。
+        """
+        try:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()[0])
+        except sqlite3.OperationalError:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    @staticmethod
     def _ensure_research_fts(conn: sqlite3.Connection) -> None:
         """建立可刪除重建的研究片段 FTS；SQLite 不支援時保留關聯資料。
 
@@ -2064,7 +2080,7 @@ class StockDB:
                     conn.execute(f"DROP TRIGGER IF EXISTS {name}")
                     conn.execute(sql)
             actual = int(conn.execute("SELECT COUNT(*) FROM research_chunks").fetchone()[0])
-            indexed = int(conn.execute("SELECT COUNT(*) FROM research_chunks_fts").fetchone()[0])
+            indexed = StockDB._fts_row_count(conn, "research_chunks_fts")
             if actual != indexed:
                 conn.execute("INSERT INTO research_chunks_fts(research_chunks_fts) VALUES ('rebuild')")
         except sqlite3.OperationalError:
@@ -2151,9 +2167,7 @@ class StockDB:
             base_count = int(
                 conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0]
             )
-            fts_count = int(
-                conn.execute("SELECT COUNT(*) FROM memory_items_fts").fetchone()[0]
-            )
+            fts_count = StockDB._fts_row_count(conn, "memory_items_fts")
             # INSERT/UPDATE/DELETE triggers keep the index current after the
             # first build. Rebuilding on every connection creates avoidable
             # startup cost and write locks as memory grows.
