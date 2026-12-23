@@ -904,7 +904,10 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 1. 確認 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID` 正確
 2. 確認 Bot 沒有被停用
 3. Telegram 通知失敗不影響交易，可忽略。程式已處理的情況：超過 4096 字會截短；HTML 解析失敗
-   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、或 5xx 時重試一次
+   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、5xx、或連線建立失敗時重試一次。
+   背景送出（交易通知、盯盤提醒）遇到限流、5xx、連線或逾時而沒送到時，依序等 30 秒、2 分鐘、5 分鐘各補送一次
+   （開頭是「（補送，原訂 HH:MM）」），三次都失敗記一行 `Telegram 補送 3 次後仍沒送到，放棄`；
+   token 無效、chat not found 不補送；行程結束時還沒補送的會遺失。交易通知在 Discord 有設定時也會送 Discord（見 4.4.1）
 4. 用測試指令確認：`uv run python -m bot.notifier --test "測試訊息"`（不會印 token）
 5. 美股隔夜重點（早上那次，`--slot morning`，沒加 `--no-notify`）會同時發本機通知與 Telegram；
    兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發新的，只補送早上沒送到的頻道。
@@ -913,7 +916,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 ### 4.4.1 Discord 通知（私訊與伺服器頻道）
 
-盯盤提醒、美股隔夜重點（morning 那次）與每日研究摘要會同時送 Discord。目的地有兩種，可以並用：
+盯盤提醒、美股隔夜重點（morning 那次）、每日研究摘要、系統異常通知（4.4.4）會同時送 Discord；模擬盤的交易通知（啟動、買進、賣出、收盤、錯誤、進場被風控擋下等，#136）也會。目的地有兩種，可以並用：
 `DISCORD_USER_ID`（私訊對象）與 `DISCORD_CHANNEL_IDS`（伺服器頻道，頻道裡的人都看得到），兩者都能用逗號分隔填多個。
 沒設定 `DISCORD_BOT_TOKEN`，或兩種目的地都沒填，就略過。
 每個目的地收到的內容相同，**包含盯盤提醒（會露出持股、成本與停損位置）**；不想公開就不要把頻道 ID 填進來。
