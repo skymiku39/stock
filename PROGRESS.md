@@ -134,6 +134,11 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-23 通知管道補齊（issue #136；分支 `feat/136-notify-channels`，疊在 `feat/135-health-notify` 上，worktree `.claude/worktrees/notify-channels`；還沒開 PR、還沒合併）**：
+  - Telegram 的背景送出（`src/bot/notifier.py` 的 `send`）比照 #134：暫時性失敗（429、5xx、連線或逾時）依序等 30 秒、2 分鐘、5 分鐘補送，開頭標「（補送，原訂 HH:MM）」；連線建立失敗在單次請求內重試一次；token 無效這類不補送。`_post` 的回傳改成 True／None（暫時性）／False（永久性），`send_plain` 仍回傳 bool。盯盤提醒的 Telegram 那邊因此也有補送。
+  - 交易通知同時送 Discord：`TelegramNotifier` 多一個 `extra_senders`，`strategy.py` 在 Discord 有設定時把 `DiscordNotifier.send` 掛上去。決策：轉送做在 `send` 這一層而不是逐個 `notify_*`。為什麼：改動最小；代價是「進場被風控擋下」與 `NotifyRequested`（例如撤單連續失敗）也會送到 Discord，判斷這些本來就該看到。交易、下單、風控邏輯沒動。
+  - 儀表板「通知測試」頁同時測 Telegram 與 Discord，分別顯示已送出、失敗或未設定。Telegram 的測試改成同步送純文字（才拿得到結果），不再驗證粗體等 HTML 格式。
+  - 驗證：`tests/test_notifier_resend.py` 新增；通知、交易事件、策略、盯盤相關測試 133 個通過。沒有跑全套測試、沒有實際送出訊息；儀表板頁面沒有實際開起來看，那顆按鈕沒有專屬測試。
 - **2026-12-23 系統異常主動通知（issue #135；分支 `feat/135-health-notify`，疊在 `fix/134-discord-resend` 上，worktree `.claude/worktrees/health-notify`；還沒開 PR、還沒合併）**：
   - 起因：排程工作失敗、`database is locked`、磁碟空間不足、模型被擋，原本只出現在日誌與儀表板，都是事後才發現。
   - 新增 `src/bot/health_notify.py` 與排程工作 `health_notify`（每 15 分鐘；`SCHEDULER_HEALTH_NOTIFY_ENABLED`、`SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`）。來源是 `data/scheduler_status.json` 的工作狀態加上 `check_data_freshness`；送 Telegram 與 Discord。說明在 `docs/operations.md` 4.4.4。
