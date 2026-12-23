@@ -569,6 +569,16 @@ class Scheduler:
                     window_start=start,
                     window_end=end,
                 ))
+        if getattr(s, "scheduler_health_notify_enabled", True):
+            # 系統異常主動通知（工作失敗、資料落後、磁碟空間）；任何時段都要檢查。
+            jobs.append(Job(
+                name="health_notify",
+                console_script="",
+                module="bot.health_notify",
+                interval_min=s.scheduler_health_notify_interval_min,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root)],
+            ))
         return jobs
 
     # ------------------------------------------------------------------

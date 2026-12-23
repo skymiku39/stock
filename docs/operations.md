@@ -353,7 +353,7 @@ Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feed
 
 查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
 
-**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
+**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒、系統異常通知（#135，見 4.4.4）。
 隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次；08:00 那次整個沒跑時，08:50 那次會發第一則（見「〇・七、美股隔夜重點」）。
 每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
 結果在 `data\daily_research\<日期>
@@ -1011,6 +1011,39 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
 
 常見失敗：`authentication`＝金鑰無效；`billing: HTTP 400 … credit balance is too low`＝餘額用完（要到 Console 儲值，60 分鐘後才會再試）；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
+
+### 4.4.4 系統異常主動通知（#135）
+
+排程器每 15 分鐘執行一次 `bot.health_notify`，把系統異常送到 Telegram 與 Discord（目的地與其他通知相同）。
+它只讀狀態檔與資料新鮮度檢查的結果，不呼叫模型。
+
+會通知的異常：
+- 排程工作 `failed` 或 `timed_out`（每個工作一項，附原因前 160 字，例如 `database is locked`）。14 天以上沒有動靜的工作視為已停用，不通知。
+- 資料新鮮度檢查（`python -m bot.data_freshness`）裡狀態是「落後」的項目，例如排程器心跳停止、日 K 落後。
+- 「磁碟空間」（低於 20 GB）與「模型服務」（被擋）到警告就通知。
+
+什麼時候發：
+- 同一項異常連續兩次檢查都在才發（所以最慢約 30 分鐘）。工作失敗後幾分鐘內自動重試成功的不會發。
+- 發過的不重複；超過 24 小時還在，每 24 小時再提醒一次（列在「仍未解決」）。
+- 發過的異常解決時發一則「系統恢復」。工作要到 `succeeded`、`partial` 或 `waiting` 才算恢復；重試中（`running`）、`busy`、`interrupted`、`blocked` 不算。
+- 所有頻道都沒送到時不記成已通知，下一輪再送。
+
+訊息範例：
+
+```
+系統異常｜10:20
+新異常：
+- 工作 research：failed（exit_code=1：database is locked）
+- 磁碟空間：資料所在磁碟剩 18.2 GB（低於 20 GB）；請清出空間…
+明細：python -m bot.data_freshness 或儀表板。
+```
+
+- 狀態檔：`data/health_notify/state.json`（刪掉它等於全部重新偵測，現有的異常會再通知一次）。日誌：`log/scheduler_health_notify_*.log`。
+- 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`
+  （第一次看到的異常只記錄不發，所以狀態檔還沒有紀錄時 `--dry-run` 會顯示「沒有要送出的訊息」）。
+- 關閉：`.env` 設 `SCHEDULER_HEALTH_NOTIFY_ENABLED=false`；間隔用 `SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`（最少 5）。兩者都要重啟排程器才生效。
+- 限制：這個工作由排程器執行，排程器自己停掉時不會有通知；深夜也會發，沒有靜音時段；
+  連假期間資料落後（新鮮度檢查只排除週末）會被當成異常通知一次，之後每 24 小時提醒。
 
 ### 4.5 程式當掉（未正常出場）
 

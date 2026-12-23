@@ -541,6 +541,9 @@ class Settings(BaseSettings):
     scheduler_smile_mood_log_end_time: datetime.time = datetime.time(10, 0)
     scheduler_smile_mood_log_update_time: datetime.time = datetime.time(13, 0)
     scheduler_smile_mood_log_update_end_time: datetime.time = datetime.time(13, 25)
+    # 系統異常主動通知（bot.health_notify）：工作失敗或資料落後時送到 Telegram／Discord。
+    scheduler_health_notify_enabled: bool = True
+    scheduler_health_notify_interval_min: int = Field(default=15, ge=5)
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:
