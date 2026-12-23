@@ -239,7 +239,7 @@ def test_stored_data_checks_on_a_temporary_root_are_warnings_not_failures(tmp_pa
         return {r.name: r for r in results if r.layer == "persist"}
 
     temp = run(True)
-    assert len(temp) == 4
+    assert len(temp) == 5
     assert all(not r.ok and not r.error and "未指定 --root" in r.note for r in temp.values())
     # 明確指定 --root 時，空的資料庫照樣是失敗。
     assert all(r.error == "還沒有資料" and not r.note for r in run(False).values())

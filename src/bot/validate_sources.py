@@ -437,7 +437,10 @@ def check_global_events(root: Path) -> CheckResult:
 
 
 def check_mops_material(root: Optional[Path] = None) -> CheckResult:
-    """重大訊息：OpenAPI t187ap04_L 全市場當日筆數 + 不可為安全性阻擋。"""
+    """重大訊息：上市 OpenAPI t187ap04_L 這一版的筆數（隔天才出前一天的公告）。
+
+    只看端點能不能用；資料庫有沒有在累積由 check_material_news_store 檢查（#133）。
+    """
     from bot.mops_scraper import URL_MATERIAL_OPENAPI
     r = CheckResult(name="MOPS/重大訊息 (OpenAPI t187ap04_L)", layer="parse")
     try:
@@ -472,7 +475,7 @@ def check_mops_material(root: Optional[Path] = None) -> CheckResult:
         # OpenAPI「每日」資料量在盤後/假日可能為 0；視為 ok 但標註
         r.ok = isinstance(data, list)
         if r.rows == 0:
-            r.note = "OpenAPI 每日重大訊息今日 0 筆 (盤後/假日正常；個股歷史走 mopsov fallback)"
+            r.note = "OpenAPI 每日重大訊息這一版 0 筆 (前一天沒有公告時正常；個股歷史走 mopsov fallback)"
     except Exception as e:  # noqa: BLE001
         r.error = f"{type(e).__name__}: {e}"
     return r
@@ -564,6 +567,41 @@ def check_trading_alerts(root: Path) -> CheckResult:
         r.ok = bool(attention) and not inverted
         if not r.ok:
             r.error = "還沒有資料" if not attention else f"{inverted} 筆處置起日晚於迄日"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
+MATERIAL_NEWS_MAX_LAG_WEEKDAYS = 2
+
+
+def check_material_news_store(root: Path) -> CheckResult:
+    """#133：資料庫裡的全市場重大訊息有沒有在累積（不連網）。最新公告日落後超過 2 個工作日算失敗。"""
+    from bot.data_freshness import weekday_lag
+    from bot.stock_db import StockDB
+    from bot.utils import now_tw
+    r = CheckResult(name="重大訊息累積 (material_news)", layer="persist")
+    try:
+        db = StockDB.open(root=root)
+        try:
+            total, latest, days = db.conn.execute(
+                "SELECT COUNT(*), MAX(announced_at), COUNT(DISTINCT announced_date) FROM material_news").fetchone()
+            untimed = db.conn.execute(
+                "SELECT COUNT(*) FROM material_news WHERE length(announced_at) <> 19 OR subject = ''").fetchone()[0]
+        finally:
+            db.close()
+        r.rows, r.sample_date = total, (latest or "")[:10]
+        lag = weekday_lag(latest, now_tw().date()) if latest else None
+        r.details.update(latest_announced_at=latest or "", days=days, weekday_lag=lag, malformed=untimed)
+        if not total:
+            r.error = "還沒有資料"
+        elif untimed:
+            r.error = f"{untimed} 則沒有完整的公告時間或主旨"
+        elif lag is None or lag > MATERIAL_NEWS_MAX_LAG_WEEKDAYS:
+            r.error = (f"最新一則是 {latest}，落後 {lag} 個工作日：排程工作 material_news 沒有在收"
+                       "（看 data/material_news/status.json 的 last_error）")
+        else:
+            r.ok = True
     except Exception as e:  # noqa: BLE001
         r.error = f"{type(e).__name__}: {e}"
     return r
@@ -1190,6 +1228,7 @@ def _run_all_checks(
         lambda: stored(check_trading_alerts),
         lambda: stored(check_balance_sheet),
         lambda: stored(check_odd_lot),
+        lambda: stored(check_material_news_store),
         lambda: check_news(root),
         lambda: check_web_search(root),
         lambda: check_rss_feeds(root),

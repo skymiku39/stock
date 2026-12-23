@@ -599,7 +599,8 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                         from bot.config import Settings
                         from bot.discord_notify import DiscordNotifier
                         s = Settings()
-                        discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
+                        discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id,
+                                                           channel_ids=s.discord_channel_ids)
                     if discord_notifier is not None and discord_notifier.enabled:
                         ok = _send_discord(discord_notifier, brief, long_text, out_dir,
                                            followup=only_summary)

@@ -545,6 +545,54 @@ def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Di
     return [_check(name, WARN if problems else OK, detail + ("；" + "；".join(problems) if problems else ""), latest=day)]
 
 
+MATERIAL_NEWS_READY_HOUR = 10          # 交易日 10 點前沒有當天的公告是正常的
+MATERIAL_NEWS_INTRADAY_STALE_INTERVALS = 3
+MATERIAL_NEWS_IDLE_STALE_HOURS = 3.0
+
+
+def _material_news(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
+    """全市場重大訊息（#133，bot.material_news）：最新公告日落後一個工作日就提醒，另看即時來源多久沒成功。
+
+    為什麼需要：2026-10-20 之後資料庫沒有任何新的重大訊息（只有手動與 --llm-only 會抓，沒有排程），
+    兩個月內沒有任何檢查發現。沒有啟用（SCHEDULER_MATERIAL_NEWS_INTERVAL_MIN<=0）就不列。
+    """
+    name = "重大訊息（全市場）"
+    interval = int(getattr(settings, "scheduler_material_news_interval_min", 5) or 0)
+    if interval <= 0:
+        return []
+    path = root / "data/stock.db"
+    if not path.exists():
+        return [_check(name, INFO, "找不到 data/stock.db")]
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        latest = con.execute("SELECT MAX(announced_at) FROM material_news").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) FROM material_news WHERE announced_date = ?",
+                            ((latest or "")[:10],)).fetchone()[0]
+    except sqlite3.OperationalError:
+        latest, count = None, 0
+    finally:
+        con.close()
+    if not latest:
+        return [_check(name, WARN, "還沒有資料（排程工作 material_news 還沒跑過，或一直失敗）")]
+    from bot.material_news import SOURCE_REALTIME, load_status
+    check = _dated(latest[:10], expected_market_date(now, MATERIAL_NEWS_READY_HOUR), name, 1, 3,
+                   f"（最新一則 {latest[11:16]}，當天 {count} 則）")
+    realtime = (load_status(root).get("sources") or {}).get(SOURCE_REALTIME) or {}
+    hours = _hours_since(realtime.get("last_ok_at", ""), now)
+    clock = now.timetz().replace(tzinfo=None)
+    intraday = now.weekday() < 5 and dt.time(8, 45) <= clock <= dt.time(13, 35)
+    full_interval = int(getattr(settings, "scheduler_material_news_full_interval_min", 60) or 0)
+    limit = (interval * MATERIAL_NEWS_INTRADAY_STALE_INTERVALS / 60.0 if intraday
+             else max(MATERIAL_NEWS_IDLE_STALE_HOURS, full_interval * 3 / 60.0) if full_interval > 0 else None)
+    if limit is not None and (hours is None or hours > limit):
+        since = "從來沒有成功過" if hours is None else f"已經 {hours * 60:.0f} 分鐘沒有成功"
+        error = str(realtime.get("last_error") or "")[:120]
+        check = _check(name, FAIL if check["status"] == FAIL else WARN,
+                       f"{check['detail']}；即時來源{since}（{'盤中' if intraday else '盤後'}上限 {limit * 60:.0f} 分鐘）"
+                       + (f"：{error}" if error else ""), latest=latest)
+    return [check]
+
+
 def _balance_sheet(root: Path, now: dt.datetime) -> Dict[str, Any]:
     """資產負債表與現金流量（#69）：最新已知的一季（法定期限隔天起）應該已經入庫。"""
     import sqlite3
@@ -627,6 +675,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _trading_alerts(root, now),
         lambda: _odd_lot(root, now),
         lambda: _quote_stream(root, now, settings),
+        lambda: _material_news(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
         lambda: _disk(root),
