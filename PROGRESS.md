@@ -151,6 +151,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     - 同一批日誌裡，research 與 collection 的「全市場月營收／估值／季報實體化」（`refresh_official` → `materialize_all_fundamentals`）每次要 9～17 分鐘，自己的統計也帶著 `database is locked`（例如 12-18 10:57 月營收 attempted 7,938、failed 4）；其他工作報鎖定的時段多半和它重疊。它是逐筆小交易＋寫入節流（每 2 秒讓 0.25 秒），照理不該讓別人等滿 30 秒，所以是嫌疑、不是結論。握鎖警告上線後先看這一段。
     - 掃過所有 `transaction()` 區塊：延遲交易裡第一句就是讀取的只有 `stock_db.upsert_source_document` 與 `watchlist_repository.initialize`；前者是存原始檔的必經路徑，但 12 月的錯誤呼叫鏈裡沒有它（讀和寫之間只隔幾十微秒）。
     - WAL 檔大小：11:10～11:20 每秒記一次（只看檔案大小），research 與 daily_inputs 在跑時最大 0.1 MB，沒有工作連線時檔案會被刪掉。平常時段沒有 WAL 膨脹；半夜實體化那段沒量到。
+    - **找到一個會自我放大的循環並修掉**（`fix/materialize-lock-retry`）：`daily_research.refresh_official` 把「實體化有任何一筆失敗」當成官方資料沒收齊，下一輪就重抓四個全市場端點、整批重新實體化。12-18 月營收 7,938 筆裡只有 4 筆被鎖，research 當天卻在 00:01、00:48、01:33、05:55、07:22、08:32、10:21 各輪都重跑一次實體化（每次十幾分鐘連續寫入，又讓別的工作更容易被鎖）。現在每一筆切片被鎖時就地再試 3 次、隔 2 秒（`fundamentals_research_batch._retry_when_locked`）；切片本來就把寫入包在交易裡、例外轉成 `failed` 結果，重做安全（已寫好的回 `reused`）。其他原因的失敗不重試。相關測試 35 passed，全套交給 CI。要等主工作目錄切到 master 才生效。
     - 已排除：research 每輪開頭的 `collect_daily_inputs` 和排程的 daily_inputs 不會同時收集（`data/.daily-inputs.lock` 檔案鎖＋新聞 300 秒、價格 1,800 秒內重用）。
     - 下一步：握鎖警告（`write transaction held the database for …`，寫在 `log/stock_db_<日期>.log` 與各工作的日誌）要等主工作目錄切到 master 才開始記；切換後過一兩天用 `grep "write transaction held" log/*` 看是誰。若結果是「沒有人握超過 15 秒、但仍有人報鎖定」，原因就是上面的先讀再寫，修法是把會寫入的最外層交易改成 `BEGIN IMMEDIATE`（要先逐一確認沒有呼叫端在交易裡做網路請求）。沒有先改，因為這會改變所有寫入的握鎖時間，要有證據再動。
 - **2026-12-23 合併 12-17 的 PR、夜間修正（使用者要求「把工作目錄以及相關的 PR 都完善並合併」，之後授權照自己的判斷做到凌晨三點）**：
