@@ -27,6 +27,8 @@
 | 三大法人籌碼 | TWSE OpenAPI (法人/借券/融資) | 籌碼面 | 否 | 本地 cache |
 | 注意股／處置股 | 上市 `twse.com.tw/rwd/zh/announcement/notice`、`/punish`；上櫃 `tpex.org.tw/www/zh-tw/bulletin/attention`、`/disposal`（`bot.trading_alerts`，#63） | 低價股排除價量異常（存 `trading_attention`、`trading_disposal`） | 否 | 可指定區間，一次查完不分頁（回應總數與列數不符就拒收）；沒有文件的網頁 JSON，欄位不符整份拒收。每日收集收最近 14 天（漏收會補）；已有的列不覆寫。`編號` 每天重來，不當鍵。處置區間查詢回傳「處置期間重疊」的公告 |
 | 盤中零股行情 | 上市 `twse.com.tw/rwd/zh/afterTrading/TWTC7U`；上櫃 `tpex.org.tw/www/zh-tw/afterTrading/oddQuote`（`bot.odd_lot`，#70） | 小額（零股）交易好不好成交（存 `odd_lot_daily`，單位是股與元） | 否 | 一天一份全市場檔，可指定日期（2021 年初的資料查得到）；沒有文件的網頁 JSON，欄位不符整份拒收。上市用「合計」列核對加總；回應日期不是查詢日就拒收。休市日上市回「沒有符合條件的資料」、上櫃回空表。不含盤後零股；當天 15:00 前不收 |
+| 加權指數日資料 | 上市 `twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST`（`bot.market_reference`，#140） | 前一交易日的大盤漲跌幅（存 `taiex_daily`） | 否 | 一次一個月；細節見下方「加權指數與可現股當沖名單」 |
+| 可現股當沖名單 | 上市 `twse.com.tw/rwd/zh/dayTrading/TWTB4U`；上櫃 `tpex.org.tw/www/zh-tw/intraday/list`（`bot.market_reference`，#140） | 某代號某天能不能現股當沖、是否暫停先賣後買（存 `day_trade_list`） | 否 | 一天一份；當天的還沒收到時，查詢函式用最近一份並標示 `exact=False` |
 | 資產負債表／現金流量 | MOPS 全市場彙總 `mopsov.twse.com.tw/mops/web/ajax_t163sb05`（資產負債表）、`ajax_t163sb20`（現金流量表）（`bot.balance_sheet`，#69） | 每股淨值、負債比、營業現金流（存 `quarterly_balance`，金額仟元） | 否 | 一季一個市場各一份，和綜合損益表彙總 `ajax_t163sb04` 同型；2019Q1 起格式相同。同一頁依產業分成數張表，金融業沒有流動資產／流動負債，合計欄有「總計／總額」兩種寫法。市場、季別、單位不符、公司重複、「資產 ≠ 負債 + 權益」都整份拒收。現金流量是年初至當季累計。兩份都成功才寫入；已有的列不覆寫 |
 | 交易狀態快照 | 上市 `openapi.twse.com.tw/v1/exchangeReport/TWT85U`（分盤集合競價）、`TWTAWU`（暫停交易）；上櫃 `tpex.org.tw/openapi/v1/tpex_cmode`（變更交易、分盤、管理股、停止交易等旗標） | 目前是否列管（存 `trading_status_snapshots`） | 否 | 只有當下，沒有歷史，從 2026-12-08 起每天收一次。「全額交割」兩邊都沒有專屬端點，可能含在變更交易裡（未驗證） |
 | 集保股權分散 | TDCC OpenData `getOD.ashx?id=1-5` | 個股頁大戶 vs 散戶（`bot.chip_distribution`）；每週全市場存表 `shareholding_distribution`（`bot.shareholding`，#62：股東人數、400／1,000 張以上占比） | 否 | 只有最新一週（資料日期每週五），歷史從 2026-12-04 往後累積，另匯入舊快取 09-11、09-18、09-24 三週（quality_status=cached）。每日收集一天試一次，那一週已收過就不寫。表頭、日期、每檔 17 級與「1～15 級 − 第 16 級 = 第 17 級」都要對，單檔不符只拒收那一檔。沒有瀏覽器標頭會無限轉址。網站個股查詢（`smWeb/qryStock`）可查約一年內各週：低價股名單的歷史週別用它回補（`--backfill-web`，quality_status=web，原始資料每檔一份解析後 JSON 登錄為 `tdcc_shareholding_web`）。網站只在差異數調整不是 0 時列第 16 級，人數空白、正負號與開放資料相反，存檔時換成開放資料的寫法（人數存 0）；同樣要求「1～15 級 − 第 16 級 = 合計」。2026-09-24 那週 5 檔與開放資料逐級比對，只有第 16 級人數不同 |
@@ -140,6 +142,51 @@ TWSE `STOCK_DAY_AVG_ALL` 且回應未提供可可靠確認的觀測日，系統�
 
   `at` 之後才公告的不會回傳。`has_news=False` 不一定代表沒有公告：`last_collected_at` 是空的或離 `at` 很遠時是資料沒有在收，
   呼叫端要自己分開處理。回測過去的日子時，`first_seen_at` 可以用來排除「公告時間在 `at` 之前、但當時其實還沒收到」的列（回補進來的都是這種）。
+
+### 加權指數與可現股當沖名單（#140，`bot.market_reference`）
+
+2026-12-23 實測：
+
+| 來源名稱（`source_documents.source`） | 端點 | 內容 | 什麼時候有資料 |
+|---|---|---|---|
+| `twse_taiex_daily` | `twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?date=YYYYMMDD` | 該月每個交易日的開高低收；民國年日期、數字有千分位 | 17:55 已有當天的收盤；可查到民國 88 年 1 月 5 日。OpenAPI 的 `indicesReport/MI_5MINS_HIST` 只有本月，不用 |
+| `twse_day_trade_list` | `twse.com.tw/rwd/zh/dayTrading/TWTB4U?date=YYYYMMDD&selectType=All` | 上市可現股當沖的證券；註記 `Y`＝暫停先賣後買 | 17:55 已有當天的名單（成交統計當晚才補）；**查還沒公布的日期會回前一份名單**，程式核對回應的 `date` |
+| `tpex_day_trade_list` | `tpex.org.tw/www/zh-tw/intraday/list?date=YYYY/MM/DD` | 上櫃可現股當沖的證券；註記 `＊`＝暫停先賣後買；`disposalData` 是當天臨時變更交易、暫停現股當沖的證券 | 17:55 已有當天的名單；網頁寫明資料從民國 103 年 1 月 6 日開始；還沒公布的日期回空表 |
+
+- **當天的名單開盤前拿不拿得到**：上市很可能可以。同一份名單的 OpenAPI（`exchangeReport/TWTB4U`）檔案時間是 12-23 05:22，
+  內容日期就是 12-23，代號與註記和收盤後的網頁版完全相同。上櫃的 OpenAPI（`tpex_securities`）檔案時間是 16:08，看不出開盤前有沒有。
+  上面兩個網頁端點在開盤前的回應還沒有實測。
+- 排程只在收盤後跑，所以**盤中查當天時用的是前一個交易日的名單**（`exact=False`）。名單每天只變動幾檔（12-01 到 12-23 上市多 11 檔、少 5 檔），
+  但暫停先賣後買的註記每天都有進出，用前一天的近似時不要太相信 `sell_first_suspended`。
+- 名單上的都可以現股當沖；暫停先賣後買的仍可先買後賣。不在名單上＝不可以。
+- 上市的回應沒有「當天臨時變更交易」的清單，這類上市證券會被當成可以當沖。
+- 每個市場少於 `MIN_ROWS`（上市 500、上櫃 300）檔視為不完整、整份拒收；制度剛上路的年份名單比較短，要回補得先調低。
+- 查詢函式（只讀資料庫、不連網）：
+
+  ```python
+  from bot.market_reference import day_trade_status, day_trade_statuses, taiex_prev_close
+
+  taiex = taiex_prev_close(
+      day,                    # date、datetime 或 "YYYY-MM-DD"；只用 day 之前的資料
+      root=None,              # 專案根目錄（讀 data/stock.db）
+      db_path=None,           # 直接指定資料庫檔時用
+      max_age_days=14,        # 最近一筆比這更舊就回 None
+  )                           # 沒有資料回 None
+  taiex.trade_date, taiex.close, taiex.prev_trade_date, taiex.prev_close
+  taiex.change_pct            # 百分比，跌 3.61% 是 -3.61；沒有再前一天的資料時是 None
+  taiex.gap_weekdays          # trade_date 與 day 之間缺幾個工作日；大於 0 是遇到休市或漏收
+
+  status = day_trade_status(day, ticker, root=None, db_path=None, max_age_days=14)
+  status.eligible             # True 可以、False 不可以、None 沒有資料
+  status.sell_first_suspended # 暫停先賣後買
+  status.exact                # False＝當天的名單還沒收到，用 status.list_date 那天的近似
+  status.reason               # listed／altered_trading／not_listed／no_data
+  status.market, status.list_date
+
+  day_trade_statuses(day, tickers, ...)   # 一次查多檔，回傳 {代號: DayTradeStatus}
+  ```
+
+  `max_age_days=0` 只認當天的名單。只收到一個市場時，不在名單上的代號回 `None`，不會當成不可以。
 
 > **產業分類 (持股分析「未分類」修復)**：上述公司基本資料的「產業別」原始格式是**數字代碼**
 > (例如 `24`=半導體業)，由 `bot/company_info.py` 的 `INDUSTRY_CODE_MAP` 轉成中文後寫入

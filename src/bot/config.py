@@ -550,6 +550,11 @@ class Settings(BaseSettings):
     #   預設 60 分鐘：公告高峰在收盤後 17:30–22:00，即時頁只列當天，每小時一次才不會漏掉深夜的公告。
     scheduler_material_news_interval_min: int = 5
     scheduler_material_news_full_interval_min: int = 60
+    # 加權指數日資料與可現股當沖名單（#140，bot.market_reference；只收資料、不下單）：平日收盤後跑一次。
+    # 沒收齊時結束碼是 1，時段內每 5 分鐘重試；錯過的日子由下一次執行往回補 7 天。
+    scheduler_market_reference_enabled: bool = True
+    scheduler_market_reference_time: datetime.time = datetime.time(18, 0)
+    scheduler_market_reference_end_time: datetime.time = datetime.time(23, 0)
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:
