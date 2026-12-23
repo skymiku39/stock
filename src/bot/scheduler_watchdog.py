@@ -175,10 +175,22 @@ def run(root, *, observe_only=False):
         return result
 
 
+def notify(root, result):
+    """把這一輪的服務狀態交給通知模組（#137）。通知出任何問題只記一行，不影響看門狗。"""
+    try:
+        if 'services' in result:    # 維護模式沒有檢查服務
+            from bot import watchdog_notify
+            watchdog_notify.run(Path(root).resolve(), result['services'])
+    except Exception as exc:
+        # 例外內容可能帶有設定值，只記類別
+        print(f'看門狗通知失敗：{type(exc).__name__}', file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path.cwd())
     parser.add_argument('--observe-only', action='store_true')
+    parser.add_argument('--no-notify', action='store_true', help='不送異常通知（手動測試用）')
     parser.add_argument('--maintenance', choices=('on', 'off'))
     parser.add_argument('--reason', default='operator maintenance')
     args = parser.parse_args(argv)
@@ -188,7 +200,9 @@ def main(argv=None):
         return 0
     try:
         result = run(args.root, observe_only=args.observe_only)
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(result, ensure_ascii=False), flush=True)    # 先輸出：通知可能耗時
+        if not (args.no_notify or args.observe_only):
+            notify(args.root, result)
         return 0 if result['status'] in {'ok', 'maintenance'} else 3
     except StateBusy:
         return 4

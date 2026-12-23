@@ -63,6 +63,10 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
   `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
   整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
   結束碼只有 `ok`、`maintenance` 是 0。
+- **異常通知（#137）。** 檢查與重啟之後，服務狀態是 `recovering`（正在啟動或重啟）、`cooldown`、`blocked` 這類確定的異常時送 Telegram 與 Discord；`starting`、`suspect`、`waiting_for_job`、`unidentified` 是過渡或無法確定的狀態，不發也不算恢復。狀態改變再送一次，
+  持續異常每 24 小時提醒一次，通知過的服務回到正常時送一則恢復；所有頻道都沒送到時下一輪再送。通知紀錄在
+  `data/watchdog_notify.json`，日誌在 `log/watchdog-notify_*.log`。手動測試加 `--no-notify` 就不送；
+  `--observe-only` 與維護模式本來就不送。
 
 **不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
 工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
@@ -1042,7 +1046,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`
   （第一次看到的異常只記錄不發，所以狀態檔還沒有紀錄時 `--dry-run` 會顯示「沒有要送出的訊息」）。
 - 關閉：`.env` 設 `SCHEDULER_HEALTH_NOTIFY_ENABLED=false`；間隔用 `SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`（最少 5）。兩者都要重啟排程器才生效。
-- 限制：這個工作由排程器執行，排程器自己停掉時不會有通知；深夜也會發，沒有靜音時段；
+- 限制：這個工作由排程器執行，排程器自己停掉時由看門狗通知（#137，見「看門狗」一節）；深夜也會發，沒有靜音時段；
   連假期間資料落後（新鮮度檢查只排除週末）會被當成異常通知一次，之後每 24 小時提醒。
 
 ### 4.5 程式當掉（未正常出場）
