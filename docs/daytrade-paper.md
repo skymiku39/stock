@@ -77,8 +77,13 @@ python -m bot.daytrade_paper status --root .
 
 ## 下跌原因
 
-- **規則分類**每次觸發都做：全市場 → 產業 → 個股。個股再分「有消息」「查不到原因」；重大訊息（MOPS）要等 #133 提供，接上之前是「資料不可用」，這時沒有注意／處置、RSS 也沒有相關新聞的觸發記成 `stock_news_unavailable`（分不出有沒有消息），不會記成「查不到原因」。
-- 消息查詢介面是 `Engine(news_lookup=...)`：`lookup(symbol, at) -> {"status", "items", "sources"}`。預設實作 `reasons.LocalNews` 讀本機 RSS 存檔（只看查詢當下已經收到的），重大訊息那一半由 `material=` 參數接（#133 完成後在 `runner.Session` 建立 `LocalNews` 的地方接上）。
+- **規則分類**每次觸發都做：全市場 → 產業 → 個股。個股再分「有消息」「查不到原因」；重大訊息（MOPS）讀 #133 收進資料庫的 `material_news`；資料表不存在、沒有在收、查詢失敗，或 RSS 存檔不在時是「資料不可用」，這時沒有注意／處置、也沒有查到任何消息的觸發記成 `stock_news_unavailable`（分不出有沒有消息），不會記成「查不到原因」。
+- 消息查詢介面是 `Engine(news_lookup=...)`：`lookup(symbol, at) -> {"status", "items", "sources"}`。預設實作 `reasons.LocalNews` 讀本機 RSS 存檔（只看查詢當下已經收到的），重大訊息那一半由 `material=` 參數接，`runner.Session` 預設接 `reasons.material_news_lookup`。
+- `material_news_lookup` 包的是 `bot.material_news.material_news_since_prev_close`（只讀資料庫、不連網）：
+  - 起算點是模擬盤自己的前一個交易日 13:30（#133 的函式只跳過週末，這裡把中間的日子當休市日傳進去，連假後第一天才不會少算）。
+  - 只算查詢當下已經收到的（`first_seen_at` ≤ 查詢時間）；之後才回補進來的不算，數量記在 `late_items`。
+  - 這段期間沒有任何公告、而且即時來源從沒收過或上一次成功收集早於起算點時，記 `unavailable`（分不出「沒有公告」與「沒有在收」）；查詢丟例外記 `error`。兩種都不會中斷模擬盤。
+  - 限制：「有沒有在收」看的是現在的收集狀態，不是查詢當時的。重播 #133 開始收集（2026-12-15）以前的日子，或收集中斷過的日子，可能把「當時其實沒在收」記成查得到、沒有消息。
 - **模型摘要預設關閉**（`config/daytrade_paper.json` 的 `model_summary`）。打開後沿用 `bot.claude_client.ClaudeClient`，一檔一天一次、全市場類一天一次共用、每天最多 30 次呼叫、超過的記 `not_queried` 不補查；結果與次數存在 `reason_summaries.json`，重啟後沿用。失敗的呼叫也算一次、不重試。重播要呼叫模型必須同時加 `--model-summary` 而且設定檔打開。模型的輸出只當欄位記錄，不參與進出場。
 
 ## 實作解讀（規則文件沒寫清楚的地方）
@@ -103,12 +108,12 @@ python -m bot.daytrade_paper status --root .
 16. **除權息日**：tick 帶的參考價（成交價 − 漲跌）和前一日收盤不同時，當天不做這一檔（同 #127 排除除權息日）；這也擋掉日報快取沒更新的情況。
 17. **模型摘要沒有素材時不呼叫**：個股沒有任何新聞、注意、處置可以給模型讀時記 `no_material`，不花那一次呼叫。全市場類的素材是當下最新 40 則 RSS 標題。
 
-## 規則文件本身的問題（沒有改文件，等使用者決定）
+## 規則文件本身的問題（沒有改文件；使用者 2026-12-23 決定維持現狀）
 
 - **10 萬整張買不到的股票很多**。以 2026-12-22 收盤計，名單 553 檔中買得起一張的只有 273 檔；串流訂閱、在名單內的 175 檔中只有 48 檔。也就是目前訂 tick 的股票約七成會觸發但永遠不進場。
 - **「照階梯加碼」幾乎加不了碼**。每檔原始部位 10 萬，而加碼上限是「單檔投入含原始部位不超過權益 20%」＝ 10 萬，原始部位已經把額度用掉；只有原始部位明顯不到 10 萬、而且一張夠便宜時才加得進去。A、B 兩本帳的結果會幾乎一樣。
-- 「前一日加權指數」目前只能用名單等權指數代替（見解讀 14）。
-- 文件四已列的缺口照舊：可現股當沖名單的來源沒有（`daytrade_eligible` 一律不可用，不篩）、重大訊息等 #133。
+- 上面兩項使用者確認資金假設不改（50 萬、每檔 10 萬、買不起一張就不進場、微笑單檔上限維持權益 20%），照這樣記錄。
+- 「前一日加權指數」目前只能用名單等權指數代替（見解讀 14）；可現股當沖名單的來源沒有（`daytrade_eligible` 一律不可用，不篩）。兩個資料缺口記在 #140。
 
 ## 已知限制
 
@@ -120,7 +125,7 @@ python -m bot.daytrade_paper status --root .
 
 ## 排程
 
-`src/bot/scheduler.py` 與 `src/bot/config.py` 這次沒有改（由別的工作階段負責）。要接上時加一個和 `quote_stream` 同型的工作：
+排程器有一個和 `quote_stream` 同型的工作（`src/bot/scheduler.py`）：
 
 ```python
 Job(name="daytrade_paper", console_script="", module="bot.daytrade_paper",
@@ -129,7 +134,7 @@ Job(name="daytrade_paper", console_script="", module="bot.daytrade_paper",
     window_start=dt.time(8, 50), window_end=dt.time(13, 45))
 ```
 
-- 開關建議 `scheduler_daytrade_paper_enabled`（預設 true），並且和串流一樣要求 `config/daytrade_paper.json` 存在才排。
-- 逾時要用串流那個 6 小時（`QUOTE_STREAM_TIMEOUT_SECONDS`），不能用一般工作的逾時：行程從 08:50 跑到 13:40 結算完才結束。
+- 開關是 `.env` 的 `SCHEDULER_DAYTRADE_PAPER_ENABLED`，**預設 false**（合併後不會自己開始跑）；設成 true 並重啟排程器才排，而且和串流一樣要求 `config/daytrade_paper.json` 存在。
+- 逾時用串流那個 6 小時（`QUOTE_STREAM_TIMEOUT_SECONDS`），不是一般工作的逾時：行程從 08:50 跑到 13:40 結算完才結束。
 - 每分鐘重派沒關係：已經有一個在跑時，新啟動的拿不到鎖、以 0 結束；行程中途死掉時下一分鐘重派，從存檔重建、不重複記帳；當天已經結算過的直接以 0 結束。視窗開到 13:45 是讓 13:40 前死掉的行程還有機會被重派來結算。
 - 這個工作不寫資料庫（只用唯讀連線讀一次背景資料），不會和研究搶寫入鎖。

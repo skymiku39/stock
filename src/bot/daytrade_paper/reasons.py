@@ -2,7 +2,8 @@
 
 - 消息查詢介面 ``NewsLookup``：``lookup(symbol, at) -> {"status", "items", "sources"}``。
   ``status``：``available``（每個來源都查得到）、``partial``（有來源不可用）、``unavailable``。
-  重大訊息（MOPS）由 #133 提供，這裡不抓；接上之前 ``material_news`` 是「資料不可用」。
+  重大訊息（MOPS）由 #133 的 ``bot.material_news`` 收進資料庫，這裡只查不抓（``material_news_lookup``）；
+  資料表不存在、從沒收過、或查詢失敗時 ``material_news`` 是「資料不可用」，不會讓模擬盤中斷。
   本機 RSS 存檔（``data/news/rss_<日期>.json``）可以先用：只看當下已經收到的（``first_seen_at`` ≤ 查詢時間），
   重播過去的日子不會偷看後來才出現的新聞。
 - 模型摘要 ``ReasonSummarizer``：一檔一天一次、全市場類一天一次、每天最多 30 次呼叫、結果快取在檔案；
@@ -26,12 +27,59 @@ MaterialLookup = Callable[[str, dt.datetime], dict]
 
 
 def material_news_unavailable(symbol: str, at: dt.datetime) -> dict:
-    """重大訊息的預設實作：資料不可用（等 #133 接上）。"""
+    """重大訊息的預設實作：資料不可用。"""
     return {"status": "unavailable", "items": []}
 
 
+def _naive(text: str) -> Optional[dt.datetime]:
+    """ISO 時間字串轉成沒有時區的台灣時間；看不懂回 None。"""
+    try:
+        value = dt.datetime.fromisoformat(str(text).strip())
+    except ValueError:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(dt.timezone(dt.timedelta(hours=8)))
+    return value.replace(tzinfo=None)
+
+
+def material_news_lookup(root: Path, prev_session: str, *, db_path: Optional[Path] = None) -> MaterialLookup:
+    """把 #133 的 ``material_news_since_prev_close`` 包成重大訊息查詢（只讀資料庫、不連網）。
+
+    - 起算點要和模擬盤的前一個交易日一致：#133 的函式只會跳過週末，所以把 ``prev_session`` 與查詢日
+      之間的日子都當成休市日傳進去。
+    - 只回查詢當下已經收到的（``first_seen_at`` ≤ 查詢時間）；之後才回補進來的不算，重播時不會偷看。
+    - ``unavailable``：這段期間沒有任何公告，而且即時來源從沒收過、或上一次成功收集早於起算點
+      （分不出「沒有公告」與「沒有在收」）。查詢丟例外時由 ``LocalNews`` 記成 ``error``。
+    """
+    root = Path(root)
+    prev_day = dt.date.fromisoformat(prev_session)
+
+    def lookup(symbol: str, at: dt.datetime) -> dict:
+        from bot.material_news import material_news_since_prev_close
+
+        moment = at.replace(tzinfo=None) if at.tzinfo is None else _naive(at.isoformat())
+        holidays = [prev_day + dt.timedelta(days=n) for n in range(1, max((moment.date() - prev_day).days, 1))]
+        check = material_news_since_prev_close(symbol, moment, root=root, db_path=db_path, holidays=holidays)
+        items, late = [], 0
+        for row in check.items:
+            seen = _naive(row.get("first_seen_at") or "")
+            if seen is not None and seen > moment:
+                late += 1
+                continue
+            items.append({"title": str(row.get("subject") or ""), "url": "",
+                          "seen": str(row.get("first_seen_at") or "")[:19],
+                          "announced_at": str(row.get("announced_at") or ""),
+                          "clause": str(row.get("clause") or "")})
+        collected, start = _naive(check.last_collected_at or ""), _naive(check.window_start)
+        covered = collected is not None and start is not None and collected >= start
+        return {"status": "available" if items or covered else "unavailable", "items": items,
+                "last_collected_at": check.last_collected_at, "late_items": late}
+
+    return lookup
+
+
 class LocalNews:
-    """當天或前一個交易日收盤後的消息：本機 RSS 存檔 + 重大訊息介面（預設不可用）。"""
+    """當天或前一個交易日收盤後的消息：本機 RSS 存檔 + 重大訊息介面（沒給就是不可用）。"""
 
     def __init__(self, root: Path, prev_session: str, *, material: MaterialLookup = material_news_unavailable,
                  reload_seconds: float = 60.0):

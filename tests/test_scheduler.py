@@ -75,6 +75,40 @@ def test_scheduler_smile_watch_job_needs_config_file(tmp_path) -> None:
     assert (found.window_start, found.window_end) == (dt.time(9, 0), dt.time(13, 30))
 
 
+def test_scheduler_daytrade_paper_job_is_off_by_default_and_needs_config_file(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from bot.scheduler import QUOTE_STREAM_TIMEOUT_SECONDS, Scheduler
+
+    def job(**kw):
+        sch = Scheduler(_settings(**kw), project_root=tmp_path, dry_run=True)
+        return next((j for j in sch.jobs if j.name == "daytrade_paper"), None)
+
+    config = tmp_path / "config" / "daytrade_paper.json"
+    config.parent.mkdir()
+    assert job(scheduler_daytrade_paper_enabled=True) is None  # 沒有設定檔就不排
+    config.write_text('{"model_summary": false}', encoding="utf-8")
+    assert job() is None  # 預設關閉：有設定檔也不排
+    found = job(scheduler_daytrade_paper_enabled=True)
+    assert found.module == "bot.daytrade_paper" and not found.run_once_per_day and not found.market_hours_only
+    assert found.extra_args == ["live", "--root", str(tmp_path)]
+    assert (found.window_start, found.window_end) == (dt.time(8, 50), dt.time(13, 45))
+    sch = Scheduler(_settings(scheduler_daytrade_paper_enabled=True), project_root=tmp_path, dry_run=True)
+    weekday = dt.datetime(2026, 12, 24, 9, 0)
+    assert sch._job_eligible(found, weekday, once=False)
+    assert not sch._job_eligible(found, weekday.replace(hour=8, minute=40), once=False)
+    assert not sch._job_eligible(found, weekday.replace(hour=13, minute=50), once=False)
+    assert not sch._job_eligible(found, dt.datetime(2026, 12, 26, 9, 0), once=False)  # 週六
+
+    # 逾時比照串流：行程從 08:50 跑到 13:40 結算完才結束
+    timeouts = []
+    monkeypatch.setattr("bot.scheduler.run_with_deadline",
+                        lambda *args, **kwargs: timeouts.append(kwargs["timeout"]) or 0)
+    sch = Scheduler(_settings(scheduler_daytrade_paper_enabled=True), project_root=tmp_path)
+    assert sch._run_job(next(j for j in sch.jobs if j.name == "daytrade_paper")) == 0
+    assert timeouts == [QUOTE_STREAM_TIMEOUT_SECONDS]
+
+
 def test_paused_watch_is_not_eligible_but_other_jobs_are(tmp_path) -> None:
     from bot import watch_control
     from bot.scheduler import Scheduler

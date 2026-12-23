@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from bot.daytrade_paper import context as context_module
 from bot.daytrade_paper import feed, report, rules
 from bot.daytrade_paper.engine import Engine
-from bot.daytrade_paper.reasons import LocalNews, ReasonSummarizer
+from bot.daytrade_paper.reasons import LocalNews, ReasonSummarizer, material_news_lookup
 from bot.daytrade_paper.store import BASE_REL, DayStore
 from bot.runtime_state import atomic_json, read_json
 
@@ -51,7 +51,9 @@ class Session:
             (lambda: context) if context is not None else
             (lambda: context_module.build(self.root, date, tick_symbols=tick_symbols)))
         self.carry = self.store.carry_in()
-        self.news = news if news is not None else LocalNews(self.root, self.context["market"]["prev_session"])
+        self.news = news if news is not None else LocalNews(
+            self.root, self.context["market"]["prev_session"],
+            material=material_news_lookup(self.root, self.context["market"]["prev_session"]))
         self.engine = Engine(self.context, carry_in=self.carry["carries"],
                              book_realized=self.carry["book_realized"], news_lookup=self.news)
         self.log = self.store.events()

@@ -889,3 +889,87 @@ def test_module_never_touches_a_broker_or_sends_orders():
         text = path.read_text(encoding="utf-8")
         for banned in ("shioaji", "place_order", "SjBroker", "paper_broker", "api.login"):
             assert banned not in text, f"{path.name} 不應該出現 {banned}"
+
+
+# ------------------------------------------------------------ 重大訊息（#133）
+
+def material_db(root: Path, rows, *, collected: str = "") -> None:
+    import sqlite3
+
+    from bot import material_news
+
+    (root / "data" / "material_news").mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(root / "data" / "stock.db")
+    con.execute("CREATE TABLE material_news (ticker TEXT, announced_at TEXT, company TEXT DEFAULT '', "
+                "market TEXT DEFAULT '', subject TEXT, clause TEXT DEFAULT '', fact_date TEXT DEFAULT '', "
+                "description TEXT DEFAULT '', sources TEXT DEFAULT '', first_seen_at TEXT)")
+    con.executemany("INSERT INTO material_news (ticker, announced_at, subject, first_seen_at) VALUES (?, ?, ?, ?)", rows)
+    con.commit()
+    con.close()
+    if collected:
+        (root / "data" / "material_news" / "status.json").write_text(json.dumps(
+            {"sources": {material_news.SOURCE_REALTIME: {"last_ok_at": collected}}}), encoding="utf-8")
+
+
+def test_material_news_lookup_reads_the_database_without_looking_ahead(tmp_path):
+    material_db(tmp_path, [
+        ("AAA", "2026-12-23T12:00:00", "昨天盤中", "2026-12-23T12:01:00+08:00"),
+        ("AAA", "2026-12-23T17:30:00", "昨天收盤後", "2026-12-23T17:31:00+08:00"),
+        ("AAA", f"{DAY}T08:00:00", "今天早上公告、下午才收到", f"{DAY}T15:00:00+08:00"),
+        ("AAA", f"{DAY}T10:00:00", "查詢時間之後才公告", f"{DAY}T10:01:00+08:00"),
+        ("BBB", "2026-12-23T18:00:00", "別檔", "2026-12-23T18:01:00+08:00"),
+    ], collected=f"{DAY}T09:25:00+08:00")
+    lookup = reasons.material_news_lookup(tmp_path, "2026-12-23")
+    found = lookup("AAA", at("09:30:00"))
+    assert found["status"] == "available" and found["late_items"] == 1
+    assert [i["title"] for i in found["items"]] == ["昨天收盤後"]
+    assert found["items"][0]["announced_at"] == "2026-12-23T17:30:00"
+    # 沒有公告但有在收：查得到、沒有消息
+    assert lookup("CCC", at("09:30:00")) == {
+        "status": "available", "items": [], "last_collected_at": f"{DAY}T09:25:00+08:00", "late_items": 0}
+    merged = reasons.LocalNews(tmp_path, "2026-12-23", material=lookup)("AAA", at("09:30:00"))
+    assert merged["sources"]["material_news"] == "available"
+    assert [(i["source"], i["title"]) for i in merged["items"]] == [("material_news", "昨天收盤後")]
+
+
+def test_material_news_window_follows_the_previous_session_over_a_holiday(tmp_path):
+    # 前一個交易日是 12-22（12-23 休市）：12-22 收盤後的公告要算進來
+    material_db(tmp_path, [("AAA", "2026-12-22T16:00:00", "連假前收盤後", "2026-12-22T16:01:00+08:00"),
+                           ("AAA", "2026-12-22T11:00:00", "連假前盤中", "2026-12-22T11:01:00+08:00")],
+                collected=f"{DAY}T09:00:00+08:00")
+    found = reasons.material_news_lookup(tmp_path, "2026-12-22")("AAA", at("09:30:00"))
+    assert [i["title"] for i in found["items"]] == ["連假前收盤後"]
+    assert reasons.material_news_lookup(tmp_path, "2026-12-23")("AAA", at("09:30:00"))["items"] == []
+
+
+def test_material_news_is_unavailable_when_nothing_was_collected(tmp_path):
+    import sqlite3
+
+    at_time = at("09:30:00")
+    # 沒有資料庫
+    assert reasons.material_news_lookup(tmp_path / "none", "2026-12-23")("AAA", at_time)["status"] == "unavailable"
+    # 有資料庫、沒有這張表
+    (tmp_path / "a" / "data").mkdir(parents=True)
+    sqlite3.connect(tmp_path / "a" / "data" / "stock.db").close()
+    assert reasons.material_news_lookup(tmp_path / "a", "2026-12-23")("AAA", at_time)["status"] == "unavailable"
+    # 有表、但上一次成功收集早於前一個交易日收盤：分不出沒公告還是沒在收
+    material_db(tmp_path / "b", [], collected="2026-12-20T09:00:00+08:00")
+    assert reasons.material_news_lookup(tmp_path / "b", "2026-12-23")("AAA", at_time)["status"] == "unavailable"
+    # 資料庫檔壞掉：查詢丟例外，LocalNews 記成 error，不往外丟
+    (tmp_path / "c" / "data").mkdir(parents=True)
+    (tmp_path / "c" / "data" / "stock.db").write_bytes(b"not a database" * 100)
+    news = reasons.LocalNews(tmp_path / "c", "2026-12-23",
+                             material=reasons.material_news_lookup(tmp_path / "c", "2026-12-23"))
+    found = news("AAA", at_time)
+    assert found["sources"]["material_news"] == "error" and found["items"] == [] and found["status"] == "unavailable"
+
+
+def test_session_uses_the_material_news_database_by_default(tmp_path):
+    material_db(tmp_path, [("AAA", "2026-12-23T17:30:00", "昨天收盤後", "2026-12-23T17:31:00+08:00")],
+                collected=f"{DAY}T09:00:00+08:00")
+    context = make_context(("AAA",))
+    context["market"]["prev_session"] = "2026-12-23"
+    session = runner.Session(tmp_path, DAY, tmp_path / "book", context=context)
+    found = session.news("AAA", at("09:30:00"))
+    assert found["sources"]["material_news"] == "available"
+    assert [i["title"] for i in found["items"]] == ["昨天收盤後"]

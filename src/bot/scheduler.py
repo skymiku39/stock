@@ -552,6 +552,22 @@ class Scheduler:
                 window_start=dt.time(8, 30),
                 window_end=dt.time(13, 30),
             ))
+        daytrade_paper_config = Path(self.project_root) / "config" / "daytrade_paper.json"
+        if getattr(s, "scheduler_daytrade_paper_enabled", False) and daytrade_paper_config.exists():
+            # 當沖模擬盤（#105，只在內部記帳、不送委託、不登入券商）：追著串流寫的 tick 存檔讀，
+            # 從 08:50 跑到 13:40 結算完才結束，逾時比照串流。已經有一個在跑、或當天已經結算過時，
+            # 新啟動的立刻以 0 結束；中途死掉的下一分鐘重派，從存檔重建、不重複記帳。
+            # 視窗開到 13:45 是讓 13:40 前死掉的行程還有機會被重派來結算。
+            jobs.append(Job(
+                name="daytrade_paper",
+                console_script="",
+                module="bot.daytrade_paper",
+                interval_min=1,
+                market_hours_only=False,
+                extra_args=["live", "--root", str(self.project_root)],
+                window_start=dt.time(8, 50),
+                window_end=dt.time(13, 45),
+            ))
         if getattr(s, "scheduler_smile_mood_log_enabled", True):
             # 微笑情緒分數每日紀錄（只記錄、不下單）：09:30 與 13:00 各一個時段視窗。
             for name, start, end in (
@@ -731,7 +747,7 @@ class Scheduler:
             return 0
 
         timeout = (self.settings.scheduler_research_timeout_seconds if job.name == "research"
-                   else QUOTE_STREAM_TIMEOUT_SECONDS if job.name == "quote_stream"
+                   else QUOTE_STREAM_TIMEOUT_SECONDS if job.name in ("quote_stream", "daytrade_paper")
                    else MATERIAL_NEWS_TIMEOUT_SECONDS if job.name.startswith("material_news")
                    else self.settings.scheduler_job_timeout_seconds)
         env = _child_env(self.project_root)

@@ -544,6 +544,10 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 儀表板「今日當沖即時追蹤」的「報價狀態」欄就是這個品質（試撮／過期／收盤價／無報價／中間價）。只讀公開資料，不登入券商。
 永豐串流（`bot.quote_stream`，排程器平日 08:30～13:35 常駐、只訂閱行情不下單）在跑且 `config/quote_stream.json` 的 `serve_quotes` 為 true 時，
 報價層會先用串流的報價；查串流狀態用 `python -m bot.quote_stream --root C:\skymiku\stock --status`，tick 存在 `data/ticks/<日期>/`。
+當沖模擬盤（`bot.daytrade_paper`，#105）讀的就是這些 tick 存檔：`.env` 設 `SCHEDULER_DAYTRADE_PAPER_ENABLED=true`（預設 false）
+而且 `config/daytrade_paper.json` 存在時，排程器平日 08:50～13:40 常駐一個行程，只在內部記帳、不登入券商、不送委託，
+紀錄寫在 `data/daytrade_paper/`；串流沒有在跑的日子它沒有 tick 可讀，當天不會結算。改開關後要重啟排程器。
+查狀態用 `python -m bot.daytrade_paper status --root C:\skymiku\stock`，說明見 [daytrade-paper.md](daytrade-paper.md)。
 設計緣由見 [quote-strategy.md](quote-strategy.md)。手動查：
 
 ```powershell
