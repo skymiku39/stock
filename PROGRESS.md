@@ -146,6 +146,8 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     - 失敗的語句：`upsert_ingestion_run` 16 次（RSS、新聞、MOPS 存原始檔的第一步）、`upsert_evidence` 10 次（研究存國外來源證據）、開交易（`BEGIN`／`SAVEPOINT`，含結構初始化 4 次、LLM mirror 4 次）9 次、`bulk_upsert_price_bars` 5 次、`record_source_run` 4 次。
     - 有一筆確定等滿了 30 秒：12-18 10:21:12 新聞抓完、10:21:46 `start_ingestion` 才報鎖定。當時在跑、會寫資料庫的只有 daily_inputs（受害者）和 10:21:06 剛啟動的 research，握鎖的是 research 啟動後 40 秒內的某個動作，日誌看不出是哪一步。
     - 用暫存資料庫實驗（SQLite 3.50.4、WAL）確認另一種機制：延遲交易（`BEGIN`）裡「先讀再寫」，只要當下有別的行程在寫、或讀完之後別人提交過，寫入會**立刻**報 `database is locked`，完全不等 busy_timeout；「第一句就寫」或 `BEGIN IMMEDIATE` 才會等。`StockDB.transaction()` 預設是延遲交易。上面那些失敗有多少屬於這一種沒有查證（要看各呼叫端在交易裡有沒有先讀，或外層是否已經在交易中）。
+    - 再用日誌時間戳量「報鎖定的那一行」和前一行的間隔：daily_inputs、history_fetch、collection 的失敗幾乎都落在 33～41 秒（30 秒 busy_timeout 加上前後的工作），也就是**真的等滿 30 秒、有人握著寫入鎖**，不是上面「立刻失敗」那一種。所以先讀再寫只是已確認存在的風險，不是這些失敗的主因。
+    - 同一批日誌裡，research 與 collection 的「全市場月營收／估值／季報實體化」（`refresh_official` → `materialize_all_fundamentals`）每次要 9～17 分鐘，自己的統計也帶著 `database is locked`（例如 12-18 10:57 月營收 attempted 7,938、failed 4）；其他工作報鎖定的時段多半和它重疊。它是逐筆小交易＋寫入節流（每 2 秒讓 0.25 秒），照理不該讓別人等滿 30 秒，所以是嫌疑、不是結論。握鎖警告上線後先看這一段。
     - 已排除：research 每輪開頭的 `collect_daily_inputs` 和排程的 daily_inputs 不會同時收集（`data/.daily-inputs.lock` 檔案鎖＋新聞 300 秒、價格 1,800 秒內重用）。
     - 下一步：握鎖警告（`write transaction held the database for …`，寫在 `log/stock_db_<日期>.log` 與各工作的日誌）要等主工作目錄切到 master 才開始記；切換後過一兩天用 `grep "write transaction held" log/*` 看是誰。若結果是「沒有人握超過 15 秒、但仍有人報鎖定」，原因就是上面的先讀再寫，修法是把會寫入的最外層交易改成 `BEGIN IMMEDIATE`（要先逐一確認沒有呼叫端在交易裡做網路請求）。沒有先改，因為這會改變所有寫入的握鎖時間，要有證據再動。
 - **2026-12-23 合併 12-17 的 PR、夜間修正（使用者要求「把工作目錄以及相關的 PR 都完善並合併」，之後授權照自己的判斷做到凌晨三點）**：
