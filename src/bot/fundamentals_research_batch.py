@@ -16,9 +16,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from bot.fundamentals_fetcher import (
     DividendRecord,
@@ -89,6 +90,30 @@ _PACER = _SHARED_PACER
 def yield_to_other_writers() -> None:
     """相容的薄包裝：別處仍從這裡 import。實作在 bot.db_write_pacer。"""
     _PACER.tick()
+
+
+# 切片寫入遇到資料庫被鎖時，稍等再試的次數與間隔。
+LOCK_RETRIES = 3
+LOCK_RETRY_SECONDS = 2.0
+
+
+def _retry_when_locked(call: Callable[[], Any], *, sleep: Callable[[float], None] = time.sleep) -> Any:
+    """切片回報 ``database is locked`` 時稍等再試；其他結果（含其他原因的失敗）原樣回傳。
+
+    每日研究把「實體化有任何一筆失敗」當成官方資料沒收齊，下一輪會把四個全市場端點重抓、
+    整批重新實體化（2026-12-18 月營收一輪 7,938 筆裡 4 筆被鎖，那天因此重跑了好幾輪，
+    每輪十幾分鐘的連續寫入又讓別的工作更容易被鎖）。切片本身可以重做：已經寫好的會回 reused。
+    """
+    result = call()
+    for _ in range(LOCK_RETRIES):
+        if str(getattr(result, "status", "")) != "failed":
+            break
+        error = str(getattr(result, "error", "")).lower()
+        if "database is locked" not in error and "database is busy" not in error:
+            break
+        sleep(LOCK_RETRY_SECONDS)
+        result = call()
+    return result
 
 
 def _latest_documents(db: StockDB, source_prefix: str, *, include_history: bool = False) -> List[SourceDocumentRow]:
@@ -267,7 +292,7 @@ def _materialize_dividend(
         )
         stats.attempted += 1
         db.upsert_dividend_history(canonical)
-        result = materialize_dividend_slice(root=root, dividend=canonical, db=db)
+        result = _retry_when_locked(lambda: materialize_dividend_slice(root=root, dividend=canonical, db=db))
         stats.absorb(result.status, error=result.error)
         _PACER.tick()
     logger.info("full-market dividend materialize: %s", stats.to_dict())
@@ -333,7 +358,7 @@ def _materialize_monthly_revenue(
             if limit > 0 and stats.attempted >= limit:
                 return stats
             stats.attempted += 1
-            result = materialize_monthly_revenue_slice(
+            result = _retry_when_locked(lambda: materialize_monthly_revenue_slice(
                 root=root,
                 source_document_id=source.document_id,
                 symbol=parsed.ticker,
@@ -348,7 +373,7 @@ def _materialize_monthly_revenue(
                 retrieved_at=source.retrieved_at,
                 quality_status=source.quality_status,
                 db=db,
-            )
+            ))
             stats.absorb(result.status, error=result.error)
             _PACER.tick()
     logger.info("full-market monthly revenue materialize: %s", stats.to_dict())
@@ -403,7 +428,7 @@ def _materialize_valuation(
                 source_record_id=parsed.source_document_id,
             )
             db.upsert_valuation(canonical)
-            result = materialize_valuation_slice(root=root, valuation=canonical, db=db)
+            result = _retry_when_locked(lambda: materialize_valuation_slice(root=root, valuation=canonical, db=db))
             stats.absorb(result.status, error=result.error)
             _PACER.tick()
     logger.info("full-market valuation materialize: %s", stats.to_dict())
@@ -477,7 +502,7 @@ def _materialize_quarterly(
                 source_record_id=item.source_document_id,
             )
             db.upsert_quarterly_report(report)
-            result = materialize_quarterly_slice(root=root, report=report, db=db)
+            result = _retry_when_locked(lambda: materialize_quarterly_slice(root=root, report=report, db=db))
             stats.absorb(result.status, error=result.error)
             _PACER.tick()
     logger.info("full-market quarterly materialize: %s", stats.to_dict())
