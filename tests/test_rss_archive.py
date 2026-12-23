@@ -137,3 +137,18 @@ def test_feed_broken_for_other_reasons_still_raises():
         parse_feed_items(b"<rss><channel><item><title>x</title></channel></rss>")
     with pytest.raises(ET.ParseError):
         parse_feed_items(b"<rss><channel><item><title>A & B</titl></item></channel></rss>")
+
+
+def test_feed_with_illegal_control_character_is_repaired():
+    # 自由時報政治 2026-12-23：一則新聞的內文夾了 0x08（倒退鍵），XML 不允許，整份解析失敗。
+    from bot.web_search import parse_feed_items
+    feed = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+        '<item><title><![CDATA[新書發表會]]></title><link>https://news.ltn.com.tw/news/politics/1</link>'
+        '<description><![CDATA[先後主持行政、\x08立法兩院 A&B]]></description></item>'
+        '<item><title>第二則\ttab 保留</title><link>https://news.ltn.com.tw/news/politics/2</link></item>'
+        '</channel></rss>').encode("utf-8")
+    items = parse_feed_items(feed)
+    assert [item["url"][-1] for item in items] == ["1", "2"]
+    assert items[0]["desc"] == "先後主持行政、立法兩院 A&B"
+    assert "tab 保留" in items[1]["title"]
