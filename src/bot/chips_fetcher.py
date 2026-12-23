@@ -377,7 +377,13 @@ def _fetch_endpoint(
             rows = data.get("data") or []
             tables = data.get("tables") or []
             if not ((isinstance(fields, list) and isinstance(rows, list) and fields and rows) or tables):
-                log.warning("%s 回應缺少 fields/data/tables，拒絕快取", name)
+                stat = str(data.get("stat") or "").strip()
+                if stat and stat.upper() != "OK":
+                    # 交易所明確回覆「這天沒有資料」（還沒公布、非交易日、日期超過可查範圍）：
+                    # 不是格式異常，不記警告；一樣不快取，之後再查。
+                    log.info("%s %s 沒有資料（%s），不快取", name, date.isoformat(), stat[:60])
+                else:
+                    log.warning("%s 回應缺少 fields/data/tables，拒絕快取", name)
                 continue
             if not _capture_chip_response(
                 source=f"chips_twse_{name}",

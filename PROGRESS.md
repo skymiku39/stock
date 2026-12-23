@@ -134,6 +134,23 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 狀態：已於 2026-11-16 由 PR #21 合併。
 
 ## 進行中 / 下一步
+- **2026-12-23 下午 專案盤點（使用者：「檢查還有什麼需要完善、逐項完成、多開子任務」；每日研究在跑，所以只做唯讀稽核與相關測試）**：
+  - 做法：三個唯讀子任務分別查近三天日誌、文件與程式的落差、程式的未完成標記與測試缺口。已有其他對話在做的 #102、#132–#135 不重複。
+  - 已修（分支 `docs/readme-scheduler-sync`，沒有 issue、沒開 PR）：README 的排程工作清單補齊（原本只列 6 個）、新增「通知」小節與三項功能說明；`docs/operations.md` 把不存在的 `stock-daily-research` 改成 `python -m bot.daily_research`、串流時段寫精確；`config.py` 隔夜重點「不呼叫模型」的過時註解。
+  - 已修（分支 `fix/rss-chips-log-noise`，沒有 issue、沒開 PR）：
+    - 停用 RSS `nasdaq_markets`：12-17 起每次都讀取逾時（三天 216 次），12-23 用瀏覽器 UA 實測 12 秒仍無回應；每 5 分鐘的收集每次白等 8 秒。做法沿用 12-11 的 `DISABLED_RSS_FEEDS`，啟用中 90 → 89。
+    - 籌碼四個上市端點（三大法人、融資融券、借券、鉅額）每天 00:03 左右各記一次「回應缺少 fields/data/tables」警告：實測是交易所回 `stat: 查詢日期大於可查詢最大日期`（當天資料還沒公布），不是格式壞掉。改成 `stat` 不是 OK 時記 INFO、不記警告；`stat` 是 OK 卻沒內容才照舊警告。一樣不快取。
+    - 相關測試 134 passed。
+  - 查過、沒有動的：
+    - 12-23 08:30 `daily_inputs` 的 `schema lock timeout` 發生在當天的結構初始化修正（`4a8a34c`）與主工作目錄切 master 之前；12-23 中午後日誌沒有再出現 `database is locked`。
+    - `nextday_draft` 在 `scheduler_status.json` 一直是 `interrupted`（2026-10-13）：這個工作預設停用，只是舊狀態沒清；#135 的規則會把 14 天沒動靜的工作當成停用。
+    - RSS 其餘失敗（三天約 76 次，30 個來源）分散在不相關的主機，`fed_press`、`ctee_stock` 的 404 在 12-23 實測都回 200，判斷是偶發，沒有處理。
+    - 盯盤 12-23 13:28 MIS 逾時、1514「沒有可用的當日報價」12 次：集中在收盤前後，只發生一次，先觀察。
+    - 程式裡沒有 TODO／FIXME／NotImplementedError。只有 `except: pass` 的地方有 86 處，沒有逐一檢視；`risk_guard.py:300`（刪除 kill switch 檔失敗被吞）在真實委託（#106）前值得看一次。
+    - 模組名稱沒出現在任何測試裡的有 20 個（多數是 CLI 入口，最大的是 `intraday_backtest_cli.py` 361 行、`candle_patterns.py` 319 行、`process_runner.py` 250 行），沒有補測試。
+    - CI 只跑 `stock-test unit`（Python 3.11，ubuntu 與 windows），master 最近四次都通過。
+  - 待使用者決定：兩個分支要不要合併；已合併、留著沒刪的 worktree（`agent-a3e272d81b4587c5e`、`intraday-drop`、`overnight-research`）要不要清；#134、#135 的分支（另一個對話做的）要不要開 PR。
+  - Discord 現況（12-23 下午）：bot 已加進「股票投資討論」，使用者新開頻道「機器人通知」（`1585186516442030090`）並填進 `DISCORD_CHANNEL_IDS`；bot 在該頻道四項權限都有。`DISCORD_USER_ID` 使用者決定先不動（xyz445120 還沒加）。還沒送過測試訊息。
 - **2026-12-23 Discord 通知加上伺服器頻道與多位私訊對象（使用者：「希望可以串到別的地方，以及給其他人看到」；使用者 12-23 要求合併，merge commit `daafbdd`，沒有 issue 所以沒開 PR；分支與 worktree 已刪除）**：
   - 使用者用選項決定：先做 Discord 伺服器頻道；給其他人看的內容是**全部，含盯盤提醒**（已告知會露出持股、成本與停損位置）。
   - 做法：`DiscordNotifier` 多一個 `channel_ids`，新設定 `DISCORD_CHANNEL_IDS`；`DISCORD_USER_ID` 也可以用逗號填多個。三個呼叫端（盯盤、隔夜重點、研究摘要）都帶上頻道。設定步驟在 `docs/operations.md` 4.4.1。

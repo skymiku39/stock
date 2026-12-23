@@ -282,7 +282,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 **RSS 存檔**寫在 `data/news/rss_<日期>.json`，依網址去重、累積當天看過的項目；
 每個來源的狀態在同一個檔案的 `feeds`。停用的來源（`web_search.DISABLED_RSS_FEEDS`，2026-12-11 起是
-Guardian 兩個與 Euronews 一個，長期回 403）不抓，也不計入 `feeds_total`、`feeds_failed` 與新鮮度檢查；
+Guardian 兩個與 Euronews 一個，長期回 403；2026-12-23 起加上 Nasdaq 一個，連線逾時）不抓，也不計入 `feeds_total`、`feeds_failed` 與新鮮度檢查；
 設定仍保留，恢復方式見 [data-sources.md](data-sources.md) 的「停用的 RSS 來源」。手動執行：
 
 ```powershell
