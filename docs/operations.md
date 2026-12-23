@@ -368,6 +368,34 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 查詢函式：`averages(db, 代號清單, 迄日, 交易日數)` 每檔的零股日均成交股數、金額、有成交的天數。篩選報告（`bot.lowprice_screen`）的「零股日均(股)」欄用它，只當參考、不是門檻。
 
+**全市場重大訊息**（#133，`bot.material_news`；只收資料、不下單）由排程器的兩個工作收集，不屬於每日收集管線：
+
+| 工作 | 什麼時候跑 | 內容 |
+|---|---|---|
+| `material_news` | 平日 08:30–13:35，每 `SCHEDULER_MATERIAL_NEWS_INTERVAL_MIN` 分鐘（預設 5） | 抓一次 MOPS 即時重大訊息頁（一次請求），當天的新公告寫進 `material_news` |
+| `material_news_full` | 每天整天（含假日），每 `SCHEDULER_MATERIAL_NEWS_FULL_INTERVAL_MIN` 分鐘（預設 60） | 即時頁＋上市、上櫃 OpenAPI（今天這一版收過就跳過）＋最近 7 天裡還沒補過的日期各查一次 MOPS 依日期頁 |
+
+- 為什麼盤中是 5 分鐘：公告要幾分鐘才會出現在即時頁，抓得更密拿不到更新的資料，而 MOPS 對密集請求會回安全性阻擋頁；5 分鐘一天約 60 次請求。
+- 為什麼完整收集每小時、含假日：兩個 OpenAPI 隔天才出前一天的公告；公告高峰在收盤後 17:30–22:00，即時頁只列當天，
+  要在當天結束前抓到才不會漏。電腦關機漏掉的日子，開機後下一次完整收集會用依日期頁補回最近 7 天。
+- 逾時：收集程式自己一輪最多 120 秒（`--deadline-seconds`），沒做完的日期留到下一輪；排程器另有 300 秒的上限。
+- 失敗：各來源互不影響，成功的照常寫入；有任何來源失敗時結束碼是 1，排程器照一般工作重試
+  （`SCHEDULER_FAILURE_RETRY_SECONDS`、`SCHEDULER_FAILURE_MAX_RETRIES`）。被 MOPS 擋下、欄位改了、不是預期的頁面都算失敗，不會當成「沒有公告」。
+- 狀態在 `data\material_news\status.json`：每個來源的 `last_ok_at`、`last_error`、`latest_announced_at`，以及補過的日期 `daily_done`。
+- 新鮮度檢查的「重大訊息（全市場）」：最新公告日落後 1 個工作日警告、3 個工作日算落後（交易日 10 點前不要求有當天的公告）；
+  即時來源盤中超過 3 個間隔（15 分鐘）、其他時間超過 3 小時沒有成功也會警告。`stock-validate` 的「重大訊息累積」檢查資料庫是否在累積。
+- 停用：`SCHEDULER_MATERIAL_NEWS_INTERVAL_MIN=0`（兩個工作都停）；只停完整收集用 `SCHEDULER_MATERIAL_NEWS_FULL_INTERVAL_MIN=0`。改完要重啟排程器。
+
+手動執行、回補一段日期（每天一次請求、請求之間停 3 秒）、查某一檔：
+
+```powershell
+.venv\Scripts\python.exe -m bot.material_news --root C:\skymiku\stock --mode full
+.venv\Scripts\python.exe -m bot.material_news --root C:\skymiku\stock --mode backfill --start 2026-10-21 --end 2026-12-22
+.venv\Scripts\python.exe -m bot.material_news --root C:\skymiku\stock --query 2330 --at 2026-12-23T10:15:00
+```
+
+查詢函式 `material_news_since_prev_close(代號, 時間, root=...)` 回傳「當天或前一個交易日收盤後」有沒有重大訊息與清單，簽名與欄位在 `docs/data-sources.md` 的「重大訊息定時收集」。
+
 **資產負債表與現金流量**（#69）每日收集會自動收「最新已知的一季」（法定期限隔天起；資料庫已有就不連線）。
 來源是公開資訊觀測站的全市場彙總（資產負債表 `ajax_t163sb05`、現金流量表 `ajax_t163sb20`），存 `quarterly_balance`，
 不動 `quarterly_report`。金額單位仟元；現金流量是年初至當季累計；已有的列不覆寫。回補區間、看名單的涵蓋情形：
@@ -911,9 +939,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
 
-### 4.4.1 Discord 私訊通知
+### 4.4.1 Discord 通知（私訊與伺服器頻道）
 
-盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
+盯盤提醒、美股隔夜重點（morning 那次）與每日研究摘要會同時送 Discord。目的地有兩種，可以並用：
+`DISCORD_USER_ID`（私訊對象）與 `DISCORD_CHANNEL_IDS`（伺服器頻道，頻道裡的人都看得到），兩者都能用逗號分隔填多個。
+沒設定 `DISCORD_BOT_TOKEN`，或兩種目的地都沒填，就略過。
+每個目的地收到的內容相同，**包含盯盤提醒（會露出持股、成本與停損位置）**；不想公開就不要把頻道 ID 填進來。
+同一則訊息每個目的地各送一次、互不影響；有任何一個送到就算送出（不會整批重送，已收到的人不會收到第二則），
+沒送到的記一行 `Discord 沒送到的目的地（共 N 個，送到 M 個）：頻道 <ID>`。
 失敗只記 `Discord 發送失敗：HTTP …`（連線例外記 `Discord 發送例外：<例外類別>`），不影響本機通知、Telegram 與盯盤。日誌不記 token。
 被限流且等待 5 秒內、或 5xx 時重試一次。
 
@@ -927,6 +960,16 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 6. 測試：`uv run python -m bot.discord_notify --test "測試訊息"`。回「Discord 已送出」就完成；
    失敗看 `log/notifier_*.log`：代碼 50007 是 bot 沒和你在同一個伺服器或私訊被關，HTTP 401 是 token 錯。
 7. 盯盤與隔夜重點在下一次啟動時讀到新設定，不用重啟排程器。
+
+要發到伺服器頻道（給其他人看）：
+1. 把 bot 加進那個伺服器：Developer Portal → OAuth2 → URL Generator，Scopes 勾 `bot`，Bot Permissions 勾
+   View Channels、Send Messages、Embed Links、Attach Files，用產生的網址選伺服器（要有該伺服器的「管理伺服器」權限）。
+   bot 不能自己用 `discord.gg` 邀請連結加入。
+2. 頻道如果是私人頻道，或對 @everyone 關了傳送訊息，在頻道的權限設定裡把 bot（或它的身分組）加進來並允許上面四項。
+3. 在頻道上按右鍵 →「複製頻道 ID」，填到 `.env` 的 `DISCORD_CHANNEL_IDS`（多個用逗號分隔）。
+4. 用第 6 步的指令測試（每個目的地都會收到一則）。代碼 50001 是 bot 不在那個伺服器或看不到頻道，50013 是權限不足，
+   10003 是頻道 ID 錯。
+5. 要讓別的伺服器也收到：把頻道設成公告頻道，對方按「追蹤」即可，程式不用改。
 
 ### 4.4.2 Gemini 網頁閘道（LLM 提供者）
 

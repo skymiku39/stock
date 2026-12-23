@@ -1,8 +1,15 @@
-"""DiscordNotifier -- 透過 Discord bot 私訊推播通知（介面與 TelegramNotifier 的 enabled／send／send_plain 相同）。
+"""DiscordNotifier -- 透過 Discord bot 推播通知（介面與 TelegramNotifier 的 enabled／send／send_plain 相同）。
 
-做法：先用 `POST /users/@me/channels` 取得與使用者的私訊頻道（同一個程序內快取），
-再 `POST /channels/{id}/messages` 送出。bot 必須和使用者在同一個伺服器裡，
-而且使用者在那個伺服器允許「來自伺服器成員的私人訊息」，否則 Discord 回 403（代碼 50007）。
+目的地有兩種，可以同時有多個（`DISCORD_USER_ID`、`DISCORD_CHANNEL_IDS` 都能用逗號分隔填多個）：
+
+- 私訊：先用 `POST /users/@me/channels` 取得與使用者的私訊頻道（同一個程序內快取），
+  再 `POST /channels/{id}/messages` 送出。bot 必須和使用者在同一個伺服器裡，
+  而且使用者在那個伺服器允許「來自伺服器成員的私人訊息」，否則 Discord 回 403（代碼 50007）。
+- 伺服器頻道：直接 `POST /channels/{id}/messages`。bot 要在那個伺服器裡，而且在該頻道有
+  「檢視頻道、傳送訊息、嵌入連結、附加檔案」權限，否則回 403（代碼 50001 或 50013）。
+
+同一則訊息每個目的地各送一次，互不影響；只要有一個送到就回 True（呼叫端因此不會整批重送、
+已經收到的人不會收到第二則），沒送到的目的地記一行警告。
 
     python -m bot.discord_notify --test "測試訊息"   # 送一則測試私訊，不印 token
 
@@ -28,6 +35,14 @@ SERVER_ERROR_WAIT = 1.0  # 5xx（Discord 端暫時性錯誤）時等這麼久重
 _TAG = re.compile(r"</?(?:b|i|u|s|pre|code)>", re.IGNORECASE)
 
 
+def parse_ids(value) -> list:
+    """把「1, 2；3」這種字串（或清單）整理成不重複的 ID 清單，順序不變。"""
+    if not value:
+        return []
+    parts = re.split(r"[\s,;，；]+", value) if isinstance(value, str) else [str(v) for v in value]
+    return list(dict.fromkeys(p.strip() for p in parts if p and p.strip()))
+
+
 def to_discord_text(text: str) -> str:
     """把 Telegram 用的 HTML 標記拿掉，並截到 Discord 的長度上限。"""
     plain = _TAG.sub("", str(text))
@@ -40,15 +55,20 @@ def to_discord_text(text: str) -> str:
 class DiscordNotifier:
     def __init__(self, bot_token: str = "", user_id: str = "",
                  logger: Optional[logging.Logger] = None, session=None,
-                 sleep=time.sleep):
+                 sleep=time.sleep, channel_ids="") -> None:
         self.bot_token = (bot_token or "").strip()
-        self.user_id = (user_id or "").strip()
+        self.user_ids = parse_ids(user_id)
+        self.channel_ids = parse_ids(channel_ids)
+        self.user_id = self.user_ids[0] if self.user_ids else ""
         self.logger = logger or get_logger("notifier")
         self._session = session or requests.Session()
         self._sleep = sleep
-        self._channel_id = ""
+        self._dm_channels: dict = {}  # 使用者 ID -> 私訊頻道 ID
         self._lock = threading.Lock()
-        self._enabled = bool(self.bot_token and self.user_id)
+        # 私訊在前、頻道在後：頻道出問題不會拖慢本人收到的那一則
+        self._targets = ([("user", u) for u in self.user_ids]
+                         + [("channel", c) for c in self.channel_ids])
+        self._enabled = bool(self.bot_token and self._targets)
 
     @property
     def enabled(self) -> bool:
@@ -64,21 +84,12 @@ class DiscordNotifier:
         """同步送出，回傳是否成功；未設定回 False。不拋例外。"""
         if not self._enabled:
             return False
-        try:
-            with self._lock:
-                channel = self._dm_channel()
-                if not channel:
-                    return False
-                sent = self._post(f"{API_BASE}/channels/{channel}/messages",
-                                  {"content": to_discord_text(text),
-                                   "allowed_mentions": {"parse": []}}) is not None
-            if sent:
-                # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
-                self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
-            return sent
-        except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
-            self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
-            return False
+        payload = {"content": to_discord_text(text), "allowed_mentions": {"parse": []}}
+        sent = self._deliver(lambda url: self._post(url, payload) is not None)
+        if sent:
+            # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
+            self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
+        return sent
 
     def send_embed(self, embed: dict, *, image: Optional[bytes] = None,
                    image_name: str = "chart.png", content: str = "") -> bool:
@@ -91,28 +102,41 @@ class DiscordNotifier:
         payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
         if content:
             payload["content"] = to_discord_text(content)
-        try:
-            with self._lock:
-                channel = self._dm_channel()
-                if not channel:
-                    return False
-                url = f"{API_BASE}/channels/{channel}/messages"
-                if image:
-                    payload["attachments"] = [{"id": 0, "filename": image_name}]
-                    sent = self._post(url, payload, files={
-                        "files[0]": (image_name, image, "image/png")}) is not None
-                else:
-                    sent = self._post(url, payload) is not None
-            if sent:
-                # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
-                self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
-                                 str(embed.get("title") or "")[:60])
-            return sent
-        except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
-            self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
-            return False
+        if image:
+            payload["attachments"] = [{"id": 0, "filename": image_name}]
+
+        def post(url: str) -> bool:
+            if image:  # 每個目的地各建一份 files：requests 送過一次後不能重用
+                return self._post(url, payload, files={
+                    "files[0]": (image_name, image, "image/png")}) is not None
+            return self._post(url, payload) is not None
+
+        sent = self._deliver(post)
+        if sent:
+            # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
+            self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
+                             str(embed.get("title") or "")[:60])
+        return sent
 
     # ------------------------------------------------------------------
+
+    def _deliver(self, post) -> bool:
+        """每個目的地各送一次（互不影響）；有任何一個送到就回 True。不拋例外。"""
+        delivered, missed = 0, []
+        with self._lock:
+            for kind, target in self._targets:
+                try:
+                    channel = self._dm_channel(target) if kind == "user" else target
+                    if channel and post(f"{API_BASE}/channels/{channel}/messages"):
+                        delivered += 1
+                        continue
+                except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
+                    self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
+                missed.append(f"{'私訊' if kind == 'user' else '頻道'} {target}")
+        if missed and len(self._targets) > 1:  # 只有一個目的地時，上面的失敗原因已經夠清楚
+            self.logger.warning("Discord 沒送到的目的地（共 %d 個，送到 %d 個）：%s",
+                                len(self._targets), delivered, "、".join(missed))
+        return delivered > 0
 
     def _headers(self, *, json_body: bool = True) -> dict:
         headers = {"Authorization": f"Bot {self.bot_token}",
@@ -121,13 +145,13 @@ class DiscordNotifier:
             headers["Content-Type"] = "application/json"
         return headers
 
-    def _dm_channel(self) -> str:
-        if not self._channel_id:
-            data = self._post(f"{API_BASE}/users/@me/channels", {"recipient_id": self.user_id})
-            self._channel_id = str((data or {}).get("id") or "")
-            if data is not None and not self._channel_id:  # 失敗時 _post 已記過原因
+    def _dm_channel(self, user_id: str) -> str:
+        if not self._dm_channels.get(user_id):
+            data = self._post(f"{API_BASE}/users/@me/channels", {"recipient_id": user_id})
+            self._dm_channels[user_id] = str((data or {}).get("id") or "")
+            if data is not None and not self._dm_channels[user_id]:  # 失敗時 _post 已記過原因
                 self.logger.warning("Discord 沒有回傳私訊頻道的 id，無法送出")
-        return self._channel_id
+        return self._dm_channels[user_id]
 
     def _post(self, url: str, payload: dict, files: Optional[dict] = None) -> Optional[dict]:
         for attempt in range(2):
@@ -168,7 +192,9 @@ def _error_hint(resp) -> str:
     except (ValueError, AttributeError):
         code = None
     hints = {50007: "（無法私訊：bot 要和你在同一個伺服器，並允許伺服器成員私訊）",
-             10013: "（找不到這個使用者 ID）", 0: ""}
+             10013: "（找不到這個使用者 ID）", 10003: "（找不到這個頻道 ID）",
+             50001: "（看不到這個頻道：bot 要先加進那個伺服器，並有該頻道的「檢視頻道」權限）",
+             50013: "（權限不足：給 bot 該頻道的傳送訊息、嵌入連結、附加檔案權限）", 0: ""}
     if resp.status_code == 401:
         return "（token 無效）"
     return f"，代碼 {code}{hints.get(code, '')}" if code else ""
@@ -181,18 +207,21 @@ def main(argv=None) -> int:
     from bot.utils import configure_utf8_stdio
 
     configure_utf8_stdio()
-    p = argparse.ArgumentParser(description="Discord 私訊通知測試")
+    p = argparse.ArgumentParser(description="Discord 通知測試（私訊與頻道每個目的地都送一則）")
     p.add_argument("--test", metavar="訊息", required=True, help="送出的測試訊息")
     args = p.parse_args(argv)
     s = Settings()
-    n = DiscordNotifier(s.discord_bot_token, s.discord_user_id)
+    n = DiscordNotifier(s.discord_bot_token, s.discord_user_id,
+                        channel_ids=s.discord_channel_ids)
     if not n.enabled:
-        print("Discord 未設定（DISCORD_BOT_TOKEN 或 DISCORD_USER_ID 為空），未送出")
+        print("Discord 未設定（DISCORD_BOT_TOKEN 為空，或 DISCORD_USER_ID、DISCORD_CHANNEL_IDS 都沒填），未送出")
         return 1
     if n.send_plain(args.test):
-        print("Discord 已送出")
+        print(f"Discord 已送出（目的地：私訊 {len(n.user_ids)} 個、頻道 {len(n.channel_ids)} 個；"
+              "有沒送到的會記在 log/notifier_*.log）")
         return 0
-    print("Discord 送出失敗（看 log/notifier_*.log 的原因；常見是 bot 沒和你在同一個伺服器）")
+    print("Discord 送出失敗（看 log/notifier_*.log 的原因；常見是 bot 沒和你在同一個伺服器，"
+          "或沒有那個頻道的權限）")
     return 1
 
 

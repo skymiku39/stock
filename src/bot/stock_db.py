@@ -1200,6 +1200,30 @@ _INTERNAL_SCHEMA: Dict[str, str] = {
             PRIMARY KEY (snapshot_date, market, symbol, status)
         )
     """,
+    # #133 全市場重大訊息（一則公告一列；announced_at 是台灣時間的發言日期與時間）。
+    # 同一則公告會從即時頁、OpenAPI、依日期查詢各來一次：主鍵相同只補空欄位，不新增列。
+    "material_news": """
+        CREATE TABLE IF NOT EXISTS material_news (
+            ticker           TEXT NOT NULL,
+            announced_at     TEXT NOT NULL,
+            subject_key      TEXT NOT NULL,
+            announced_date   TEXT NOT NULL,
+            company          TEXT NOT NULL DEFAULT '',
+            market           TEXT NOT NULL DEFAULT '',
+            subject          TEXT NOT NULL DEFAULT '',
+            clause           TEXT NOT NULL DEFAULT '',
+            fact_date        TEXT NOT NULL DEFAULT '',
+            description      TEXT NOT NULL DEFAULT '',
+            source           TEXT NOT NULL DEFAULT '',
+            sources          TEXT NOT NULL DEFAULT '',
+            source_url       TEXT NOT NULL DEFAULT '',
+            source_record_id TEXT NOT NULL DEFAULT '',
+            first_seen_at    TEXT NOT NULL DEFAULT '',
+            retrieved_at     TEXT NOT NULL DEFAULT '',
+            quality_status   TEXT NOT NULL DEFAULT 'unknown',
+            PRIMARY KEY (ticker, announced_at, subject_key)
+        )
+    """,
     # #70 盤中零股每日行情：單位是股與元；不含盤後零股。
     "odd_lot_daily": """
         CREATE TABLE IF NOT EXISTS odd_lot_daily (
