@@ -846,8 +846,10 @@ uv run stock-scheduler --dry-run  # 只印排程計畫，不實際執行
 
 - 出口有本機通知 (Windows 桌面)、Telegram、Discord 三種。
 - Discord 可私訊 (`DISCORD_USER_ID`)，也可發到伺服器頻道 (`DISCORD_CHANNEL_IDS`)，兩者都能用逗號填多個。
-- Telegram 與 Discord 會收到美股隔夜重點、每日研究摘要、盯盤提醒；本機通知不含每日研究摘要。
-- 發到頻道的內容與私訊相同，**包含盯盤提醒裡的持股、成本與停損位置**。
+- Telegram 與 Discord 私訊會收到美股隔夜重點、每日研究摘要、盯盤提醒；本機通知不含每日研究摘要。
+- `DISCORD_CHANNEL_IDS` 的頻道只會收到美股隔夜重點（與測試訊息）；盯盤提醒（券商實際庫存）、每日研究摘要、系統異常與看門狗通知只私訊 `DISCORD_USER_ID` 的第一個人。
+- 模擬盤的交易事件私訊同一個人，另外送到 `DISCORD_TRADE_CHANNEL_IDS`（留空就只私訊；`SIMULATION=false` 時一律只私訊）。
+- Discord 送出成功的日誌會列出實際送到的目的地數量，例如 `（送到：私訊 1 個、頻道 1 個）`。
 - 設定步驟見 [docs/operations.md](docs/operations.md) 的 4.4 (Telegram) 與 4.4.1 (Discord)。
 
 ### 零股下單流程測試 (stock-oddlot-test)

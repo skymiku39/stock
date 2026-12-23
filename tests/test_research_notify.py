@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from bot import daily_research as daily
 from bot import research_notify as rn
@@ -160,3 +161,13 @@ def test_text_separates_symbols_that_are_never_researched_from_pending_ones():
     assert "不研究（重跑也不會變）：同公司重複代號 1、該市場沒有財報來源 1" in text
     # 舊的 status.json 沒有新欄位時，沿用排除檔數
     assert "不研究 1 檔" in rn.summary_text(_state(completed=3, excluded=["X HK"]))
+
+
+def test_default_discord_only_messages_the_owner(tmp_path: Path, monkeypatch):
+    from bot.discord_notify import DiscordNotifier
+
+    used = []
+    monkeypatch.setattr(DiscordNotifier, "send_plain", lambda self, text: used.append(self) or True)
+    settings = SimpleNamespace(discord_bot_token="T", discord_user_id="42,43", discord_channel_ids="700")
+    assert rn.notify(tmp_path, _state(completed=3), settings=settings, telegram=Chan())
+    assert [(n.user_ids, n.channel_ids) for n in used] == [(["42"], [])]

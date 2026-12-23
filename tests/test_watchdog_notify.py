@@ -131,3 +131,13 @@ def test_transitional_statuses_neither_alarm_nor_recover(status):
     assert plan({'scheduler': _state(status)}, record, later) == ('', record)
     text, records = plan({'scheduler': _state('healthy')}, record, later)
     assert '排程器：已恢復正常' in text and records == {}
+
+
+def test_default_discord_only_messages_the_owner(tmp_path, monkeypatch):
+    from bot.discord_notify import DiscordNotifier
+
+    used = []
+    monkeypatch.setattr(DiscordNotifier, "send_plain", lambda self, text: used.append(self) or True)
+    settings = SimpleNamespace(discord_bot_token="T", discord_user_id="42,43", discord_channel_ids="700")
+    run(tmp_path, {'scheduler': _state('recovering')}, settings=settings, telegram=Channel(), now=NOW)
+    assert [(n.user_ids, n.channel_ids) for n in used] == [(["42"], [])]

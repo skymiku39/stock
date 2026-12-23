@@ -75,9 +75,8 @@ def run(root: Path, services: Dict[str, dict], *, settings: Any = None, telegram
             from bot.notifier import TelegramNotifier
             telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id, logger=logger)
         if discord is None:
-            from bot.discord_notify import DiscordNotifier
-            discord = DiscordNotifier(settings.discord_bot_token, settings.discord_user_id,
-                                      channel_ids=settings.discord_channel_ids, logger=logger)
+            from bot.discord_notify import owner_notifier
+            discord = owner_notifier(settings.discord_bot_token, settings.discord_user_id, logger=logger)
         if _deliver(text, [telegram, discord], logger):
             atomic_json(root / STATE_REL, {"services": records})
         else:

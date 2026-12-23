@@ -364,3 +364,66 @@ def test_background_send_gives_up_after_all_resends(caplog):
 def test_background_send_never_raises():
     n, _ = _notifier([])  # 假 session 沒有回應可給：pop 丟 IndexError
     n._send_with_resend("x")
+
+
+# --- 私人內容只私訊擁有者、成功日誌列出目的地數量 ---
+
+def test_owner_notifier_only_messages_the_first_user_and_no_channel():
+    session = FakeSession([FakeResp(200, {"id": "d1"}), FakeResp(200, {})])
+    n = dn.owner_notifier("TOKEN123", "42, 43", logging.getLogger("t-discord"), session=session)
+    assert n.user_ids == ["42"] and n.channel_ids == []
+    assert n.send_plain("持股") is True
+    assert [c["url"].removeprefix(dn.API_BASE) for c in session.calls] == [
+        "/users/@me/channels", "/channels/d1/messages"]
+    assert session.calls[0]["json"] == {"recipient_id": "42"}
+
+
+@pytest.mark.parametrize("user_id", ["", None, " , "])
+def test_owner_notifier_without_user_is_disabled(user_id):
+    assert not dn.owner_notifier("TOKEN123", user_id, session=FakeSession([])).enabled
+
+
+def test_success_log_counts_destinations_by_kind(caplog):
+    n, _ = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(200, {})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("標題\n第二行") is True
+    assert "Discord 已送出：標題（送到：私訊 1 個、頻道 1 個）" in caplog.text
+
+
+def test_success_log_counts_only_delivered_destinations(caplog):
+    n, _ = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(403, {"code": 50001})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("標題") is True
+    assert "Discord 已送出：標題（送到：私訊 1 個、頻道 0 個）" in caplog.text
+
+
+def test_embed_success_log_counts_delivered_destinations(caplog):
+    n, _ = _multi([FakeResp(403, {"code": 50007}), FakeResp(200, {})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_embed({"title": "卡片"}, image=b"png") is True
+    assert "Discord 已送出（卡片＋圖）：卡片（送到：私訊 0 個、頻道 1 個）" in caplog.text
+
+
+def test_smile_watch_wires_discord_to_the_owner_only(tmp_path, monkeypatch):
+    from bot import smile_watch
+    from bot.config import Settings
+
+    settings = Settings(_env_file=None, telegram_bot_token="", telegram_chat_id="",
+                        discord_bot_token="T", discord_user_id="42,43", discord_channel_ids="700",
+                        local_notify_enabled=False)
+    monkeypatch.setattr("bot.config.Settings", lambda: settings)
+    built = []
+
+    class Stop(Exception):
+        pass
+
+    real = dn.owner_notifier
+
+    def spy(*args, **kwargs):
+        built.append(real(*args, **kwargs))
+        raise Stop  # 建好通知器就停下，不進盯盤迴圈
+
+    monkeypatch.setattr(dn, "owner_notifier", spy)
+    with pytest.raises(Stop):
+        smile_watch._watch(SimpleNamespace(once=False), [], tmp_path, logging.getLogger("t-discord"))
+    assert built[0].user_ids == ["42"] and built[0].channel_ids == []

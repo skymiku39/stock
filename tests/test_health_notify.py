@@ -233,3 +233,16 @@ def test_check_is_not_recovered_in_a_round_where_a_check_itself_crashed(tmp_path
     checks.clear()
     text = _run(tmp_path, tg, dc, 0.75)
     assert "已恢復：\n- 日 K：" in text and "檢查失敗" not in text
+
+
+def test_default_discord_only_messages_the_owner(tmp_path, checks, monkeypatch):
+    from bot.discord_notify import DiscordNotifier
+
+    used = []
+    monkeypatch.setattr(DiscordNotifier, "send_plain", lambda self, text: used.append(self) or True)
+    settings = Settings(_env_file=None, discord_bot_token="T", discord_user_id="42,43",
+                        discord_channel_ids="700")
+    checks.append(_check("日 K"))
+    for hours in (0.0, 0.25):
+        hn.run(tmp_path, settings=settings, telegram=Chan(), now=NOW + dt.timedelta(hours=hours))
+    assert [(n.user_ids, n.channel_ids) for n in used] == [(["42"], [])]

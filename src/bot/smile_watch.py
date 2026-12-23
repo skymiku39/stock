@@ -695,7 +695,7 @@ def _watch(args, targets, root: Path, logger) -> int:
     from bot.config import Settings
     from bot.local_notify import LocalNotifier
     from bot.market_source import TwsePublicMarketSource
-    from bot.discord_notify import DiscordNotifier
+    from bot.discord_notify import owner_notifier
     from bot.notifier import TelegramNotifier
 
     base_settings = Settings()
@@ -731,8 +731,7 @@ def _watch(args, targets, root: Path, logger) -> int:
     notifier = TelegramNotifier(base_settings.telegram_bot_token, base_settings.telegram_chat_id,
                                 logger)
     local = LocalNotifier(base_settings.local_notify_enabled, logger=logger)
-    discord = DiscordNotifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger,
-                              channel_ids=base_settings.discord_channel_ids)
+    discord = owner_notifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger)
     senders = [n.send for n in (notifier, local, discord) if n.enabled]
 
     notify_all = make_notify_all(

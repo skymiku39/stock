@@ -262,7 +262,9 @@ class Settings(BaseSettings):
     # --- Discord bot（token 加上至少一個目的地才啟用；見 bot/discord_notify.py）---
     discord_bot_token: str = ""
     discord_user_id: str = ""      # 私訊對象的使用者 ID，可用逗號分隔填多個
-    discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到
+    discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到（只收美股隔夜重點）
+    # 模擬盤交易事件另外送的頻道（可多個；留空＝只私訊擁有者）。只在 SIMULATION=true 時使用
+    discord_trade_channel_ids: str = ""
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---
     local_notify_enabled: bool = True
 

@@ -167,3 +167,37 @@ def test_strategy_wires_discord_only_when_configured(tmp_path, discord_token, ex
                                     publisher=create_event_bus(enable_logging=False),
                                     wire_handlers=False)
     assert len(strategy.notifier._extra_senders) == expected
+
+
+def test_strategy_sends_trading_events_to_the_owner_only(tmp_path):
+    from bot.config import Settings
+    from bot.events import create_event_bus
+    from bot.strategy_configurable import ConfigurableStrategy
+
+    settings = Settings(_env_file=None, run_mode="watch", simulation=True,
+                        telegram_bot_token="", telegram_chat_id="",
+                        discord_bot_token="D-TOKEN", discord_user_id="42,43",
+                        discord_channel_ids="700", report_output_dir=str(tmp_path))
+    strategy = ConfigurableStrategy(broker=None, settings=settings, project_root=tmp_path,
+                                    publisher=create_event_bus(enable_logging=False),
+                                    wire_handlers=False)
+    discord = strategy.notifier._extra_senders[0].__self__
+    assert discord.user_ids == ["42"] and discord.channel_ids == []
+
+
+@pytest.mark.parametrize("simulation, expected", [(True, ["900"]), (False, [])])
+def test_strategy_adds_the_trade_channel_only_in_simulation(tmp_path, simulation, expected):
+    from bot.config import Settings
+    from bot.events import create_event_bus
+    from bot.strategy_configurable import ConfigurableStrategy
+
+    settings = Settings(_env_file=None, run_mode="watch", simulation=simulation,
+                        telegram_bot_token="", telegram_chat_id="",
+                        discord_bot_token="D-TOKEN", discord_user_id="42,43",
+                        discord_channel_ids="700", discord_trade_channel_ids="900",
+                        report_output_dir=str(tmp_path))
+    strategy = ConfigurableStrategy(broker=None, settings=settings, project_root=tmp_path,
+                                    publisher=create_event_bus(enable_logging=False),
+                                    wire_handlers=False)
+    discord = strategy.notifier._extra_senders[0].__self__
+    assert discord.user_ids == ["42"] and discord.channel_ids == expected

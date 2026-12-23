@@ -63,6 +63,14 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
 - 2026-12-15 以前的完成紀錄與過程紀錄已搬到 `docs/archive/progress-2026-11-06_2026-12-15.md`（內容沒有改寫）；要查舊決策的原因與數字時再讀。
 
 ## 進行中 / 下一步
+- **2026-12-23 傍晚 Discord 私人內容只私訊擁有者（使用者：「私人的那個只發我就好」「庫存都發我，進模擬的都可以發」；分支 `feat/discord-private-routing`，疊在 `integration/notify-2026-12-23` 上，worktree `.claude/worktrees/discord-private-routing`；沒有 issue、還沒合併）**：
+  - 起因：頻道與私訊原本收到完全相同的內容，頻道裡的人會看到券商實際庫存的成本與停損價。
+  - 做法：`discord_notify.owner_notifier` 只私訊 `DISCORD_USER_ID` 的第一個人。盯盤提醒、每日研究摘要、系統異常、看門狗通知改用它；`DISCORD_CHANNEL_IDS` 的頻道只剩美股隔夜重點與測試訊息。
+  - 模擬盤交易事件：私訊擁有者，另外送到新設定 `DISCORD_TRADE_CHANNEL_IDS`（留空＝只私訊）。決策：另開一個設定、不直接併進 `DISCORD_CHANNEL_IDS`。為什麼：交易事件一天可能很多則（啟動、買賣、收盤、風控擋下），會把隔夜重點洗掉；要同一個頻道填同一個 ID 就好。`SIMULATION=false` 時不看這個設定、一律只私訊（真實部位不公開）。
+  - 決策：擁有者＝`DISCORD_USER_ID` 的第一個 ID。之後加第二個私訊對象（例如 xyz445120）要排在後面，那個人只會收到隔夜重點。
+  - 成功日誌結尾加上實際送到的目的地：`Discord 已送出：…（送到：私訊 1 個、頻道 1 個）`，之後不用再靠人眼確認頻道有沒有收到。
+  - 相關測試 250 passed（沒跑全套）。`.env` 沒動：`DISCORD_TRADE_CHANNEL_IDS` 要使用者自己填。
+  - 沒做：盯盤名單補 1513（券商庫存 12-23 只有 1513、1514；要使用者給 1513 的標準價）。使用者另外列的「系統異常通知」已由 #135、#137 做完，沒有重做。
 - **2026-12-23 #133 全市場重大訊息定時收集（分支 `claude/fix-133-material-news-collection-a80945`，還沒合併、沒開 PR）**：
   - 10 月後沒有新資料的原因：**沒有被觸發，寫入路徑沒壞**。正式庫 `ingestion_runs` 裡重大訊息三個來源共 2,030 次全部是 `ok`、沒有失敗紀錄，最後一次是 2026-10-20 18:56；抓取只掛在 `ask`、`stock-auto-research --llm-only`、儀表板按鈕，每日研究改走 `daily_research` 之後就沒有任何排程會呼叫它。
   - 12-23 實測端點：上市 `t187ap04_L` 與上櫃 `mopsfin_t187ap04_O` 兩個 OpenAPI **都是隔天才出前一天的公告**（出表日期 12-23、發言日期全是 12-22），盤中抓不到當天的；MOPS 即時重大訊息頁 `ajax_t05sr01_1` 才有當天的（15:02 的公告 15:06 已列出，只列當天）；MOPS 依日期頁 `ajax_t05st02` 查 D 日回 D-1 日 17:30 之後到 D 日整天，12-22 上市 163、上櫃 69 則，和兩個 OpenAPI 完全相同。
@@ -91,7 +99,7 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     - CI 只跑 `stock-test unit`（Python 3.11，ubuntu 與 windows），master 最近四次都通過。
   - 12-23 傍晚使用者說「合併進 master」：兩個分支都已合併（`PROGRESS.md` 與 #133 的條目衝突，兩邊都保留）、分支與 worktree 已刪。當時每日研究還在跑，合併後只跑相關測試，全套交給 CI。
   - 待使用者決定：已合併、留著沒刪的 worktree（`agent-a3e272d81b4587c5e`、`intraday-drop`、`overnight-research`）要不要清；#134、#135 的分支（另一個對話做的）要不要開 PR。
-  - Discord 現況（12-23 下午）：bot 已加進「股票投資討論」，使用者新開頻道「機器人通知」（`1585186516442030090`）並填進 `DISCORD_CHANNEL_IDS`；bot 在該頻道四項權限都有。`DISCORD_USER_ID` 使用者決定先不動（xyz445120 還沒加）。還沒送過測試訊息。
+  - Discord 現況（12-23 下午）：bot 已加進「股票投資討論」，使用者新開頻道「機器人通知」（`1585186516442030090`）並填進 `DISCORD_CHANNEL_IDS`；bot 在該頻道四項權限都有。`DISCORD_USER_ID` 使用者決定先不動（xyz445120 還沒加）。12-23 17:51 送了一則測試訊息（`python -m bot.discord_notify --test`），使用者確認私訊與頻道都有收到。
 - **2026-12-23 通知管道補齊（issue #136；分支 `feat/136-notify-channels`，疊在 `feat/135-health-notify` 上，worktree `.claude/worktrees/notify-channels`；還沒開 PR、還沒合併）**：
   - Telegram 的背景送出（`src/bot/notifier.py` 的 `send`）比照 #134：暫時性失敗（429、5xx、連線或逾時）依序等 30 秒、2 分鐘、5 分鐘補送，開頭標「（補送，原訂 HH:MM）」；連線建立失敗在單次請求內重試一次；token 無效這類不補送。`_post` 的回傳改成 True／None（暫時性）／False（永久性），`send_plain` 仍回傳 bool。盯盤提醒的 Telegram 那邊因此也有補送。
   - 交易通知同時送 Discord：`TelegramNotifier` 多一個 `extra_senders`，`strategy.py` 在 Discord 有設定時把 `DiscordNotifier.send` 掛上去。決策：轉送做在 `send` 這一層而不是逐個 `notify_*`。為什麼：改動最小；代價是「進場被風控擋下」與 `NotifyRequested`（例如撤單連續失敗）也會送到 Discord，判斷這些本來就該看到。交易、下單、風控邏輯沒動。

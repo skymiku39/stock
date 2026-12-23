@@ -11,6 +11,14 @@
 同一則訊息每個目的地各送一次，互不影響；只要有一個送到就回 True（呼叫端因此不會整批重送、
 已經收到的人不會收到第二則），沒送到的目的地記一行警告。
 
+哪些內容送哪裡（頻道裡的其他人看得到，私人內容不能進頻道）：
+- 只私訊擁有者（`DISCORD_USER_ID` 的第一個人，用 `owner_notifier`）：盯盤提醒（券商實際庫存）、
+  每日研究摘要、系統異常、看門狗通知。
+- 私訊擁有者，另外加送 `DISCORD_TRADE_CHANNEL_IDS`：模擬盤的交易事件（`SIMULATION=true` 時；
+  真實委託只私訊擁有者）。
+- 送所有目的地（直接用 `DiscordNotifier` 帶 `channel_ids`）：美股隔夜重點，以及測試訊息
+  （`--test`、儀表板）。`DISCORD_CHANNEL_IDS` 的頻道只會收到這兩類。
+
 失敗時的處理（#134）：
 - 單次請求：被限流（等待 ≤ 5 秒）、5xx、連線建立失敗各重試一次。讀取逾時不在這一層重試
   （對方可能已經收到，馬上再送會重複）。
@@ -62,6 +70,12 @@ def to_discord_text(text: str) -> str:
     return plain
 
 
+def _delivered_to(targets: list, missed: list) -> str:
+    """成功日誌用：targets 中實際送到的目的地數量（私訊、頻道分開算）。"""
+    kinds = [kind for kind, target in targets if (kind, target) not in missed]
+    return f"（送到：私訊 {kinds.count('user')} 個、頻道 {kinds.count('channel')} 個）"
+
+
 class DiscordNotifier:
     def __init__(self, bot_token: str = "", user_id: str = "",
                  logger: Optional[logging.Logger] = None, session=None,
@@ -105,7 +119,8 @@ class DiscordNotifier:
         missed, retryable = self._deliver(lambda url: self._post(url, payload) is not None, targets)
         if len(missed) < len(targets):
             # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
-            self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
+            self.logger.info("Discord 已送出：%s%s", (text.strip().splitlines() or [""])[0][:60],
+                             _delivered_to(targets, missed))
         return missed, retryable
 
     def _send_with_resend(self, text: str) -> None:
@@ -151,8 +166,8 @@ class DiscordNotifier:
         sent = len(missed) < len(self._targets)
         if sent:
             # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
-            self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
-                             str(embed.get("title") or "")[:60])
+            self.logger.info("Discord 已送出（卡片%s）：%s%s", "＋圖" if image else "",
+                             str(embed.get("title") or "")[:60], _delivered_to(self._targets, missed))
         return sent
 
     # ------------------------------------------------------------------
@@ -232,6 +247,14 @@ class DiscordNotifier:
             except ValueError:
                 return {}
         return None
+
+
+def owner_notifier(bot_token: str = "", user_id="", logger=None, **kwargs) -> DiscordNotifier:
+    """私人內容用：只私訊 DISCORD_USER_ID 的第一個人（擁有者），不送其他私訊對象。
+
+    預設不送伺服器頻道；呼叫端明確傳 channel_ids 時才加送（模擬盤交易事件用）。
+    """
+    return DiscordNotifier(bot_token, (parse_ids(user_id) or [""])[0], logger, **kwargs)
 
 
 def _retry_after(resp) -> Optional[float]:
