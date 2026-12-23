@@ -107,3 +107,27 @@ def test_chip_summary_counts_market_days_and_missing_dates(monkeypatch):
     assert summary.market_days == 1
     assert summary.market_missing_dates == ["2026-11-16", "2026-11-17"]
     assert len(summary.rows) == 1
+
+
+def test_no_data_reply_is_not_cached_and_not_a_warning(tmp_path, caplog):
+    import logging
+
+    def reply(payload):
+        session = Mock()
+        session.get.return_value.status_code = 200
+        session.get.return_value.content = b"{}"
+        session.get.return_value.json.return_value = payload
+        return session
+
+    day = dt.date(2026, 12, 24)
+    log = logging.getLogger("t-chips")
+    with caplog.at_level(logging.INFO, logger="t-chips"):
+        assert chips._fetch_endpoint("qfii_daily", day, root=tmp_path, logger=log, session=reply(
+            {"stat": "查詢日期大於可查詢最大日期，請重新查詢!", "total": 0})) is None
+    assert not chips._cache_path("qfii_daily", day, tmp_path).exists()
+    assert [r.levelname for r in caplog.records] == ["INFO"] and "沒有資料" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="t-chips"):  # stat 是 OK 卻沒有內容：格式異常，照舊警告
+        assert chips._fetch_endpoint("margin_balance", day, root=tmp_path, logger=log,
+                                     session=reply({"stat": "OK"})) is None
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "拒絕快取" in caplog.text

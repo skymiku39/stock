@@ -51,14 +51,16 @@ def test_disabled_feeds_are_not_fetched_or_counted_as_failed(tmp_path, monkeypat
 
     now = dt.datetime(2026, 12, 11, 10, tzinfo=dt.timezone(dt.timedelta(hours=8)))
     monkeypatch.setattr(rss_archive, "now_tw", lambda: now)
-    disabled = {"guardian_business", "guardian_world", "euronews_business"}
+    refused = {"guardian_business", "guardian_world", "euronews_business"}
+    disabled = refused | {"nasdaq_markets"}
     assert set(ws.DISABLED_RSS_FEEDS) == disabled
-    assert all("2026-12-11" in reason and "403" in reason for reason in ws.DISABLED_RSS_FEEDS.values())
+    assert all("2026-12-11" in ws.DISABLED_RSS_FEEDS[n] and "403" in ws.DISABLED_RSS_FEEDS[n] for n in refused)
+    assert "2026-12-23" in ws.DISABLED_RSS_FEEDS["nasdaq_markets"] and "逾時" in ws.DISABLED_RSS_FEEDS["nasdaq_markets"]
     kept = {f.name: f for f in ws.ALL_RSS_FEEDS if f.name in disabled}      # 設定保留，方便日後恢復
     assert set(kept) == disabled
     assert all(not f.enabled and f.disabled_reason and f.url.startswith("https://") for f in kept.values())
     assert not disabled & {f.name for f in ws.RSS_FEEDS}
-    assert all(f.enabled for f in ws.RSS_FEEDS) and len(ws.RSS_FEEDS) == len(ws.ALL_RSS_FEEDS) - 3
+    assert all(f.enabled for f in ws.RSS_FEEDS) and len(ws.RSS_FEEDS) == len(ws.ALL_RSS_FEEDS) - len(disabled)
 
     # 昨天的存檔還記著它們長期失敗；今天的存檔與摘要不應再把它們算成失敗。
     rss_archive.archive_path(tmp_path, "2026-12-10").parent.mkdir(parents=True)
