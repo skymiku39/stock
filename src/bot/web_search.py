@@ -638,12 +638,25 @@ def _escape_bare_ampersands(content: bytes) -> bytes:
                     for part in parts)
 
 
+# XML 1.0 不允許的控制字元（Tab、換行、歸位以外的 0x00–0x1F）。
+_ILLEGAL_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _repair_feed(content: bytes) -> bytes:
+    """解析失敗時的修補：拿掉 XML 不允許的控制字元，再補跳脫 CDATA 以外的 &。
+
+    自由時報政治 RSS 2026-12-23 有一則新聞的內文夾了一個 0x08（倒退鍵），整份解析不了。
+    只在標準解析失敗後才用，正常的 feed 不會被改動。
+    """
+    return _escape_bare_ampersands(_ILLEGAL_CONTROL.sub(b"", content))
+
+
 def parse_feed_items(content: bytes) -> List[Dict[str, str]]:
     """解析 RSS <item> 與 Atom <entry>，回傳 title/url/desc/published。"""
     try:
         root_el = ET.fromstring(content)
     except ET.ParseError:
-        repaired = _escape_bare_ampersands(content)
+        repaired = _repair_feed(content)
         if repaired == content:
             raise
         root_el = ET.fromstring(repaired)
