@@ -579,6 +579,16 @@ class Scheduler:
                 market_hours_only=False,
                 extra_args=["--root", str(self.project_root)],
             ))
+        if getattr(s, "log_retention_days", 0) > 0:
+            # 每天清一次超過保留天數的舊日誌；預設 0 不建立工作。
+            jobs.append(Job(
+                name="log_cleanup",
+                console_script="",
+                module="bot.log_cleanup",
+                interval_min=1440,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root)],
+            ))
         return jobs
 
     # ------------------------------------------------------------------
