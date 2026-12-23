@@ -22,6 +22,9 @@
 - **交易紀錄匯出** -- 收盤後自動匯出 CSV 至 `data/` 目錄
 - **訊號與報表匯出** -- watch/report 模式匯出 would-buy/sell 訊號及分析損益
 - **Telegram 通知** -- 買賣/停損停利/收盤摘要即時推播到手機
+- **美股隔夜重點** -- 平日早上整理美股行情、台指期夜盤與隔夜美國新聞並推播；見 [docs/operations.md](docs/operations.md)「〇・七、美股隔夜重點」
+- **實際持股盯盤 (smile_watch)** -- 用微笑規則盯券商帳戶的持股，只提醒、不下單；見 [docs/operations.md](docs/operations.md)「〇・四、實際持股的微笑盯盤」
+- **永豐串流 tick 存檔 (quote_stream)** -- 只訂閱行情、不下單，tick 落地到 `data/ticks/`；見 [docs/operations.md](docs/operations.md)「〇・三、每日資料收集與新鮮度檢查」
 - **模擬模式** -- `SIMULATION=true` 即可使用模擬環境測試
 - **Web 儀表板** -- `stock-dashboard` 啟動 Streamlit 介面，一站瀏覽所有功能
 - **主動式 ETF 跟單** -- 內建 **27 檔主動式 `*A` ETF + ALI006（安聯台灣科技基金）＝ 28 筆** 持股追蹤清單（見 `src/bot/active_etf.py` 的 `DEFAULT_ACTIVE_ETFS`；可被 `data/active_etfs.json` 覆寫）
@@ -806,18 +809,46 @@ uv run stock-scheduler --dry-run  # 只印排程計畫，不實際執行
 ```
 
 - **macro** 任務：定期呼叫 `stock-macro-update` 刷新行情/總經 (預設每 30 分，不打 LLM)。
-- **research** 任務：定期呼叫 `stock-auto-research` 跑完整研究管線 (預設每 240 分，含 LLM 簡報)。
+- **research** 任務：預設執行 `bot.auto_research` 跑完整研究管線 (預設每 240 分，含 LLM 簡報)；
+  `SCHEDULER_DAILY_ALL_ENABLED=true` 時改為執行 `bot.daily_research` (預設每 30 分，含週末)。
   預設每輪最多完整研究 12 檔缺少或過期快取的個股，並輪替延後名單；12 小時有效快取會略過。
   可用 `SCHEDULER_RESEARCH_MAX_TICKERS` 調整，設為 `0` 代表不設上限。也會回頭重抓**新掛牌 ETF**持股。
 - **company** 任務：定期呼叫 `stock-company-update` 補齊公司基本資料 (名稱/**產業別**/上市日，預設一天一次)。
   解決持股分析與查資料頁面大量顯示「未分類」、名稱空白的問題。
 - **fundamentals** 任務：定期呼叫 `stock-fundamentals-refresh` 慢速刷新基本面佇列 (預設每 360 分)。
-- **cloud_sync** 任務：定期呼叫 `stock-cloud-sync` 同步 Google Sheets (需設定 `GOOGLE_*`，見 `docs/cloud_sync_setup.md`)。
+- **cloud_sync** 任務：定期呼叫 `stock-cloud-sync` 同步 Google Sheets (預設停用；需設定 `GOOGLE_*`，見 `docs/cloud_sync_setup.md`)。
 - **monitor** 托管 (選用，`SCHEDULER_SUPERVISE_MONITOR=true`)：開盤自動啟動 `stock-bot` 監測子行程、收盤自動停止。
+- **daily_inputs** 任務：收集新聞、RSS、日 K 等不需模型的資料 (每 5 分；預設停用，隨 `SCHEDULER_DAILY_ALL_ENABLED` 啟用)。
+- **collection** 任務：收集 ETF 持股、籌碼、官方財務 (每 60 分；預設停用，同上)。
+- **history_fetch** 任務：分批補歷史日 K (平日 14:00～23:00，每 60 分；預設啟用)。
+- **intraday** 任務：產生當沖戰情室報告 (平日 08:30～14:30 一次；預設停用)。
+- **nextday_draft** 任務：明日預備清單盤後初版 (平日 14:00～18:00 一次；預設停用)。
+- **nextday_update** 任務：明日預備清單凌晨更新版 (平日 02:00～06:00 一次；預設停用)。
+- **overnight_brief** 任務：美股隔夜重點 (平日 08:00～08:49 一次；預設啟用)。
+- **overnight_brief_update** 任務：開盤前更新隔夜重點 (平日 08:50～10:00 一次；預設啟用)。
+- **finmind_crosscheck** 任務：用 FinMind 核對月營收與損益表 (平日 21:00～23:30 一次；預設啟用，沒有 `FINMIND_TOKEN` 就略過)。
+- **fmp_fundamentals** 任務：收集 FMP 美股財報 (每 360 分檢查、每週抓一輪；預設啟用，沒有 `FMP_API_KEY` 不送請求)。
+- **massive_news** 任務：收集 Massive 美股新聞 (平日 07:50～07:59 一次；預設啟用，有 `MASSIVE_API_KEY` 才排)。
+- **massive_news_update** 任務：同上的第二次收集 (平日 08:40～08:49 一次；條件同上)。
+- **marketaux_sentiment** 任務：收集個股隔夜情緒 (平日 07:40～07:59 一次；預設啟用，有 `MARKETAUX_API_TOKEN` 才排)。
+- **watch_snapshot** 任務：儲存約 10 元熱度與期貨快照 (平日 08:30～14:30，依設定間隔、最少 5 分；預設停用)。
+- **smile_watch** 任務：實際持股盯盤，只提醒 (平日 09:00～13:30；預設啟用，有 `config/smile_watch.json` 才排)。
+- **smile_mood_log** 任務：記錄微笑情緒分數 (平日 09:30～10:00 一次；預設啟用)。
+- **smile_mood_log_update** 任務：同上的第二次紀錄 (平日 13:00～13:25 一次；預設啟用)。
+- **quote_stream** 任務：永豐串流行情與 tick 存檔 (平日 08:30～13:30 之間啟動、跑到 13:35；預設啟用，有 `config/quote_stream.json` 才排)。
+- macro、fundamentals、watch_snapshot 與舊 research 設定受交易時段限制 (平日 08:30～14:30；前兩者與舊 research 可用 `SCHEDULER_MARKET_HOURS_ONLY=false` 解除)。
 - 各任務間隔、是否只在交易時段執行，皆由 `.env` 的 `SCHEDULER_*` 控制 (見 `.env.example`)。
 - 排程器以作業系統檔案鎖避免第二個程序重複執行；Windows 常駐工作設定見 [docs/automation-plan.md](docs/automation-plan.md)。
 
 > 請在「登入時常駐 daemon」與「外部定時觸發 `--once`」兩種模式中擇一。此 Windows 環境採用登入時常駐；不要同時設定兩種觸發。
+
+### 通知
+
+- 出口有本機通知 (Windows 桌面)、Telegram、Discord 三種。
+- Discord 可私訊 (`DISCORD_USER_ID`)，也可發到伺服器頻道 (`DISCORD_CHANNEL_IDS`)，兩者都能用逗號填多個。
+- Telegram 與 Discord 會收到美股隔夜重點、每日研究摘要、盯盤提醒；本機通知不含每日研究摘要。
+- 發到頻道的內容與私訊相同，**包含盯盤提醒裡的持股、成本與停損位置**。
+- 設定步驟見 [docs/operations.md](docs/operations.md) 的 4.4 (Telegram) 與 4.4.1 (Discord)。
 
 ### 零股下單流程測試 (stock-oddlot-test)
 

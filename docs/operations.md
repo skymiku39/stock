@@ -514,7 +514,7 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 後備順序是 MIS → 富果（有 `FUGLE_API_KEY` 才用）→ 資料庫最近一個交易日的收盤價。每筆報價帶來源、報價時間、年齡與品質：
 `live`（盤中、夠新）、`indicative`（試撮時段，不是成交價）、`delayed`（盤中但超過 5 分鐘）、`close`（收盤後或後備的收盤價）、`none`。
 儀表板「今日當沖即時追蹤」的「報價狀態」欄就是這個品質（試撮／過期／收盤價／無報價／中間價）。只讀公開資料，不登入券商。
-永豐串流（`bot.quote_stream`，排程器平日 08:30～13:35 常駐、只訂閱行情不下單）在跑且 `config/quote_stream.json` 的 `serve_quotes` 為 true 時，
+永豐串流（`bot.quote_stream`，只訂閱行情不下單；排程器平日只在 08:30～13:30 之間啟動它，帶 `--until 13:35`，已在跑的會跑到 13:35）在跑且 `config/quote_stream.json` 的 `serve_quotes` 為 true 時，
 報價層會先用串流的報價；查串流狀態用 `python -m bot.quote_stream --root C:\skymiku\stock --status`，tick 存在 `data/ticks/<日期>/`。
 設計緣由見 [quote-strategy.md](quote-strategy.md)。手動查：
 
@@ -988,7 +988,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 日誌與狀態檔不記金鑰。
 
 **每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
-- 只有每日研究（`stock-daily-research` 會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
+- 只有每日研究（`python -m bot.daily_research`，每日全追蹤模式下排程的 `research` 工作就是它；會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
 - 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
 - 等待：批次還沒結束時研究回 3，`status.json` 的 `phase`／`outcome` 是 `waiting_batch`、`next_retry_epoch` 是下次查詢時間（`CLAUDE_API_BATCH_POLL_SECONDS`，預設 600 秒）；排程器的研究工作顯示 `waiting`，到時間就回來查，不必等滿 `SCHEDULER_DAILY_ALL_INTERVAL_MIN`。這段期間不送研究摘要通知。
 - 取回：結果依 `custom_id` 對應，驗證、計次、寫報告與同步路徑相同；執行紀錄（JSONL、`llm_runs`）格式不變，`usage` 多 `processing: "batch"` 與 `batch_id`，`latency_ms` 是送出到取回的時間。拒答的那一批立刻改走同步（有後援）重送一次；`invalid_request` 計一次失敗；伺服器錯誤、過期不計次，留給下一輪同步重送；等待期間輸入資料變了的標的也改走同步。
