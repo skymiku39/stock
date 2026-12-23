@@ -176,6 +176,12 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 決策：通知過的工作異常要等工作到 `succeeded`／`partial`／`waiting` 才算恢復。為什麼：失敗後重試中的狀態是 `running`，照字面判斷會先報「已恢復」再報一次異常；研究一輪幾小時，很容易碰到。`partial` 算恢復是因為研究幾乎每天都停在部分完成，否則永遠不會恢復。
   - 已知限制：排程器自己停掉時不會通知（它是排程器的工作）；沒有靜音時段；連假的資料落後會被當成異常；每 15 分鐘多一個 `log/scheduler_health_notify_*.log`（一天約 96 個，日誌目錄目前沒有清理機制）。
   - 驗證：`tests/test_health_notify.py` 21 個測試，加上排程器、設定、新鮮度相關測試共 106 個通過。沒有跑全套測試，沒有對正式資料執行，沒有實際送出訊息。**要重啟排程器才會開始跑**（併入「待使用者決定」的排程器重啟）。
+- **2026-12-23 看門狗的服務異常通知（issue #137；分支 `feat/137-watchdog-notify`，疊在 `feat/135-health-notify` 上，worktree `.claude/worktrees/watchdog-notify`；還沒開 PR、還沒合併）**：
+  - 起因：#135 的系統異常通知由排程器執行，排程器自己停掉時沒有任何管道會通知。
+  - 新增 `src/bot/watchdog_notify.py`，看門狗在檢查與重啟之後呼叫：服務進入確定的異常（`recovering`、`cooldown`、`blocked`）送 Telegram 與 Discord，狀態改變再送一次，超過 24 小時再提醒，通知過的服務回到正常送一則恢復；全部頻道失敗時下一輪再送。紀錄在 `data/watchdog_notify.json`（自己的鎖，不碰看門狗的狀態檔）。新增 `--no-notify`；`--observe-only` 與維護模式不送。
+  - 決策：`starting`、`suspect`、`waiting_for_job`、`unidentified` 不發通知、也不算恢復。為什麼：不排除的話一次重啟會連發四則，開機寬限期也會多一則；`unidentified` 在一般權限的終端機手動執行時很常見，不是確定的異常。
+  - 已知限制：看門狗自己執行失敗（例如 `stock_service_control.ps1 -Action inspect` 出錯）時沒有服務狀態可送，不會通知；看門狗的排程上限是 1 分鐘（`scripts/install_stock_background.ps1:50`），網路很慢時可能在寫紀錄前被砍，下一輪會重送一次。通知出任何例外都不影響看門狗的輸出、結束碼與重啟。
+  - 驗證：看門狗與通知相關測試 47 個通過。沒有執行看門狗本身，沒有啟動或停止任何服務。合併並更新主工作目錄後，排程的看門狗下一次執行就會用到（不必重啟排程器）。
 - **2026-12-23 Discord 通知的連線重試與盯盤提醒補送（issue #134；分支 `fix/134-discord-resend`，worktree `.claude/worktrees/discord-resend`；還沒開 PR、還沒合併）**：
   - 起因：使用者問 Discord 機器人還缺什麼。盤點發現三種通知裡盯盤提醒最有時效性、保護卻最少：走背景執行緒的 `send`，送失敗只記日誌；連線失敗完全不重試。
   - 改動（`src/bot/discord_notify.py`）：`_post` 連線建立失敗（`requests.ConnectionError`，含連線逾時）等 1 秒重試一次；`send` 改成暫時性失敗時在背景依序等 30 秒、2 分鐘、5 分鐘補送，只補沒送到的目的地，訊息開頭標「（補送，原訂 HH:MM）」；補上錯誤代碼 50278 的提示。`send_plain`、`send_embed` 的回傳與行為不變。
