@@ -553,6 +553,9 @@ class Settings(BaseSettings):
     # 系統異常主動通知（bot.health_notify）：工作失敗或資料落後時送到 Telegram／Discord。
     scheduler_health_notify_enabled: bool = True
     scheduler_health_notify_interval_min: int = Field(default=15, ge=5)
+    # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；0＝不清理。
+    # 刪除既有檔案要使用者自己開。
+    log_retention_days: int = Field(default=0, ge=0)
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:

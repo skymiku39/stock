@@ -1181,7 +1181,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 ### 每週
 
-- 檢查 `log/` 目錄大小，清理過舊的 log
+- 檢查 `log/` 目錄大小；沒開自動清理時手動清理過舊的 log（見「六、清理命令」）
 - 檢查 `data/` 目錄，備份交易紀錄
 - 備份本地 SQLite：`uv run stock-db-backup`（預設保留最近 14 份於 `data/backups/`）；
   從其他工作目錄執行時使用 `uv run stock-db-backup --root C:\\skymiku\\stock --json`
@@ -1206,6 +1206,19 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
   未登錄或狀態不明的收據一律照舊重算 hash；`--apply` 前仍會重新驗證每一份待套用的 raw。
 
 ## 六、清理命令
+
+### 舊日誌
+
+`bot.log_cleanup` 刪除 `log/`（含子目錄）裡超過指定天數沒修改的檔案；目錄留著，不跟隨符號連結與
+junction，使用中或沒有權限的檔案略過。預設 `LOG_RETENTION_DAYS=0`，不清理。
+
+1. 先看會刪多少（不刪任何檔案）：
+   `uv run python -m bot.log_cleanup --root . --days 30 --dry-run`
+2. 確認數量後在 `.env` 設 `LOG_RETENTION_DAYS=30`，重啟排程器才生效；之後排程工作 `log_cleanup`
+   每天執行一次。
+3. 要立刻清一次就拿掉 `--dry-run`。刪掉的檔案無法復原。
+
+備用的手動指令（只清 `log/` 最上層的 `*.log`）與其他清理：
 
 ```powershell
 # 清理 30 天前的 log
