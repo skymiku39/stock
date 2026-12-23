@@ -40,6 +40,7 @@ from bot.events import (
     publish_if_bus,
     wire_trading_handlers,
 )
+from bot.discord_notify import DiscordNotifier
 from bot.events.protocols import EventPublisher
 from bot.models import MarketTick, OrderRecord, PositionInfo, QtyUnit, SignalEvent, qty_multiplier
 from bot.notifier import TelegramNotifier
@@ -190,10 +191,16 @@ class BaseStrategy(ABC):
             ),
         )
 
-        # 通知
+        # 通知（Discord 有設定時，同一段文字也送 Discord）
+        discord = DiscordNotifier(
+            settings.discord_bot_token,
+            settings.discord_user_id,
+            channel_ids=settings.discord_channel_ids,
+        )
         self.notifier = TelegramNotifier(
             bot_token=settings.telegram_bot_token,
             chat_id=settings.telegram_chat_id,
+            extra_senders=[discord.send] if discord.enabled else [],
         )
 
         # 風險 / 資金控制 (所有實際下單都會經過)

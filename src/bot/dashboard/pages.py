@@ -1059,7 +1059,7 @@ def page_logs() -> None:
 
 
 def page_notifier() -> None:
-    st.title("Telegram 通知測試")
+    st.title("通知測試")
 
     env_values = load_env()
     token = env_values.get("TELEGRAM_BOT_TOKEN", "")
@@ -1075,6 +1075,19 @@ def page_notifier() -> None:
         unsafe_allow_html=True,
     )
 
+    from bot.discord_notify import DiscordNotifier
+    from bot.notifier import TelegramNotifier, to_plain_text
+
+    discord = DiscordNotifier(
+        env_values.get("DISCORD_BOT_TOKEN", ""),
+        env_values.get("DISCORD_USER_ID", ""),
+        channel_ids=env_values.get("DISCORD_CHANNEL_IDS", ""),
+    )
+    st.markdown(
+        f"Discord: {_badge('已設定', 'green') if discord.enabled else _badge('未設定', 'gray')}",
+        unsafe_allow_html=True,
+    )
+
     if not (token and chat):
         st.warning("請先在「組態設定」頁填入 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID。")
 
@@ -1084,12 +1097,16 @@ def page_notifier() -> None:
         value="📈 <b>Stock Bot Dashboard</b>\n這是一則來自儀表板的測試訊息。",
         height=120,
     )
-    if st.button("發送測試", disabled=not (token and chat), type="primary"):
-        from bot.notifier import TelegramNotifier
-
-        notifier = TelegramNotifier(bot_token=token, chat_id=chat)
-        notifier.send(msg)
-        st.success("已送出 (Telegram 為背景非同步發送，請至手機確認)")
+    if st.button("發送測試", disabled=not ((token and chat) or discord.enabled), type="primary"):
+        telegram = TelegramNotifier(bot_token=token, chat_id=chat)
+        channels = (("Telegram", telegram, to_plain_text(msg)), ("Discord", discord, msg))
+        for name, channel, text in channels:
+            if not channel.enabled:
+                st.info(f"{name}：未設定")
+            elif channel.send_plain(text):
+                st.success(f"{name}：已送出")
+            else:
+                st.error(f"{name}：送出失敗（原因見 log/notifier_*.log）")
 
 
 # ======================================================================
