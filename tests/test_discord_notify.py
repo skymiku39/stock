@@ -134,7 +134,8 @@ def test_send_runs_in_background_thread():
 @pytest.mark.parametrize("configured, ok, code", [(False, True, 1), (True, True, 0), (True, False, 1)])
 def test_cli(monkeypatch, capsys, configured, ok, code):
     settings = SimpleNamespace(discord_bot_token="SECRETTOKEN" if configured else "",
-                               discord_user_id="1" if configured else "")
+                               discord_user_id="1" if configured else "",
+                               discord_channel_ids="")
     monkeypatch.setattr("bot.config.Settings", lambda: settings)
     monkeypatch.setattr(dn.DiscordNotifier, "send_plain", lambda self, text: ok)
     assert dn.main(["--test", "hi"]) == code
@@ -201,3 +202,69 @@ def test_network_exception_logs_only_the_class_name(caplog):
     with caplog.at_level(logging.WARNING, logger="t-discord"):
         assert n.send_embed({"title": "t"}) is False
     assert "ConnectionError" in caplog.text and "TOKEN123" not in caplog.text
+
+
+# --- 多個目的地：私訊對象與伺服器頻道 ---
+
+def _multi(responses, users="42", channels="700", **kw):
+    session = FakeSession(responses)
+    n = dn.DiscordNotifier("TOKEN123", users, session=session, sleep=lambda s: None,
+                           logger=logging.getLogger("t-discord"), channel_ids=channels, **kw)
+    return n, session
+
+
+def test_parse_ids_splits_dedupes_and_keeps_order():
+    assert dn.parse_ids(" 1, 2；3\n2 ,") == ["1", "2", "3"]
+    assert dn.parse_ids(["5", 6]) == ["5", "6"]
+    assert dn.parse_ids("") == [] and dn.parse_ids(None) == []
+
+
+def test_channel_only_is_enabled_and_posts_straight_to_the_channel():
+    n, s = _multi([FakeResp(200, {"id": "m"})], users="")
+    assert n.enabled
+    assert n.send_plain("公告") is True
+    assert [c["url"] for c in s.calls] == [f"{dn.API_BASE}/channels/700/messages"]
+    assert s.calls[0]["json"]["allowed_mentions"] == {"parse": []}
+
+
+def test_sends_to_every_user_and_channel():
+    n, s = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(200, {"id": "d2"}),
+                   FakeResp(200, {}), FakeResp(200, {}), FakeResp(200, {})],
+                  users="42,43", channels="700, 701")
+    assert n.send_plain("x") is True
+    assert [c["url"].removeprefix(dn.API_BASE) for c in s.calls] == [
+        "/users/@me/channels", "/channels/d1/messages", "/users/@me/channels",
+        "/channels/d2/messages", "/channels/700/messages", "/channels/701/messages"]
+    assert [s.calls[i]["json"] for i in (0, 2)] == [{"recipient_id": "42"}, {"recipient_id": "43"}]
+
+
+def test_one_target_failing_does_not_stop_the_others(caplog):
+    n, s = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}),
+                   FakeResp(403, {"code": 50001, "message": "Missing Access"})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("標題") is True  # 有人收到就算送出，呼叫端不會整批重送
+    assert "50001" in caplog.text and "檢視頻道" in caplog.text
+    assert "沒送到的目的地（共 2 個，送到 1 個）：頻道 700" in caplog.text
+    assert "Discord 已送出：標題" in caplog.text and "TOKEN123" not in caplog.text
+
+
+def test_exception_on_one_target_still_reaches_the_next(caplog):
+    n, s = _multi([RuntimeError("boom Bot TOKEN123"), FakeResp(200, {})])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain("x") is True
+    assert "私訊 42" in caplog.text and "TOKEN123" not in caplog.text
+
+
+def test_all_targets_failing_returns_false():
+    n, s = _multi([FakeResp(403, {"code": 50007}), FakeResp(403, {"code": 50013})])
+    assert n.send_plain("x") is False
+
+
+def test_embed_with_image_is_attached_for_every_target():
+    n, s = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(200, {})])
+    assert n.send_embed({"title": "t"}, image=b"png", image_name="a.png") is True
+    posts = [c for c in s.calls if c["url"].endswith("/messages")]
+    assert [c["url"].removeprefix(dn.API_BASE) for c in posts] == [
+        "/channels/d1/messages", "/channels/700/messages"]
+    assert all(c["files"]["files[0]"][1] == b"png" for c in posts)
+    assert posts[0]["files"] is not posts[1]["files"]

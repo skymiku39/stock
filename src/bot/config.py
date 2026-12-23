@@ -259,9 +259,10 @@ class Settings(BaseSettings):
     # --- Telegram 通知 (留空則不啟用) ---
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
-    # --- Discord bot 私訊（兩個都填才啟用；見 bot/discord_notify.py）---
+    # --- Discord bot（token 加上至少一個目的地才啟用；見 bot/discord_notify.py）---
     discord_bot_token: str = ""
-    discord_user_id: str = ""
+    discord_user_id: str = ""      # 私訊對象的使用者 ID，可用逗號分隔填多個
+    discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---
     local_notify_enabled: bool = True
 

@@ -911,9 +911,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
 
-### 4.4.1 Discord 私訊通知
+### 4.4.1 Discord 通知（私訊與伺服器頻道）
 
-盯盤提醒與美股隔夜重點（morning 那次）會同時送 Discord 私訊；沒設定 `DISCORD_BOT_TOKEN`、`DISCORD_USER_ID` 就略過。
+盯盤提醒、美股隔夜重點（morning 那次）與每日研究摘要會同時送 Discord。目的地有兩種，可以並用：
+`DISCORD_USER_ID`（私訊對象）與 `DISCORD_CHANNEL_IDS`（伺服器頻道，頻道裡的人都看得到），兩者都能用逗號分隔填多個。
+沒設定 `DISCORD_BOT_TOKEN`，或兩種目的地都沒填，就略過。
+每個目的地收到的內容相同，**包含盯盤提醒（會露出持股、成本與停損位置）**；不想公開就不要把頻道 ID 填進來。
+同一則訊息每個目的地各送一次、互不影響；有任何一個送到就算送出（不會整批重送，已收到的人不會收到第二則），
+沒送到的記一行 `Discord 沒送到的目的地（共 N 個，送到 M 個）：頻道 <ID>`。
 失敗只記 `Discord 發送失敗：HTTP …`（連線例外記 `Discord 發送例外：<例外類別>`），不影響本機通知、Telegram 與盯盤。日誌不記 token。
 被限流且等待 5 秒內、或 5xx 時重試一次。
 
@@ -927,6 +932,16 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 6. 測試：`uv run python -m bot.discord_notify --test "測試訊息"`。回「Discord 已送出」就完成；
    失敗看 `log/notifier_*.log`：代碼 50007 是 bot 沒和你在同一個伺服器或私訊被關，HTTP 401 是 token 錯。
 7. 盯盤與隔夜重點在下一次啟動時讀到新設定，不用重啟排程器。
+
+要發到伺服器頻道（給其他人看）：
+1. 把 bot 加進那個伺服器：Developer Portal → OAuth2 → URL Generator，Scopes 勾 `bot`，Bot Permissions 勾
+   View Channels、Send Messages、Embed Links、Attach Files，用產生的網址選伺服器（要有該伺服器的「管理伺服器」權限）。
+   bot 不能自己用 `discord.gg` 邀請連結加入。
+2. 頻道如果是私人頻道，或對 @everyone 關了傳送訊息，在頻道的權限設定裡把 bot（或它的身分組）加進來並允許上面四項。
+3. 在頻道上按右鍵 →「複製頻道 ID」，填到 `.env` 的 `DISCORD_CHANNEL_IDS`（多個用逗號分隔）。
+4. 用第 6 步的指令測試（每個目的地都會收到一則）。代碼 50001 是 bot 不在那個伺服器或看不到頻道，50013 是權限不足，
+   10003 是頻道 ID 錯。
+5. 要讓別的伺服器也收到：把頻道設成公告頻道，對方按「追蹤」即可，程式不用改。
 
 ### 4.4.2 Gemini 網頁閘道（LLM 提供者）
 
