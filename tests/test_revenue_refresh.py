@@ -163,6 +163,7 @@ def test_daily_collection_step_failure_does_not_block_complete(tmp_path, monkeyp
     monkeypatch.setattr(watchlist, 'load', lambda root: SimpleNamespace(items=[]))
     for name in ('news', 'ex_rights', 'shareholding', 'trading_alerts', 'odd_lot', 'balance_sheet'):
         monkeypatch.setattr(collection, f'collect_{name}', lambda *a: {'status': 'ok'})
+    monkeypatch.setattr(collection, 'collect_material_news', lambda root, force=False: {'status': 'ok'})
     monkeypatch.setattr(collection, 'collect_price', lambda *a: {
         'status': 'ok', 'source_date': '2026-12-11', 'close': 1.0, 'retrieved_at': 'x', 'source_url': 'u'})
     monkeypatch.setattr(collection, 'extended_price_symbols', lambda root: [])

@@ -33,7 +33,8 @@
 | **法說會行事曆** | `mopsov.twse.com.tw/mops/web/ajax_t100sb02_1` | 法說會日曆 | 否 | 舊主機 `mops.twse.com.tw` 會被安全性阻擋；可用 `MOPS_HOST` 覆寫主機。月檔 `data/calendar/conferences_<YYYY-MM>.json`：抓取失敗（斷網、非 200、被擋、解析不出來）不寫月檔、不更新 `last_full_refresh_at`，保留舊快取，30 分鐘後才重試；只有 MOPS 明確回「查無資料」才存空月檔。月檔不存在＝資料未取得，不是沒有法說會（`missing_calendar_months`）。多日場次（「116/01/04 至 116/01/05」）取開始日 |
 | **法說簡報原文** | MOPS 行事曆 `presentation_url` → `data/mops_downloads/` | `research_ticker` 的 `presentation_block` | 否 | 先讀本地 TXT/HTML/PDF；不足時自動下載近 2 場並抽字；失敗則該段為「(無)」 |
 | **量化證據** | 本地 fundamentals / chips / etf_holdings | `research_ticker` 的 `quant_block` | 否 | 基本面先讀 cache，空才補抓；籌碼用傳入或近 5 日；ETF 共識只讀本地持股 |
-| **重大訊息** | `openapi.twse.com.tw/v1/opendata/t187ap04_L` (每日全市場) | 個股重大訊息 | 否 | fallback 走 `mopsov` 個股歷史 `ajax_t05st02`；遇安全性阻擋會明確標記失敗 |
+| **重大訊息（全市場，定時收集）** | 上市 `openapi.twse.com.tw/v1/opendata/t187ap04_L`；上櫃 `tpex.org.tw/openapi/v1/mopsfin_t187ap04_O`（`bot.material_news`，#133） | 每則公告存 `research_documents`（`document_type='material_news'`，`published_at` 是公告日期與時間），原始回應存 `source_documents`（`twse_material_news`、`tpex_material_news`） | 否 | **只有前一日的公告，沒有當天的，也沒有歷史**（2026-12-23 下午實測，兩份的發言日期全部是 12-22）：來源換日後，漏收的那天就抓不回來。`daily_inputs` 每小時最多各連線一次；內容沒變不寫資料庫。來源沒有公告序號，以（代號、公告時間、主旨）去重。欄位不符整份拒收。興櫃與公開發行公司不在這兩份裡 |
+| **重大訊息（個股，手動觸發）** | 同上的上市 `t187ap04_L`，加 `mopsov` 個股歷史 `ajax_t05st02`（`bot.mops_scraper.fetch_material_info`） | `ask` 的 MOPS 資源、`stock-auto-research`（含 `--llm-only`）、儀表板 | 否 | 沒有排程會呼叫（2026-10-16 起排程的 `research` 改跑 `bot.daily_research`，不再經過這條路徑）；只查上市。遇安全性阻擋會明確標記失敗 |
 | 新聞 | 鉅亨網 cnyes | 題材/情緒 | 否 | 空清單 |
 | 網路搜尋 | DuckDuckGo HTML | 法說/題材研究 | 否 | DDG 目前一律回 HTTP 202 驗證頁；研究流程以 strict 模式偵測，熔斷後略過並在 `WebMaterial.source_status` 與 LLM 素材【來源狀態】標示不可用 |
 | 財經 RSS 訂閱 | 啟用中共 90 個來源（`RSS_FEEDS`，`Feed(name, url, region, lang)`；另有 3 個停用、設定保留在 `ALL_RSS_FEEDS`，見下方「停用的 RSS 來源」）：tw/zh 28（Yahoo 奇摩、經濟日報、自由時報、工商時報、MoneyDJ、中央社、科技新報、DIGITIMES、ETtoday、iThome、天下、鉅亨網、風傳媒、INSIDE、TechOrange、公視、遠見）；us/en 31（CNBC、MarketWatch、WSJ、Bloomberg、Nasdaq、Seeking Alpha、NYT、Politico、Fed、TechCrunch、EE Times、Axios、Ars Technica、The Verge）；uk/en 11（BBC、FT、Economist、Sky News、Bank of England、The Register、Independent）；eu/en 6（DW、France 24、Politico EU、ECB、Le Monde 英文版）；asia/en 9（Nikkei Asia、SCMP、Focus Taiwan、Taipei Times、Japan Times、Yonhap、CNA 新加坡、Straits Times）；cn/en 5（新華社英文版、環球時報、CGTN 三個分類，皆為官媒） | 個股新聞補料與原文抓取 (DDG 替代來源) | 否 | 單一 feed 失敗不影響其他；各 feed 狀態記於 `source_status['rss:<名稱>']`；中文 feed 以代號/中文名稱比對，英文 feed 以公司英文簡稱字詞邊界比對（無英文簡稱則 `skipped (no english name)`）；抓取為 stream + 8 秒連線/讀取逾時 + 20 秒總時限 + 5MB 上限，快取於 `data/cache/rss/<name>.xml`（TTL 30 分鐘，失敗時退回過期快取並標 `stale cache`）；raw 以 `rss_feed` 保存；中國官媒見下方「官媒來源」，不含俄羅斯官媒 |
@@ -94,7 +95,7 @@ macro 快照的 `asof_date` 是快照／抓取日期，不等於每一筆行情�
 TWSE `STOCK_DAY_AVG_ALL` 且回應未提供可可靠確認的觀測日，系統會保留空白，
 不以抓取時間冒充市場日期。
 
-重大訊息 OpenAPI 的「有效回應但沒有該股票」與「HTTP／JSON 失敗」也會分開
+個股重大訊息查詢（`fetch_material_info`）裡，OpenAPI 的「有效回應但沒有該股票」與「HTTP／JSON 失敗」也會分開
 記錄：前者是 `openapi_valid=true` 且 `openapi_count=0`，後者保留
 `openapi_valid=false` 與 `openapi_error`，不會把來源故障當成沒有重大訊息。
 

@@ -184,6 +184,15 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
     - **找到一個會自我放大的循環並修掉**（`fix/materialize-lock-retry`）：`daily_research.refresh_official` 把「實體化有任何一筆失敗」當成官方資料沒收齊，下一輪就重抓四個全市場端點、整批重新實體化。12-18 月營收 7,938 筆裡只有 4 筆被鎖，research 當天卻在 00:01、00:48、01:33、05:55、07:22、08:32、10:21 各輪都重跑一次實體化（每次十幾分鐘連續寫入，又讓別的工作更容易被鎖）。現在每一筆切片被鎖時就地再試 3 次、隔 2 秒（`fundamentals_research_batch._retry_when_locked`）；切片本來就把寫入包在交易裡、例外轉成 `failed` 結果，重做安全（已寫好的回 `reused`）。其他原因的失敗不重試。相關測試 35 passed，全套交給 CI。要等主工作目錄切到 master 才生效。
     - 已排除：research 每輪開頭的 `collect_daily_inputs` 和排程的 daily_inputs 不會同時收集（`data/.daily-inputs.lock` 檔案鎖＋新聞 300 秒、價格 1,800 秒內重用）。
     - 下一步：握鎖警告（`write transaction held the database for …`，寫在 `log/stock_db_<日期>.log` 與各工作的日誌）要等主工作目錄切到 master 才開始記；切換後過一兩天用 `grep "write transaction held" log/*` 看是誰。若結果是「沒有人握超過 15 秒、但仍有人報鎖定」，原因就是上面的先讀再寫，修法是把會寫入的最外層交易改成 `BEGIN IMMEDIATE`（要先逐一確認沒有呼叫端在交易裡做網路請求）。沒有先改，因為這會改變所有寫入的握鎖時間，要有證據再動。
+- **2026-12-23 全市場重大訊息定時收集（issue #133；分支 `feat/133-material-news-collection`，疊在 `feat/135-health-notify` 上，worktree `.claude/worktrees/material-news`；還沒開 PR、還沒合併）**：
+  - 10 月後沒有資料的原因：沒有被觸發，不是寫入壞掉。排程的 `research` 原本經 `auto_research` 的焦點個股研究抓重大訊息；2026-10-16 的 commit `d3b9bc5` 讓 `SCHEDULER_DAILY_ALL_ENABLED` 開啟時改跑 `bot.daily_research`（`auto_research_focus=False`），那條路走不到抓取。這是讀程式得出的結論，沒有查正式資料庫（當時研究在跑）。
+  - 新增 `src/bot/material_news.py`，掛在 `daily_inputs`：上市 `t187ap04_L`、上櫃 `mopsfin_t187ap04_O`，各自每小時最多連線一次，一個失敗不影響另一個。整份回應存 `source_documents`，每則公告一列 `research_documents`（`document_type='material_news'`，`published_at` 是公告時間，`metadata_json.retrieved_at` 是第一次抓到的時間）。來源沒有公告序號，用（代號、公告時間、主旨）去重。沒動 `scheduler.py`、`config.py`，所以合併後下一輪 `daily_inputs` 就會開始寫入，不必重啟排程器。
+  - `data_freshness` 多一項「重大訊息」（以最後成功抓取時間為準：超過 24 小時警告、72 小時落後，週末不計）；`validate_sources` 多一項看資料庫兩個市場有沒有在累積；`docs/data-sources.md`、`docs/operations.md` 已改成與實際一致。
+  - **重要發現：兩份開放資料都只有前一日的公告**（12-23 15:14 實測上市 163 則、上櫃 69 則，發言日期全部是 12-22）。#102 要的「當天有沒有重大訊息」靠這兩個來源做不到，要另接 MOPS 即時重大訊息頁（網址與格式還沒查證）。所以 issue 的「盤中多久抓一次」這項沒做，先決定來源才有意義。
+  - 上線後的寫入量（以 12-23 的檔案估）：每天約 230 則公告、原始檔約 0.4 MB，一年約 5.8 萬則。這些公告會進全文索引，研究與問答檢索得到。
+  - 補不回來的：來源沒有歷史，2026-10-20 到上線前的缺口要另外用 MOPS 個股歷史逐檔回補；之後電腦整天沒開，那天也會漏。週一的檔案含不含週五以後的公告還不知道，上線後看第一個週一。興櫃不在內。
+  - 沒改但看到的：`mops_scraper._capture_mops_response` 寫入失敗只記 debug，真的壞了看不出來。
+  - 驗證：`tests/test_material_news.py` 10 個測試，連同收集、新鮮度、來源驗證、MOPS 相關測試共 167 個通過（子任務回報；我重跑其中 5 個檔 89 個通過）。用真實回應寫進暫存資料庫，重跑新增 0 則。沒有跑全套測試，沒有碰正式資料庫。
 - **2026-12-23 合併 12-17 的 PR、夜間修正（使用者要求「把工作目錄以及相關的 PR 都完善並合併」，之後授權照自己的判斷做到凌晨三點）**：
   - 合併：先把 12 個分支在整合分支上依序合起來，只有 `PROGRESS.md`（#125、#109）與 `daily_research.py`（#125 對研究通知分支）有衝突；整合分支全套 2,639 passed 後才逐一合併 PR。#129、#130 原本疊在 #108、#117 上，先把目標改成 master。合併後 master 的內容與測過的整合分支逐檔相同，GitHub 上 master 的 CI（ubuntu、windows）全綠，#107、#109、#110、#112、#114、#116、#118、#120、#122、#124、#125 自動關閉。研究通知分支沒有 issue，照先例直接合併進 master、不開 PR。
   - `daily_research.py` 的衝突解法：`complete` 用研究通知分支的定義（能做的都做完、資料齊全），`outcome`／`phase` 保留 #125 的 `waiting_batch`。

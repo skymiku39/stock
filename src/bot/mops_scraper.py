@@ -519,7 +519,8 @@ def _parse_conference_html(
 # ----------------------------------------------------------------------
 
 MOPS_MATERIAL_URL = f"{MOPS_HOST}/mops/web/ajax_t05st02"
-# TWSE OpenAPI「上市公司每日重大訊息」(公開、穩定 JSON；僅含最近交易日全市場)
+# TWSE OpenAPI「上市公司每日重大訊息」(公開、穩定 JSON；全市場，但只有前一日的公告，沒有當天的)
+# 全市場的定時收集在 bot.material_news；這裡只給逐檔查詢用。
 URL_MATERIAL_OPENAPI = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"
 
 

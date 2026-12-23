@@ -498,6 +498,64 @@ def _odd_lot(root: Path, now: dt.datetime) -> Dict[str, Any]:
     return check
 
 
+MATERIAL_NEWS_WARN_HOURS, MATERIAL_NEWS_FAIL_HOURS = 24, 72
+MATERIAL_NEWS_WARN_LAG = 3
+
+
+def _weekday_hours_since(value: str, now: dt.datetime) -> Optional[float]:
+    """value 到 now 經過幾小時，扣掉落在週六、週日的部分。"""
+    total = _hours_since(value, now)
+    if total is None:
+        return None
+    then = dt.datetime.fromisoformat(value)
+    then = then.replace(tzinfo=now.tzinfo) if then.tzinfo is None else then.astimezone(now.tzinfo)
+    day = then.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < now:
+        following = day + dt.timedelta(days=1)
+        if day.weekday() >= 5:
+            total -= max(0.0, (min(now, following) - max(then, day)).total_seconds() / 3600)
+        day = following
+    return total
+
+
+def _material_news(root: Path, now: dt.datetime) -> Dict[str, Any]:
+    """全市場重大訊息（#133）：以最後一次成功抓取（含寫入）的時間為準，超過一個工作日警告、三個工作日算落後。
+
+    不以最新公告日期為準：來源只給前一日的公告，連假又可能沒有新公告。但來源停在舊檔案時抓取照樣成功，
+    所以公告日期落後太多另外警告。
+    """
+    from bot.material_news import MARKETS, STATUS_REL
+
+    name = "重大訊息"
+    status = read_json(root / STATUS_REL)
+    if not status:
+        return _check(name, WARN, "還沒有收集紀錄")
+    expected = expected_market_date(now)
+    grades, parts = [OK], []
+    for market, spec in MARKETS.items():
+        entry = status.get(market) if isinstance(status.get(market), dict) else {}
+        age = _weekday_hours_since(entry.get("fetched_at") or "", now)
+        latest = str(entry.get("latest_published_at") or "")
+        if age is None:
+            grades.append(WARN)
+            text = "還沒有成功抓過"
+        else:
+            grades.append(FAIL if age > MATERIAL_NEWS_FAIL_HOURS else WARN if age > MATERIAL_NEWS_WARN_HOURS else OK)
+            text = f"上次成功抓取 {entry['fetched_at']}，最新公告 {latest or '無'}"
+            lag = weekday_lag(latest, expected)
+            if lag is None or lag >= MATERIAL_NEWS_WARN_LAG:
+                grades.append(WARN)
+                text += "，來源沒有新的公告（遇連假屬正常）"
+            if entry.get("rejected"):
+                grades.append(WARN)
+                text += f"，{len(entry['rejected'])} 則無法解析"
+        if entry.get("error"):
+            text += f"，最近一次失敗：{str(entry['error'])[:120]}"
+        parts.append(f"{spec['label']}{text}")
+    worst = next(g for g in (FAIL, WARN, OK) if g in grades)
+    return _check(name, worst, "；".join(parts))
+
+
 def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
     """永豐串流行情（bot.quote_stream）：盤中看它是不是活著，其他時間看最近一天的摘要。沒有啟用就不列。"""
     name = "串流行情（永豐）"
@@ -626,6 +684,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _shareholding(root, now),
         lambda: _trading_alerts(root, now),
         lambda: _odd_lot(root, now),
+        lambda: _material_news(root, now),
         lambda: _quote_stream(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),

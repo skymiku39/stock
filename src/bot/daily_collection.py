@@ -299,6 +299,15 @@ def collect_balance_sheet(root):
     return collect_latest(root)
 
 
+def collect_material_news(root, *, force=False):
+    """全市場重大訊息（#133）：上市、上櫃各自每小時最多連線一次，沒到時間直接回上次的結果。
+
+    不放進 ONCE_A_DAY：每天第一輪在凌晨零點多，來源還是前一天的檔案，收一次就停會整天落後。
+    """
+    from bot.material_news import collect
+    return collect(root, force=force)
+
+
 def collect_revenue_refresh(root):
     """月營收更正重抓：每月申報期限過後（12 日起）第一次執行時，重抓前兩個月的全市場月營收彙總檔，
     覆寫資料庫裡被公司事後更正的舊月份。同一期做完就不再連線（標記檔 data/daily_research/revenue-refresh.json）。"""
@@ -393,6 +402,11 @@ def _collect_daily_inputs(root, settings, *, force=False):
             result["ex_rights"] = collect_ex_rights(root)
         except Exception as exc:
             result["ex_rights"] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
+    # 重大訊息自己判斷要不要連線；失敗下一輪再試，不影響 complete。
+    try:
+        result["material_news"] = collect_material_news(root, force=force)
+    except Exception as exc:
+        result["material_news"] = {"status": "failed", "error": str(exc), "collected_at": now_tw().isoformat()}
     for key in ONCE_A_DAY:
         old = previous.get(key, {}) if previous.get("date") == date else {}
         if not force and old.get("status") == "ok":
@@ -495,6 +509,14 @@ def _write_daily_summary(root, state):
     if exr:
         lines += ["", "除權息事件：" + (f"今年 {exr.get('stored_this_year', 0)} 筆，最後一筆 {exr.get('latest_ex_date')}"
                                     if exr.get("status") == "ok" else f"未完成，{exr.get('error', 'unknown')}")]
+    material = inputs.get("material_news") or {}
+    if material:
+        parts = [f"{label} {entry['rows']} 則（公告到 {entry.get('latest_published_at') or '無'}）"
+                 for label, entry in (("上市", material.get("twse") or {}), ("上櫃", material.get("tpex") or {}))
+                 if entry.get("fetched_at")]
+        if material.get("error"):
+            parts.append(f"未完成，{material['error']}")
+        lines += ["", "重大訊息（來源只有前一日的公告）：" + "；".join(parts)]
     refresh = inputs.get("revenue_refresh") or {}
     if refresh.get("status") == "failed" or (refresh.get("overwritten") and not refresh.get("skipped")):
         months = "、".join(refresh.get("months") or [])

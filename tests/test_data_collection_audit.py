@@ -225,7 +225,7 @@ def test_stored_data_checks_on_a_temporary_root_are_warnings_not_failures(tmp_pa
              "check_dividends", "check_quarterly", "check_mops_conference", "check_global_events",
              "check_mops_material", "check_chips", "check_distribution", "check_news", "check_web_search",
              "check_rss_feeds", "check_world_watch", "check_macro", "check_futures_basis"]
-    for name in names:       # 連網的檢查全部換掉，只留四個讀資料庫的
+    for name in names:       # 連網的檢查全部換掉，只留五個讀資料庫的
         monkeypatch.setattr(vs, name, lambda *a, _n=name, **k: vs.CheckResult(name=_n, ok=True))
     monkeypatch.setattr(vs, "check_etf_urls", lambda root: [])
     monkeypatch.setattr(vs, "check_shioaji", lambda *a, **k: [])
@@ -239,7 +239,7 @@ def test_stored_data_checks_on_a_temporary_root_are_warnings_not_failures(tmp_pa
         return {r.name: r for r in results if r.layer == "persist"}
 
     temp = run(True)
-    assert len(temp) == 4
+    assert len(temp) == 5
     assert all(not r.ok and not r.error and "未指定 --root" in r.note for r in temp.values())
     # 明確指定 --root 時，空的資料庫照樣是失敗。
     assert all(r.error == "還沒有資料" and not r.note for r in run(False).values())

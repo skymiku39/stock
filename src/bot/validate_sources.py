@@ -546,6 +546,37 @@ def check_shareholding(root: Path) -> CheckResult:
     return r
 
 
+def check_material_news(root: Path) -> CheckResult:
+    """#133：資料庫裡有沒有在累積全市場重大訊息（不連網）。上市、上櫃都要有，最新公告不能落後太多。"""
+    from bot.data_freshness import MATERIAL_NEWS_WARN_LAG, expected_market_date, weekday_lag
+    from bot.material_news import MARKETS, announcements
+    from bot.stock_db import StockDB
+    from bot.utils import now_tw
+    r = CheckResult(name="重大訊息累積 (research_documents: material_news)", layer="persist")
+    try:
+        now = now_tw()
+        db = StockDB.open(root=root)
+        try:
+            rows = announcements(db, (now.date() - dt.timedelta(days=30)).isoformat())
+        finally:
+            db.close()
+        if not rows:
+            r.error = "還沒有資料"
+            return r
+        latest = {m: max((a["published_at"] for a in rows if a.get("market") == m), default="") for m in MARKETS}
+        r.rows, r.sample_date = len(rows), min(latest.values())
+        r.details["latest"] = latest
+        r.details["days"] = sorted({a["published_at"][:10] for a in rows})
+        lags = {m: weekday_lag(value, expected_market_date(now)) for m, value in latest.items()}
+        stale = [MARKETS[m]["label"] for m, lag in lags.items() if lag is None or lag >= MATERIAL_NEWS_WARN_LAG]
+        r.ok = not stale
+        if stale:
+            r.error = f"{'、'.join(stale)}最近沒有新的公告入庫（最新 {latest}）"
+    except Exception as e:  # noqa: BLE001
+        r.error = f"{type(e).__name__}: {e}"
+    return r
+
+
 def check_trading_alerts(root: Path) -> CheckResult:
     """#63：資料庫裡的注意股、處置股（不連網）。日期合理、處置起日不晚於迄日。"""
     from bot.stock_db import StockDB
@@ -1188,6 +1219,7 @@ def _run_all_checks(
         lambda: check_distribution(root),
         lambda: stored(check_shareholding),
         lambda: stored(check_trading_alerts),
+        lambda: stored(check_material_news),
         lambda: stored(check_balance_sheet),
         lambda: stored(check_odd_lot),
         lambda: check_news(root),

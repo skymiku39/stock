@@ -184,7 +184,7 @@ JSONL 保留於 `log/llm_calls/`，可供後續重播。
 
 | 工作 | 間隔 | 需要模型 | 內容 |
 |---|---|---|---|
-| `daily_inputs` | 5 分鐘 | 否 | 鉅亨新聞（日快取累積）、RSS 存檔、主要追蹤與擴充名單的日 K、新鮮度檢查 |
+| `daily_inputs` | 5 分鐘 | 否 | 鉅亨新聞（日快取累積）、RSS 存檔、主要追蹤與擴充名單的日 K、全市場重大訊息、新鮮度檢查 |
 | `collection` | 60 分鐘 | 否 | ETF 持股、籌碼、官方財務（月營收、本益比、季報、股利）；當天收集完成後直接結束 |
 | `research` | 依設定 | 是 | 個股研究；模型額度被擋時排程不會啟動它 |
 
@@ -367,6 +367,21 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 ```
 
 查詢函式：`averages(db, 代號清單, 迄日, 交易日數)` 每檔的零股日均成交股數、金額、有成交的天數。篩選報告（`bot.lowprice_screen`）的「零股日均(股)」欄用它，只當參考、不是門檻。
+
+**全市場重大訊息**（#133）`daily_inputs` 會自動收上市與上櫃，每小時最多各連線一次；一個市場失敗不影響另一個，
+也不影響 `complete`，下一輪再試。來源只有**前一日**的公告，沒有當天的，也抓不到更早的：電腦整天沒開，那一天就會漏掉。
+每則公告存 `research_documents`（`document_type='material_news'`）：`published_at` 是公告日期與時間，
+`metadata_json.retrieved_at` 是第一次抓到的時間，兩者相減就是落差。已有的公告不重寫。
+每個市場最後成功抓取的時間、則數與錯誤在 `data/material_news/status.json`。立刻收一次：
+
+```powershell
+C:\skymiku\stock\.venv\Scripts\python.exe -m bot.material_news --root C:\skymiku\stock --force
+```
+
+查詢函式：`bot.material_news.announcements(db, 起, 迄, 代號)`，起迄是公告時間（含起、不含迄），代號可省略。
+新鮮度檢查的「重大訊息」看最後成功抓取的時間：超過 24 小時警告、超過 72 小時算落後（週六、週日不計）；
+抓取成功但最新公告落後 3 個工作日以上也會警告（來源停在舊檔案，或遇連假）。
+`stock-validate --root` 另外檢查資料庫裡兩個市場是不是都有在累積。
 
 **資產負債表與現金流量**（#69）每日收集會自動收「最新已知的一季」（法定期限隔天起；資料庫已有就不連線）。
 來源是公開資訊觀測站的全市場彙總（資產負債表 `ajax_t163sb05`、現金流量表 `ajax_t163sb20`），存 `quarterly_balance`，
