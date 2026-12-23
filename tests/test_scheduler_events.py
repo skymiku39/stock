@@ -51,6 +51,7 @@ class TestSchedulerEvents:
                 scheduler_finmind_crosscheck_enabled=False,
                 scheduler_fmp_enabled=False,
                 scheduler_smile_mood_log_enabled=False,
+                scheduler_material_news_interval_min=0,
                 scheduler_supervise_monitor=False,
             ),
             dry_run=True,

@@ -112,6 +112,8 @@ class Job:
 
 _DAILY_FAILURE_RETRY_SECONDS = 5 * 60
 QUOTE_STREAM_TIMEOUT_SECONDS = 6 * 3600  # 串流從 08:30 跑到 13:35，約 5 小時；留餘裕
+# 重大訊息收集自己最多跑 120 秒（bot.material_news 的 --deadline-seconds）；卡住時不能佔著工作一小時
+MATERIAL_NEWS_TIMEOUT_SECONDS = 300
 
 
 class Scheduler:
@@ -569,6 +571,30 @@ class Scheduler:
                     window_start=start,
                     window_end=end,
                 ))
+        material_interval = getattr(s, "scheduler_material_news_interval_min", 0)
+        if material_interval > 0:
+            # 全市場重大訊息（#133，只收資料）。盤中每幾分鐘抓一次即時頁；
+            # 完整收集（含隔天才出的 OpenAPI 與補洞）每天整天都跑，假日與深夜的公告才收得到。
+            jobs.append(Job(
+                name="material_news",
+                console_script="",
+                module="bot.material_news",
+                interval_min=material_interval,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root), "--mode", "intraday"],
+                window_start=dt.time(8, 30),
+                window_end=dt.time(13, 35),
+            ))
+            full_interval = getattr(s, "scheduler_material_news_full_interval_min", 0)
+            if full_interval > 0:
+                jobs.append(Job(
+                    name="material_news_full",
+                    console_script="",
+                    module="bot.material_news",
+                    interval_min=full_interval,
+                    market_hours_only=False,
+                    extra_args=["--root", str(self.project_root), "--mode", "full"],
+                ))
         return jobs
 
     # ------------------------------------------------------------------
@@ -706,6 +732,7 @@ class Scheduler:
 
         timeout = (self.settings.scheduler_research_timeout_seconds if job.name == "research"
                    else QUOTE_STREAM_TIMEOUT_SECONDS if job.name == "quote_stream"
+                   else MATERIAL_NEWS_TIMEOUT_SECONDS if job.name.startswith("material_news")
                    else self.settings.scheduler_job_timeout_seconds)
         env = _child_env(self.project_root)
         error = ""
