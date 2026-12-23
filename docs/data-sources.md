@@ -33,7 +33,8 @@
 | **法說會行事曆** | `mopsov.twse.com.tw/mops/web/ajax_t100sb02_1` | 法說會日曆 | 否 | 舊主機 `mops.twse.com.tw` 會被安全性阻擋；可用 `MOPS_HOST` 覆寫主機。月檔 `data/calendar/conferences_<YYYY-MM>.json`：抓取失敗（斷網、非 200、被擋、解析不出來）不寫月檔、不更新 `last_full_refresh_at`，保留舊快取，30 分鐘後才重試；只有 MOPS 明確回「查無資料」才存空月檔。月檔不存在＝資料未取得，不是沒有法說會（`missing_calendar_months`）。多日場次（「116/01/04 至 116/01/05」）取開始日 |
 | **法說簡報原文** | MOPS 行事曆 `presentation_url` → `data/mops_downloads/` | `research_ticker` 的 `presentation_block` | 否 | 先讀本地 TXT/HTML/PDF；不足時自動下載近 2 場並抽字；失敗則該段為「(無)」 |
 | **量化證據** | 本地 fundamentals / chips / etf_holdings | `research_ticker` 的 `quant_block` | 否 | 基本面先讀 cache，空才補抓；籌碼用傳入或近 5 日；ETF 共識只讀本地持股 |
-| **重大訊息** | `openapi.twse.com.tw/v1/opendata/t187ap04_L` (每日全市場) | 個股重大訊息 | 否 | fallback 走 `mopsov` 個股歷史 `ajax_t05st02`；遇安全性阻擋會明確標記失敗 |
+| **重大訊息（全市場定時收集，#133）** | 即時：`mopsov.twse.com.tw/mops/web/ajax_t05sr01_1`（POST，TYPEK=all，只列當天）；每日彙總：上市 `openapi.twse.com.tw/v1/opendata/t187ap04_L`、上櫃 `www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O`（**隔天才出前一天的公告**，盤中抓不到當天的）；依日期：`mopsov.twse.com.tw/mops/web/ajax_t05st02`（POST，year／month／day，回 D-1 日 17:30 之後到 D 日整天，四種市場別） | 每則公告的發言日期與時間、代號、主旨、條款、說明 → `material_news` | 否 | `bot.material_news`；排程 `material_news`（盤中每 5 分鐘抓即時頁）與 `material_news_full`（每小時，含假日）；細節見下方「重大訊息定時收集」 |
+| 重大訊息（個股即時查詢） | 同上的 `t187ap04_L`，加 `mopsov` 個股歷史 `ajax_t05st02` | `ask`、`stock-auto-research --llm-only`、儀表板按鈕用的個股重大訊息清單 | 否 | `bot.mops_scraper.fetch_material_info`；只在這三處被呼叫時逐檔抓，不是定時收集；遇安全性阻擋會明確標記失敗 |
 | 新聞 | 鉅亨網 cnyes | 題材/情緒 | 否 | 空清單 |
 | 網路搜尋 | DuckDuckGo HTML | 法說/題材研究 | 否 | DDG 目前一律回 HTTP 202 驗證頁；研究流程以 strict 模式偵測，熔斷後略過並在 `WebMaterial.source_status` 與 LLM 素材【來源狀態】標示不可用 |
 | 財經 RSS 訂閱 | 啟用中共 90 個來源（`RSS_FEEDS`，`Feed(name, url, region, lang)`；另有 3 個停用、設定保留在 `ALL_RSS_FEEDS`，見下方「停用的 RSS 來源」）：tw/zh 28（Yahoo 奇摩、經濟日報、自由時報、工商時報、MoneyDJ、中央社、科技新報、DIGITIMES、ETtoday、iThome、天下、鉅亨網、風傳媒、INSIDE、TechOrange、公視、遠見）；us/en 31（CNBC、MarketWatch、WSJ、Bloomberg、Nasdaq、Seeking Alpha、NYT、Politico、Fed、TechCrunch、EE Times、Axios、Ars Technica、The Verge）；uk/en 11（BBC、FT、Economist、Sky News、Bank of England、The Register、Independent）；eu/en 6（DW、France 24、Politico EU、ECB、Le Monde 英文版）；asia/en 9（Nikkei Asia、SCMP、Focus Taiwan、Taipei Times、Japan Times、Yonhap、CNA 新加坡、Straits Times）；cn/en 5（新華社英文版、環球時報、CGTN 三個分類，皆為官媒） | 個股新聞補料與原文抓取 (DDG 替代來源) | 否 | 單一 feed 失敗不影響其他；各 feed 狀態記於 `source_status['rss:<名稱>']`；中文 feed 以代號/中文名稱比對，英文 feed 以公司英文簡稱字詞邊界比對（無英文簡稱則 `skipped (no english name)`）；抓取為 stream + 8 秒連線/讀取逾時 + 20 秒總時限 + 5MB 上限，快取於 `data/cache/rss/<name>.xml`（TTL 30 分鐘，失敗時退回過期快取並標 `stale cache`）；raw 以 `rss_feed` 保存；中國官媒見下方「官媒來源」，不含俄羅斯官媒 |
@@ -97,6 +98,47 @@ TWSE `STOCK_DAY_AVG_ALL` 且回應未提供可可靠確認的觀測日，系統�
 重大訊息 OpenAPI 的「有效回應但沒有該股票」與「HTTP／JSON 失敗」也會分開
 記錄：前者是 `openapi_valid=true` 且 `openapi_count=0`，後者保留
 `openapi_valid=false` 與 `openapi_error`，不會把來源故障當成沒有重大訊息。
+
+### 重大訊息定時收集（#133，`bot.material_news`）
+
+2026-12-23 實測各端點（同一時間比對）：
+
+| 來源名稱（`source_documents.source`） | 端點 | 內容 | 什麼時候有資料 |
+|---|---|---|---|
+| `material_news_realtime` | MOPS 即時重大訊息 `ajax_t05sr01_1` | 當天全部公告（上市、上櫃、興櫃、公開發行同一頁）；沒有市場別與說明全文 | 公告後幾分鐘內（15:02 的公告 15:06 已列出）；隔天就不在這一頁 |
+| `material_news_twse_openapi` | 上市 OpenAPI `t187ap04_L` | 前一天的上市公告，含說明全文 | 隔天清晨（實測 Last-Modified 05:24）；出表日期＝今天、發言日期＝昨天 |
+| `material_news_tpex_openapi` | 上櫃 OpenAPI `mopsfin_t187ap04_O` | 前一天的上櫃公告，含說明全文；欄位名是 `SecuritiesCompanyCode`、`CompanyName`、`Date` | 同上 |
+| `material_news_mops_daily` | MOPS 依日期 `ajax_t05st02` | 查 D 日回 D-1 日 17:30 之後到 D 日整天，四種市場別、含說明全文；可查任意日期 | 隨時；12-22 這天上市 163 則、上櫃 69 則，和兩個 OpenAPI 完全相同 |
+
+- **盤中只有即時頁看得到當天的公告**；兩個 OpenAPI 隔天才有，不能拿來做盤中判斷。
+- 每則公告一列存 `material_news`：`ticker`、`announced_at`（台灣時間 `YYYY-MM-DDTHH:MM:SS`）、`subject`、`market`
+  （`twse`／`tpex`／`emerging`／`public`；只從即時頁收到時是空字串，隔天由 OpenAPI 或依日期頁補上）、`clause`、`fact_date`、
+  `description`、`source`（第一個收到的來源）、`sources`（收到過的所有來源）、`first_seen_at`（第一次收到的時間）、
+  `source_record_id`（原始回應在 `source_documents` 的編號）。
+- 主鍵是（代號、發言時間、主旨指紋）。同一則公告在各來源的主旨只差在換行、HTML 字元參照（`&#12198;`）與康熙部首字，
+  指紋先正規化再算，所以三個來源收到同一則只會有一列（12-23 實測：即時頁 51 則隔一分鐘用依日期頁重收，51 則全部併入、沒有多出列）。
+- 回應裡沒有這個來源還沒寫過的公告時，不登錄原始回應也不寫資料庫；盤中每 5 分鐘抓一次不會讓 `source_documents` 一直長。
+- 查詢函式（只讀資料庫、不連網）：
+
+  ```python
+  from bot.material_news import material_news_since_prev_close
+
+  check = material_news_since_prev_close(
+      ticker,                 # 代號，例如 "2330"
+      at=None,                # datetime；預設現在。沒有時區的當成台灣時間
+      root=None,              # 專案根目錄（讀 data/stock.db 與 data/material_news/status.json）
+      db_path=None,           # 直接指定資料庫檔時用
+      close_time=dt.time(13, 30),
+      holidays=(),            # 國定休市日；專案沒有休市日曆，連假後第一天要由呼叫端給，否則只跳過週末
+  )
+  check.has_news            # 前一個交易日收盤之後到 at 為止有沒有公告
+  check.items               # 由新到舊的清單，每筆有 announced_at、subject、market、clause、description、sources、first_seen_at
+  check.window_start        # 起算時間（前一個交易日 13:30）
+  check.last_collected_at   # 即時來源最近一次成功收集的時間；空字串＝從沒收過
+  ```
+
+  `at` 之後才公告的不會回傳。`has_news=False` 不一定代表沒有公告：`last_collected_at` 是空的或離 `at` 很遠時是資料沒有在收，
+  呼叫端要自己分開處理。回測過去的日子時，`first_seen_at` 可以用來排除「公告時間在 `at` 之前、但當時其實還沒收到」的列（回補進來的都是這種）。
 
 > **產業分類 (持股分析「未分類」修復)**：上述公司基本資料的「產業別」原始格式是**數字代碼**
 > (例如 `24`=半導體業)，由 `bot/company_info.py` 的 `INDUSTRY_CODE_MAP` 轉成中文後寫入

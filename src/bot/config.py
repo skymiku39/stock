@@ -541,6 +541,15 @@ class Settings(BaseSettings):
     scheduler_smile_mood_log_end_time: datetime.time = datetime.time(10, 0)
     scheduler_smile_mood_log_update_time: datetime.time = datetime.time(13, 0)
     scheduler_smile_mood_log_update_end_time: datetime.time = datetime.time(13, 25)
+    # 全市場重大訊息（#133，bot.material_news；只收資料、不下單）。兩個工作：
+    # material_news：平日 08:30–13:35 每隔這麼多分鐘抓一次 MOPS 即時重大訊息頁（一次請求）；<=0 兩個工作都停用。
+    #   預設 5 分鐘：公告後幾分鐘內才會出現在即時頁，抓得更密拿不到更新的資料，
+    #   而 MOPS 對密集請求會回安全性阻擋頁；5 分鐘一天約 60 次請求。
+    # material_news_full：每天（含假日）每隔這麼多分鐘跑一次完整收集：即時頁＋上市、上櫃 OpenAPI
+    #   （隔天才出前一天的公告，今天這一版收過就跳過）＋最近 7 天還沒補過的日期；<=0 停用。
+    #   預設 60 分鐘：公告高峰在收盤後 17:30–22:00，即時頁只列當天，每小時一次才不會漏掉深夜的公告。
+    scheduler_material_news_interval_min: int = 5
+    scheduler_material_news_full_interval_min: int = 60
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:
