@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,6 +31,28 @@ class TestTradingHandlers:
         handler = NotificationHandler(notifier)
         handler(BotStarted(symbols=("2303",), run_mode="trade", simulation=True))
         notifier.notify_start.assert_called_once_with(["2303"], True, "trade")
+
+    def test_risk_block_is_notified_once_per_day_symbol_and_rule(self, monkeypatch) -> None:
+        now = [dt.datetime(2026, 12, 23, 9, 0)]
+        monkeypatch.setattr("bot.events.trading_handlers.now_tw", lambda: now[0])
+        notifier = MagicMock()
+        handler = NotificationHandler(notifier)
+
+        def block(symbol, rule, reason):
+            handler(RiskEntryBlocked(symbol=symbol, reason=reason, blocking_rule=rule))
+
+        block("2303", "cooldown", "冷卻中，剩 30 秒")
+        block("2303", "cooldown", "冷卻中，剩 29 秒")  # 原因文字變了仍是同一組
+        assert notifier.send.call_count == 1
+        block("2303", "max_fund", "資金不足")
+        block("1514", "cooldown", "冷卻中")
+        assert notifier.send.call_count == 3
+
+        now[0] += dt.timedelta(days=1)
+        block("2303", "cooldown", "冷卻中，剩 5 秒")
+        block("2303", "cooldown", "冷卻中，剩 4 秒")
+        assert notifier.send.call_count == 4
+        assert handler._blocked_seen == {("2303", "cooldown")}  # 前一天的鍵已清掉
 
     def test_trade_recording_handler_buy(self) -> None:
         recorder = MagicMock()

@@ -1,10 +1,11 @@
 """TelegramNotifier -- 透過 Telegram Bot API 推播通知。
 
 失敗時的處理（#136，作法同 discord_notify 的 #134）：
-- 單次請求：被限流（等待 ≤ 5 秒）、5xx、連線建立失敗各重試一次。讀取逾時不在這一層重試
-  （對方可能已經收到，馬上再送會重複）。
+- 單次請求：被限流（等待 ≤ 5 秒）、5xx、確定沒連上（見 `never_connected`）各重試一次。讀取逾時、
+  連上後才斷線不在這一層重試（對方可能已經收到，馬上再送會重複）。
 - `send`（背景送出）：暫時性失敗（429、5xx、連線或逾時例外）依 `RESEND_WAITS` 的間隔補送，
-  補送的訊息開頭標明原訂時間；token 無效、chat not found 這類永久性失敗不補送。
+  對方要求等更久（429 的 retry_after）就照對方的，最多 `MAX_RESEND_WAIT` 秒；補送的訊息
+  開頭標明原訂時間；token 無效、chat not found 這類永久性失敗不補送。
   補送只在同一個行程內，行程結束時還沒補送的會遺失。
 - `send_plain`（同步）不補送，由呼叫端自己決定。
 """
@@ -18,14 +19,16 @@ import time
 from typing import Optional
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from bot.utils import get_logger, now_tw
 
 MAX_TEXT = 4096  # Telegram 單則訊息上限；超過會整則被拒絕（400 message is too long）
 MAX_RETRY_AFTER = 5.0  # 被限流時最多等幾秒重試一次；更久就放棄這則
 SERVER_ERROR_WAIT = 1.0  # 5xx 時等這麼久重試一次
-CONNECT_ERROR_WAIT = 1.0  # 連線建立失敗（斷線、DNS、連線逾時）時等這麼久重試一次
+CONNECT_ERROR_WAIT = 1.0  # 確定沒連上（拒絕連線、DNS、連線逾時）時等這麼久重試一次
 RESEND_WAITS = (30.0, 120.0, 300.0)  # 背景送出沒送到時，依序等這幾秒各補送一次
+MAX_RESEND_WAIT = 600.0  # 對方要求的 retry_after 再長，補送也最多等這麼久
 _TAG = re.compile(r"</?(?:b|i|u|s|pre|code)>", re.IGNORECASE)
 
 
@@ -35,15 +38,38 @@ def to_plain_text(text: str) -> str:
     return plain.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
+def never_connected(exc: Exception) -> bool:
+    """連線確定沒建立起來（連線逾時、拒絕連線、DNS 失敗）：請求沒送出去，馬上重送不會重複。
+
+    其他 ConnectionError（例如對方收完請求才斷線）不能確定，回 False。discord_notify 也用這個。
+    """
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    cause = exc.args[0] if isinstance(exc, requests.ConnectionError) and exc.args else None
+    return isinstance(cause, MaxRetryError) and isinstance(cause.reason, NewConnectionError)
+
+
+def resend_wait(planned: float, retry_after: Optional[float]) -> float:
+    """背景補送要等的秒數：原訂等待與對方要求的 retry_after 取較長的，後者以 MAX_RESEND_WAIT 為限。"""
+    return max(planned, min(retry_after or 0.0, MAX_RESEND_WAIT))
+
+
+def _retry_after(resp) -> Optional[float]:
+    """429 回應要求等待的秒數；不是 429 或讀不到時回 None。"""
+    if getattr(resp, "status_code", 0) != 429:
+        return None
+    try:
+        return float(resp.json()["parameters"]["retry_after"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def _retry_wait(resp) -> Optional[float]:
-    """這個回應值得重試時回傳要等的秒數，否則回 None。"""
+    """這個回應值得在單次請求內重試時回傳要等的秒數，否則回 None。"""
     status = getattr(resp, "status_code", 0) or 0
     if status == 429:
-        try:
-            wait = float(resp.json()["parameters"]["retry_after"])
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return None
-        return wait if 0 <= wait <= MAX_RETRY_AFTER else None
+        wait = _retry_after(resp)
+        return wait if wait is not None and 0 <= wait <= MAX_RETRY_AFTER else None
     return SERVER_ERROR_WAIT if 500 <= status < 600 else None
 
 
@@ -107,13 +133,15 @@ class TelegramNotifier:
         try:
             payload = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"}
             due = now_tw()
-            if self._post(payload) is not None:  # 送到了，或重送也不會好
+            result, retry_after = self._request(payload)
+            if result is not None:  # 送到了，或重送也不會好
                 return
             # 通知有時效：補送的那一則要讓人看得出它是延遲的
             payload["text"] = f"（補送，原訂 {due:%H:%M}）\n{text}"
             for wait in self._resend_waits:
-                self._sleep(wait)
-                if self._post(payload) is not None:
+                self._sleep(resend_wait(wait, retry_after))
+                result, retry_after = self._request(payload)
+                if result is not None:
                     return
             self.logger.warning("Telegram 補送 %d 次後仍沒送到，放棄：%s",
                                 len(self._resend_waits),
@@ -122,12 +150,16 @@ class TelegramNotifier:
             self.logger.warning("Telegram 背景送出例外：%s", type(exc).__name__)
 
     def _post(self, payload: dict) -> Optional[bool]:
-        """送出一則；不拋例外。
+        """送出一則，只回傳結果（見 `_request`）；不拋例外。"""
+        return self._request(payload)[0]
 
-        回傳 True 表示送到；None 表示暫時性失敗（429、5xx、連線或逾時例外），之後重送可能成功；
+    def _request(self, payload: dict) -> tuple:
+        """送出一則；不拋例外。回傳（結果, 被限流時對方要求等待的秒數或 None）。
+
+        結果 True 表示送到；None 表示暫時性失敗（429、5xx、連線或逾時例外），之後重送可能成功；
         False 表示永久性失敗。
         過長的訊息先截到上限；HTML 解析失敗時改用純文字再送一次；
-        被限流（等待時間短）、伺服器錯誤或連線建立失敗時重試一次。
+        被限流（等待時間短）、伺服器錯誤或確定沒連上時重試一次。
         """
         url = self.SEND_URL.format(token=self.bot_token)
         payload = dict(payload)
@@ -140,15 +172,15 @@ class TelegramNotifier:
             for _ in range(4):  # 最多：原本一次＋改純文字一次＋重試一次＋重新連線一次
                 try:
                     resp = requests.post(url, json=payload, timeout=10)
-                except requests.ConnectionError:
-                    # 連線沒建立起來（含連線逾時）：請求沒送到，重試不會重複
-                    if reconnected:
+                except requests.ConnectionError as exc:
+                    # 連上後才斷線時對方可能已經收到，不在這裡重試，交給背景補送
+                    if reconnected or not never_connected(exc):
                         raise
                     reconnected = True
                     self._sleep(CONNECT_ERROR_WAIT)
                     continue
                 if resp.ok:
-                    return True
+                    return True, None
                 if (payload.get("parse_mode") and getattr(resp, "status_code", 0) == 400
                         and "parse entities" in str(resp.text)):
                     # 內容含未跳脫的 < 或 &（例如錯誤訊息）：改純文字，不要整則丟掉
@@ -163,12 +195,12 @@ class TelegramNotifier:
                     continue
                 self.logger.warning("Telegram 發送失敗: %s", resp.text)
                 status = getattr(resp, "status_code", 0) or 0
-                return None if status == 429 or 500 <= status < 600 else False
-            return False
+                return (None if status == 429 or 500 <= status < 600 else False), _retry_after(resp)
+            return False, None
         except Exception as exc:
             # 例外訊息可能含 token 的 URL，不記內容，只記類別
             self.logger.warning("Telegram 發送例外：%s", type(exc).__name__)
-            return None if isinstance(exc, requests.RequestException) else False
+            return (None if isinstance(exc, requests.RequestException) else False), None
 
     # ------------------------------------------------------------------
     # 便捷方法

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 from bot import notifier
 from bot.events.trading_handlers import NotificationHandler
@@ -21,9 +22,9 @@ TOKEN = "SECRET-TOKEN"
 URL_ERROR = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
 
-def _resp(status=200, text=""):
+def _resp(status=200, text="", data=None):
     return SimpleNamespace(status_code=status, ok=200 <= status < 300, text=text,
-                           json=lambda: {})
+                           json=lambda: data or {})
 
 
 def _telegram(monkeypatch, responses, **kwargs):
@@ -42,10 +43,32 @@ def _telegram(monkeypatch, responses, **kwargs):
     return n, calls, waits
 
 
-def test_connection_error_retries_once_inside_one_request(monkeypatch):
-    n, calls, waits = _telegram(monkeypatch, [requests.ConnectionError(URL_ERROR), _resp()])
+@pytest.mark.parametrize("exc", [
+    requests.ConnectTimeout(URL_ERROR),
+    requests.ConnectionError(MaxRetryError(None, "/x", NewConnectionError(None, "refused")))])
+def test_connection_error_retries_once_inside_one_request(monkeypatch, exc):
+    n, calls, waits = _telegram(monkeypatch, [exc, _resp()])
     assert n.send_plain("x") is True
     assert waits == [notifier.CONNECT_ERROR_WAIT] and len(calls) == 2
+
+
+def test_disconnect_after_request_is_not_retried_immediately(monkeypatch):
+    # 對方收完請求才斷線：可能已經送到，不立即重送，交給背景補送
+    exc = requests.ConnectionError(ProtocolError("Connection aborted."))
+    n, calls, waits = _telegram(monkeypatch, [exc])
+    assert n.send_plain("x") is False
+    assert waits == [] and len(calls) == 1
+    n, calls, waits = _telegram(monkeypatch, [exc, _resp()])
+    n._do_send("x")
+    assert waits == [notifier.RESEND_WAITS[0]] and len(calls) == 2
+
+
+@pytest.mark.parametrize("retry_after, expected", [(200, 200.0), (10, 30.0), (9999, 600.0)])
+def test_background_resend_respects_longer_retry_after(monkeypatch, retry_after, expected):
+    limited = _resp(429, data={"parameters": {"retry_after": retry_after}})
+    n, calls, waits = _telegram(monkeypatch, [limited, requests.ReadTimeout(URL_ERROR), _resp()])
+    n._do_send("x")
+    assert waits == [expected, notifier.RESEND_WAITS[1]]  # 之後沒再被限流就回到原訂間隔
 
 
 def test_read_timeout_is_not_retried_inside_one_request(monkeypatch):
