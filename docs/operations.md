@@ -1083,6 +1083,12 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
    （`fundamentals_research_batch.LOCK_RETRIES`）。為什麼：每日研究把「實體化有任何一筆失敗」當成官方資料
    沒收齊，下一輪會重抓四個全市場端點、整批重新實體化（十幾分鐘的連續寫入），幾筆被鎖就會變成一整天反覆重跑
    （2026-12-18 就是這樣）。其他原因的失敗不重試。
+6. **2026-12-23 查到的握鎖來源：結構初始化裡的全文索引筆數檢查。** 每個新行程第一次開資料庫都會跑
+   `_run_schema_init`（握著寫入鎖），裡面用 `SELECT COUNT(*) FROM research_chunks_fts`／`memory_items_fts`
+   確認索引筆數；FTS5 的這種數法會把整張 content 影子表讀一遍（正式資料庫合計約 2 GB）。磁碟快取是熱的時候
+   1.5 秒，冷的時候實測 41 秒，超過 30 秒的 busy_timeout，別的行程就報 `database is locked`。排程每 6 分鐘
+   就有新行程，所以 12 月有 46 個工作日誌中鎖。現在改數 `<表>_docsize` 影子表（每筆文件一列，合計 12 MB，
+   列數相同），熱快取下整個初始化 0.06 秒。之後新增啟動時的檢查，不要對 FTS 表或大表做 `COUNT(*)`、全表掃描。
 
 ## 五、定期維護
 
