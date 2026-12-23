@@ -551,11 +551,13 @@ class Settings(BaseSettings):
     scheduler_material_news_interval_min: int = 5
     scheduler_material_news_full_interval_min: int = 60
     # 系統異常主動通知（bot.health_notify）：工作失敗或資料落後時送到 Telegram／Discord。
+    # 間隔 <=0 停用；1～4 分鐘當成 5 分鐘。
     scheduler_health_notify_enabled: bool = True
-    scheduler_health_notify_interval_min: int = Field(default=15, ge=5)
-    # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；0＝不清理。
+    scheduler_health_notify_interval_min: int = 15
+    # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；<=0 不清理。
+    # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
     # 刪除既有檔案要使用者自己開。
-    log_retention_days: int = Field(default=0, ge=0)
+    log_retention_days: int = 0
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:

@@ -63,8 +63,10 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
   `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
   整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
   結束碼只有 `ok`、`maintenance` 是 0。
-- **異常通知（#137）。** 檢查與重啟之後，服務狀態是 `recovering`（正在啟動或重啟）、`cooldown`、`blocked` 這類確定的異常時送 Telegram 與 Discord；`starting`、`suspect`、`waiting_for_job`、`unidentified` 是過渡或無法確定的狀態，不發也不算恢復。狀態改變再送一次，
-  持續異常每 24 小時提醒一次，通知過的服務回到正常時送一則恢復；所有頻道都沒送到時下一輪再送。通知紀錄在
+- **異常通知（#137）。** 檢查與重啟之後，服務狀態是 `recovering`（正在啟動或重啟）、`cooldown`、`blocked` 這類確定的異常時送 Telegram 與 Discord；`starting`、`suspect`、`waiting_for_job`、`unidentified` 是過渡或無法確定的狀態，不發也不算恢復。第一次進入異常、同一段異常裡第一次進入 `cooldown`、第一次進入 `blocked` 時各送一則；
+  服務一直起不來時 `recovering` 與 `cooldown` 輪流出現，不重複送。持續異常每 24 小時提醒一次，通知過的服務回到正常時送一則恢復。
+  頻道逐一送，任一頻道送到就先寫下紀錄（算已通知）；已用滿約 20 秒就不再送其餘頻道，下一次通知由沒輪到的頻道先送。
+  所有頻道都沒送到時下一輪再送。通知紀錄在
   `data/watchdog_notify.json`，日誌在 `log/watchdog-notify_*.log`。手動測試加 `--no-notify` 就不送；
   `--observe-only` 與維護模式本來就不送。
 
@@ -1053,14 +1055,17 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 它只讀狀態檔與資料新鮮度檢查的結果，不呼叫模型。
 
 會通知的異常：
-- 排程工作 `failed` 或 `timed_out`（每個工作一項，附原因前 160 字，例如 `database is locked`）。14 天以上沒有動靜的工作視為已停用，不通知。
+- 排程工作 `failed` 或 `timed_out`（每個工作一項，附原因前 160 字，例如 `database is locked`）。不在目前排程設定裡、或 14 天以上沒有動靜的工作視為已停用：不通知，通知過的也直接移除、不發恢復。
+- 太久沒有成功的工作（狀態可能一直是 `running`、`busy`、`partial`）：一般工作 3 天、只在平日跑的 10 天，間隔長的是間隔的 3 倍。已經因為失敗通知的工作不重複列。
 - 資料新鮮度檢查（`python -m bot.data_freshness`）裡狀態是「落後」的項目，例如排程器心跳停止、日 K 落後。
 - 「磁碟空間」（低於 20 GB）與「模型服務」（被擋）到警告就通知。
 
 什麼時候發：
-- 同一項異常連續兩次檢查都在才發（所以最慢約 30 分鐘）。工作失敗後幾分鐘內自動重試成功的不會發。
+- 同一項異常連續兩次檢查都在才發；一直都在的異常最慢約 30 分鐘會發。工作失敗後自動重試成功的不會發。
+- 工作失敗後，下一次檢查時剛好在重試（`running`）或是 `busy`、`interrupted`、`blocked`：這一輪不發、紀錄留著，之後的檢查再看到失敗才發，所以會超過 30 分鐘。中間成功過就重新計算。
 - 發過的不重複；超過 24 小時還在，每 24 小時再提醒一次（列在「仍未解決」）。
-- 發過的異常解決時發一則「系統恢復」。工作要到 `succeeded`、`partial` 或 `waiting` 才算恢復；重試中（`running`）、`busy`、`interrupted`、`blocked` 不算。
+- 發過的異常解決時發一則「系統恢復」。工作要到 `succeeded`、`partial` 或 `waiting` 才算恢復；重試中（`running`）、`busy`、`interrupted`、`blocked` 不算。「太久沒有成功」要真的成功（`succeeded`）才算。
+- `scheduler_status.json` 一時讀不到時，那一輪不判斷任何工作，紀錄原樣保留。
 - 所有頻道都沒送到時不記成已通知，下一輪再送。
 
 訊息範例：
@@ -1076,7 +1081,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 狀態檔：`data/health_notify/state.json`（刪掉它等於全部重新偵測，現有的異常會再通知一次）。日誌：`log/scheduler_health_notify_*.log`。
 - 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`
   （第一次看到的異常只記錄不發，所以狀態檔還沒有紀錄時 `--dry-run` 會顯示「沒有要送出的訊息」）。
-- 關閉：`.env` 設 `SCHEDULER_HEALTH_NOTIFY_ENABLED=false`；間隔用 `SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`（最少 5）。兩者都要重啟排程器才生效。
+- 關閉：`.env` 設 `SCHEDULER_HEALTH_NOTIFY_ENABLED=false`；間隔用 `SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`（`<=0` 停用，1～4 當成 5）。兩者都要重啟排程器才生效。
 - 限制：這個工作由排程器執行，排程器自己停掉時由看門狗通知（#137，見「看門狗」一節）；深夜也會發，沒有靜音時段；
   連假期間資料落後（新鮮度檢查只排除週末）會被當成異常通知一次，之後每 24 小時提醒。
 
@@ -1210,7 +1215,8 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 ### 舊日誌
 
 `bot.log_cleanup` 刪除 `log/`（含子目錄）裡超過指定天數沒修改的檔案；目錄留著，不跟隨符號連結與
-junction，使用中或沒有權限的檔案略過。預設 `LOG_RETENTION_DAYS=0`，不清理。
+junction，使用中或沒有權限的檔案略過。`log/llm_calls/` 整個不清理（完整 prompt 與回應，保留供重播；資料庫只有摘要）。
+預設 `LOG_RETENTION_DAYS=0`，不清理（`<=0` 都是停用）。`--root` 底下沒有 `src/bot` 時拒絕執行，結束碼 2。
 
 1. 先看會刪多少（不刪任何檔案）：
    `uv run python -m bot.log_cleanup --root . --days 30 --dry-run`
