@@ -498,7 +498,7 @@ class Settings(BaseSettings):
     scheduler_nextday_update_enabled: bool = False
     scheduler_nextday_update_time: datetime.time = datetime.time(2, 0)
     scheduler_nextday_update_end_time: datetime.time = datetime.time(6, 0)
-    # 美股隔夜重點：08:00 第一次、08:50 更新（不呼叫模型，只整理行情與新聞候選）
+    # 美股隔夜重點：08:00 第一次、08:50 更新（整理行情與新聞候選，並產生模型摘要；見 bot/overnight_brief.py）
     scheduler_overnight_brief_enabled: bool = True
     scheduler_overnight_brief_time: datetime.time = datetime.time(8, 0)
     scheduler_overnight_brief_end_time: datetime.time = datetime.time(8, 49)
