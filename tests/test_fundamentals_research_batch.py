@@ -165,3 +165,60 @@ def test_history_skips_known_blocked_archives_but_keeps_bad_valid_source_failure
     assert result['monthly_revenue']['unusable_source_documents'] == 1
     assert result['monthly_revenue']['failed'] == 0
     assert result['valuation']['failed'] == 1
+
+
+def _result(status, error=""):
+    from types import SimpleNamespace
+    return SimpleNamespace(status=status, error=error)
+
+
+def test_locked_slice_is_retried_in_place():
+    from bot import fundamentals_research_batch as batch
+    outcomes = [_result("failed", "OperationalError: database is locked"),
+                _result("failed", "OperationalError: database is locked"), _result("ok")]
+    sleeps = []
+    result = batch._retry_when_locked(lambda: outcomes.pop(0), sleep=sleeps.append)
+    assert result.status == "ok" and not outcomes
+    assert sleeps == [batch.LOCK_RETRY_SECONDS] * 2
+
+
+def test_lock_retry_gives_up_and_leaves_other_failures_alone():
+    from bot import fundamentals_research_batch as batch
+    calls, sleeps = [], []
+
+    def always_locked():
+        calls.append(1)
+        return _result("failed", "OperationalError: database is locked")
+
+    assert batch._retry_when_locked(always_locked, sleep=sleeps.append).status == "failed"
+    assert len(calls) == batch.LOCK_RETRIES + 1 and len(sleeps) == batch.LOCK_RETRIES
+
+    other = [_result("failed", "ValueError: bad period")]
+    assert batch._retry_when_locked(lambda: other.pop(0), sleep=sleeps.append).error == "ValueError: bad period"
+    assert len(sleeps) == batch.LOCK_RETRIES
+    fine = [_result("reused")]
+    assert batch._retry_when_locked(lambda: fine.pop(0), sleep=sleeps.append).status == "reused"
+    assert len(sleeps) == batch.LOCK_RETRIES
+
+
+def test_materialization_survives_a_transient_lock(tmp_path: Path, monkeypatch) -> None:
+    # 2026-12-18：月營收 7,938 筆裡 4 筆被鎖，整批被判定失敗、下一輪全部重跑。
+    from bot import fundamentals_research_batch as batch
+    _register(tmp_path, "dividend_twse", [{
+        "公司代號": "2330", "股利年度": "115",
+        "股東配發-盈餘分配之現金股利(元/股)": "2", "股東配發-盈餘轉增資配股(元/股)": "0"}])
+    real, attempts = batch.materialize_dividend_slice, []
+
+    def locked_once(**kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return _result("failed", "OperationalError: database is locked")
+        return real(**kwargs)
+
+    monkeypatch.setattr(batch, "materialize_dividend_slice", locked_once)
+    monkeypatch.setattr(batch, "LOCK_RETRY_SECONDS", 0.0)
+
+    result = materialize_all_fundamentals(tmp_path, limit_per_domain=1)
+
+    assert len(attempts) == 2
+    assert result["failed"] == 0 and result["dividend_history"]["ok"] == 1
