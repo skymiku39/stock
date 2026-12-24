@@ -59,7 +59,8 @@ def day_symbols(root: Path, day: str) -> List[str]:
     return sorted({p.name.split(".")[0] for p in folder.glob("*.jsonl*") if not p.name.startswith("_")})
 
 
-def read_symbol(root: Path, day: str, symbol: str) -> Iterator[Tick]:
+def read_lines(root: Path, day: str, symbol: str) -> Iterator[str]:
+    """某一檔某一天存檔的原始行；沒有檔案就是空的。"""
     folder = Path(root) / TICKS_REL / day
     plain, packed = folder / f"{symbol}.jsonl", folder / f"{symbol}.jsonl.gz"
     if plain.exists():
@@ -69,10 +70,14 @@ def read_symbol(root: Path, day: str, symbol: str) -> Iterator[Tick]:
     else:
         return
     with handle:
-        for order, line in enumerate(handle):
-            tick = parse_line(line, order)
-            if tick is not None:
-                yield tick
+        yield from handle
+
+
+def read_symbol(root: Path, day: str, symbol: str) -> Iterator[Tick]:
+    for order, line in enumerate(read_lines(root, day, symbol)):
+        tick = parse_line(line, order)
+        if tick is not None:
+            yield tick
 
 
 def read_day(root: Path, day: str, symbols: Optional[Sequence[str]] = None) -> List[Tick]:

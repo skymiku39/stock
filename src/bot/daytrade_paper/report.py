@@ -45,6 +45,18 @@ def _eligibility(info: Optional[dict]) -> str:
     return f"用 {info['listed_on']} 的名單，排除 {info['excluded']} 檔{unknown}"
 
 
+def _quality_lines(triggers: List[dict]) -> List[str]:
+    rows = [(t["symbol"], t["data_quality"]) for t in triggers
+            if (t.get("data_quality") or {}).get("gaps") or (t.get("data_quality") or {}).get("late_ticks")]
+    if not triggers:
+        return []
+    if not rows:
+        return ["", "觸發的股票今天沒有發現缺漏或晚到的成交。"]
+    return ["", "**觸發的股票有缺漏或晚到的成交**（缺漏可能讓當日最低、止穩與停損算錯；整天的數字）：", ""] + [
+        f"- {symbol}：漏 {q['lost_volume']:,.0f} 張（{len(q['gaps'])} 段），晚到 {q['late_ticks']} 筆、"
+        f"最多晚 {q['max_delay_seconds']} 秒。" for symbol, q in rows]
+
+
 def evaluation_progress(base: Path, state: dict) -> List[str]:
     """第一次評估：60 筆平倉且至少 3 個月，兩個都到才評估（規則文件一）。這裡只數進度，不算績效。"""
     rows = ledger_rows(base)
@@ -105,6 +117,10 @@ def render(records: dict, state: dict, base: Path, *, check: Optional[dict] = No
                 for trade in track["trades"]:
                     any_row = True
                     reason = "賣不掉、留倉" if trade["status"] == "carried" else EXIT.get(trade["exit_reason"], "—")
+                    if trade.get("data_gap"):
+                        reason += "（資料有缺漏）"
+                    if trade.get("data_late"):
+                        reason += "（資料曾晚到）"
                     if trade["status"] == "closed" and trade["exit_basis"] == "last_price":
                         reason += "（以最後成交價）"
                     lines.append(
@@ -118,6 +134,7 @@ def render(records: dict, state: dict, base: Path, *, check: Optional[dict] = No
                                  f"沒進場：{CANCEL.get(row['reason'], row['reason'])} | — | — | — |")
         if not any_row:
             lines.append("| — | — | — | 沒有任何止穩訊號成立 | | | | | | | | | |")
+    lines += _quality_lines(triggers)
     lines += ["", "## 各帳本（S × R，R1 為主帳）", "",
               "| 帳本 | 期初權益 | 進場 | 平倉 | 沒收（原因） | 當沖已實現 | 留倉賣出已實現 | 盤中最低 | 停止新進場 | 留倉佔用 | 留倉未實現 | 含留倉的權益 |",
               "|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|"]
