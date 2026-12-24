@@ -132,8 +132,14 @@ def _table_of(source: Mapping[str, Any]) -> Optional[ResearchTable]:
 
 
 def _period_key(spec: ResearchTable, row: Mapping[str, Any]) -> tuple:
-    """期間由字串裡的數字排序（民國年月、年度＋季別都適用）。"""
-    return tuple(tuple(int(n) for n in re.findall(r"\d+", str(row[f]))) for f in spec.period if f in row)
+    """期間由字串裡的數字排序（民國年月、年度＋季別都適用）。
+
+    月營收的年月有兩種寫法：每日檔是 ``11511``，歷史回補檔是 ``115/11``，要算成同一期。
+    """
+    key = tuple(tuple(int(n) for n in re.findall(r"\d+", str(row[f]))) for f in spec.period if f in row)
+    if spec.name == "monthly_revenue" and key and len(key[0]) == 1 and key[0][0] >= 10000:
+        return (divmod(key[0][0], 100),)
+    return key
 
 
 def _year(period: tuple) -> int:
@@ -144,16 +150,29 @@ def _year(period: tuple) -> int:
     return number
 
 
+def _comparable(spec: ResearchTable, row: Mapping[str, Any]) -> dict:
+    """比對兩列是否同一份數字用：不看期間寫法、備註、千分位與小數尾端的 0。"""
+    out = {}
+    for column in spec.columns:
+        value = row.get(column)
+        if _blank(value) or column in spec.period or column == "備註":
+            continue
+        out[column] = shown_value(column, value.replace(",", "").strip() if isinstance(value, str) else value)
+    return out
+
+
 def _recent(spec: ResearchTable, rows: Sequence[Mapping[str, Any]]) -> list:
-    """由新到舊保留最近 ``keep`` 期；同一期、看起來完全相同的列（不同檔案重複收錄）只留一筆。"""
+    """由新到舊保留最近 ``keep`` 期；同一期重複收錄、沒有多出或不同數字的列只留最完整的一筆。"""
     periods = sorted({_period_key(spec, s["row"]) for s in rows}, reverse=True)[:spec.keep]
     periods = [p for p in periods if _year(periods[0]) - _year(p) <= spec.years]
-    out, seen = [], set()
-    for source in sorted(rows, key=lambda s: _period_key(spec, s["row"]), reverse=True):
-        key = _period_key(spec, source["row"])
-        shown = (key, dumps([shown_value(c, source["row"].get(c)) for c in spec.columns]))
-        if key in periods and shown not in seen:
-            seen.add(shown)
+    out = []
+    for period in periods:
+        kept: List[dict] = []
+        same = [(s, _comparable(spec, s["row"])) for s in rows if _period_key(spec, s["row"]) == period]
+        for source, values in sorted(same, key=lambda pair: -len(pair[1])):
+            if any(values.items() <= other.items() for other in kept):
+                continue
+            kept.append(values)
             out.append(source)
     return out
 

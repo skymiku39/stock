@@ -74,6 +74,14 @@ def test_same_period_from_two_files_is_sent_once_but_corrections_are_kept():
     assert sent_evidence_ids(item) == ["a", "fix"]
 
 
+def test_same_period_written_two_ways_counts_once():
+    """每日檔寫 11511、歷史回補檔寫 115/11；重複的列不能佔掉較早月份的名額。"""
+    daily = [_month(f"d{p}", str(p)) for p in (11511, 11510)]
+    history = [_month(f"h{m}", f"115/{m:02d}", **{"營業收入-去年同月增減(%)": "17.50"}) for m in range(11, 4, -1)]
+    quarters = [_quarter("q", "115", "3"), _source("hq", {"年度": "115", "季別": "3", "營業收入": "204,009,681"})]
+    assert sent_evidence_ids(_item(*daily, *history, *quarters)) == ["d11511", "d11510", "h9", "h8", "h7", "h6", "q"]
+
+
 def test_citations_are_restored_to_the_original_row_values():
     item = _item(_month("a", "11511"), _quarter("c", "115", "3"))
     for short, field, shown, original in (("r1", "營業收入-上月比較增減(%)", "-0.98", "-0.984072567106969"),
