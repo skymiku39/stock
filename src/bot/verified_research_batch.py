@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -308,6 +309,17 @@ def _financial_period(row):
     return str(row.get('股利年度') or row.get('股利所屬年(季)度') or row.get('股利所屬年度') or '')
 
 
+COLLECT_PERIODS = 12
+
+
+def _period_order(period):
+    """期別的先後：``11511``、``115/11``、``115Q3`` 都換成（年, 月或季）。"""
+    numbers = [int(n) for n in re.findall(r'\d+', period)]
+    if numbers and numbers[0] >= 10000:
+        numbers[:1] = divmod(numbers[0], 100)
+    return tuple(numbers)
+
+
 def collect(root, tickers):
     result = {t: [] for t in tickers}
     excluded = []
@@ -317,11 +329,10 @@ def collect(root, tickers):
             "OR source LIKE 'valuation_%' OR source LIKE 'quarterly_financials_%' "
             "OR source LIKE 'dividend_%' ORDER BY retrieved_at DESC, document_id"
         ).fetchall()
-        seen, periods = set(), {}
+        seen, found = set(), {}
         for row in rows:
             historical = row['source'] in seen
-            # Keep comparable financial history; daily valuation uses its
-            # latest snapshot. Bound input size to twelve observed periods.
+            # Keep comparable financial history; daily valuation uses its latest snapshot.
             if historical and row['source'].startswith('valuation_'):
                 continue
             source = registry.db.get_source_document(row['document_id'])
@@ -336,15 +347,25 @@ def collect(root, tickers):
                 raw = company_rows(source, content)
                 seen.add(row['source'])
                 for ticker in tickers:
-                    prior_periods = periods.setdefault((source.source, ticker), set())
-                    current_periods = set()
+                    by_period = found.setdefault(ticker, {}).setdefault(source.source, {})
+                    current = {}
                     for record in ticker_rows(source, raw, ticker):
                         period = _financial_period(record)
-                        if period in prior_periods or (historical and not period):
-                            continue
-                        if period not in current_periods and len(prior_periods | current_periods) >= 12:
-                            continue
-                        current_periods.add(period)
+                        if period in by_period or (historical and not period):
+                            continue    # 同一期以最近一次抓取的為準
+                        current.setdefault(period, []).append((source, historical, record))
+                    by_period.update(current)
+            except (ValueError, OSError, TypeError, csv.Error) as exc:
+                excluded.append({'source_document_id': source.document_id, 'reason': str(exc)})
+        for ticker, sources in found.items():
+            for by_period in sources.values():
+                # 依「期別」留最近 12 期，不是依抓取時間：舊年度比較晚才回補時，照抓取時間會把近一年擠掉
+                # （2026-12-24：243 份報告沒有一份拿到去年同季，月營收也只剩 4 個月）。
+                kept = set(sorted(by_period, key=_period_order, reverse=True)[:COLLECT_PERIODS])
+                for period, entries in by_period.items():
+                    if period not in kept:
+                        continue
+                    for source, historical, record in entries:
                         # Keep the exact original values and their original period labels.
                         encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
                         packet = make_evidence('official_company_row', source=source.source,
@@ -357,9 +378,6 @@ def collect(root, tickers):
                         result[ticker].append({'evidence_id': packet['id'], 'source_document_id': source.document_id,
                             'sha256': source.content_hash, 'url': source.url, 'retrieved_at': source.retrieved_at,
                             'row': record, 'historical': historical})
-                    prior_periods.update(current_periods)
-            except (ValueError, OSError, TypeError, csv.Error) as exc:
-                excluded.append({'source_document_id': source.document_id, 'reason': str(exc)})
     return result, excluded
 
 

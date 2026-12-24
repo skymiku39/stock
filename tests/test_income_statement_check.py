@@ -94,3 +94,31 @@ def test_research_input_and_database_replay_read_corrected_rows(tmp_path):
     source = SimpleNamespace(source="quarterly_financials_twse_fh", mime_type="")
     raw = company_rows(source, content)
     assert ticker_rows(source, raw, "2882") == rows and ticker_rows(source, raw, "2801") == []
+
+
+def test_collect_keeps_the_newest_periods_even_when_old_years_were_fetched_later(tmp_path, monkeypatch):
+    """舊年度比較晚回補時，近一年的季報不能被擠掉（去年同季是年增率的基準）。"""
+    import json
+
+    from bot import source_registry, verified_research_batch as batch
+
+    quarters = [(y, q) for y in range(110, 116) for q in range(1, 5) if (y, q) <= (115, 3)]
+    recent_first = sorted(quarters, key=lambda p: p[0] < 113)       # 113 年以後先抓，110～112 年最後才補
+    with source_registry.SourceRegistry(tmp_path) as registry:
+        for n, (year, quarter) in enumerate(recent_first):
+            row = {**OTHER_2207, "年度": str(year), "季別": str(quarter)}
+            document = registry.register_document("quarterly_financials_twse_mim", json.dumps([row], ensure_ascii=False).encode(),
+                                                  suffix="json", url="https://openapi.twse.com.tw/v1/opendata/t187ap06_L_mim")
+            registry.db.conn.execute("UPDATE source_documents SET retrieved_at=? WHERE document_id=?",
+                                     (f"2026-11-{n + 1:02d}T00:00:00+08:00", document.document_id))
+        registry.db.conn.commit()
+    entries, excluded = batch.collect(tmp_path, ["2207"])
+    got = sorted((int(e["row"]["年度"]), int(e["row"]["季別"])) for e in entries["2207"])
+    assert got == quarters[-12:] and not excluded
+
+
+def test_period_order_reads_every_notation():
+    from bot.verified_research_batch import _period_order
+
+    assert _period_order("11511") == _period_order("115/11") == (115, 11)
+    assert _period_order("115Q3") > _period_order("114Q4") and _period_order("") == ()

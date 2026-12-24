@@ -16,6 +16,7 @@ from bot.income_statement_check import _number
 
 _REVENUE = ("營業收入", "淨收益", "收益", "收入")
 _OPERATING = ("營業利益（損失）", "營業利益")
+_PRETAX = ("繼續營業單位稅前損益", "繼續營業單位稅前淨利（淨損）", "繼續營業單位稅前純益（純損）", "稅前淨利（淨損）")
 _NET = ("淨利（淨損）歸屬於母公司業主", "淨利（損）歸屬於母公司業主", "本期淨利（淨損）", "本期稅後淨利（淨損）")
 _EPS = ("基本每股盈餘（元）", "基本每股盈餘")
 
@@ -97,7 +98,9 @@ def _statement_points(rows: Sequence[Mapping[str, Any]]) -> List[KeyPoint]:
     last_year = next((r for r in rows if _quarter(r) == (year - 1, quarter)), {})
     period = f"{year + 1911 if year < 1911 else year} 年" + ("全年" if quarter == 4 else f"前 {quarter} 季累計" if quarter > 1 else "第 1 季")
     out = []
-    for label, names in (("營收或淨收益", _REVENUE), ("營業利益", _OPERATING), ("淨利", _NET), ("每股盈餘", _EPS)):
+    # 金控、銀行沒有營業利益這一欄，改用稅前損益
+    profit = ("營業利益", _OPERATING) if _first(latest, _OPERATING) is not None else ("稅前損益", _PRETAX)
+    for label, names in (("營收或淨收益", _REVENUE), profit, ("淨利", _NET), ("每股盈餘", _EPS)):
         now, before = _first(latest, names), _first(last_year, names)
         if now is None:
             continue
