@@ -452,6 +452,8 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
     ``priced`` 是其中可以換算金額的部分：只收模型名稱以 ``claude`` 開頭、而且有用量的呼叫
     （見 ``add_cost``）。``priced_batch`` 是 ``priced`` 裡經 Message Batches 送出的部分
     （``usage.processing == "batch"``，半價）；沒有這種呼叫時不出現。
+    ``priced_by_model`` 把 ``priced`` 依實際回答的模型拆開（各自的 ``batch`` 是其中的批次部分），
+    不同模型單價不同時據此分開計價（``LLM_PRICE_BY_MODEL``）。
     """
     import sqlite3
 
@@ -485,7 +487,9 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
         totals["ok" if status == "ok" else "failed"] += 1
         counted = False
         # 實際回答的模型（拒答後援時和設定的不同）優先；舊紀錄沒有就用執行紀錄的 model 欄。
-        priced = str(usage.get("served_model") or model or "").strip().lower().startswith(PRICED_MODEL_PREFIX)
+        model_name = str(usage.get("served_model") or model or "").strip().lower()
+        priced = model_name.startswith(PRICED_MODEL_PREFIX)
+        per_model = None
         for key in USAGE_TOKEN_KEYS:
             value = usage.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
@@ -499,7 +503,18 @@ def usage_for_date(root: Path, date: str) -> Dict[str, Any]:
             totals["calls_without_usage"] += 1
         elif priced:
             totals["priced"]["calls"] += 1
-            if usage.get("processing") == "batch":
+            per_model = totals.setdefault("priced_by_model", {}).setdefault(
+                model_name, {"calls": 0, **{key: 0 for key in USAGE_TOKEN_KEYS}})
+            per_model["calls"] += 1
+            in_batch = usage.get("processing") == "batch"
+            model_batch = per_model.setdefault("batch", {key: 0 for key in USAGE_TOKEN_KEYS}) if in_batch else None
+            for key in USAGE_TOKEN_KEYS:
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    per_model[key] += value
+                    if model_batch is not None:
+                        model_batch[key] += value
+            if in_batch:
                 batch = totals.setdefault("priced_batch", {"calls": 0, **{key: 0 for key in USAGE_TOKEN_KEYS}})
                 batch["calls"] += 1
                 for key in USAGE_TOKEN_KEYS:
@@ -529,13 +544,46 @@ _PRICE_FIELDS = (("input", "input_tokens", "llm_price_input_per_mtok"),
 BATCH_DISCOUNT = 0.5
 
 
-def prices_from(settings: Any) -> Dict[str, float]:
-    """從 Settings 取出有設定的價格；沒設定的項目不放進結果。"""
-    prices: Dict[str, float] = {}
+def parse_model_prices(text: Any) -> Dict[str, Dict[str, float]]:
+    """解析 ``LLM_PRICE_BY_MODEL``：``模型=輸入/輸出[/快取寫入[/快取讀取]]``，多個用逗號或分號隔開。
+
+    例：``claude-haiku-5-5=0.1/0.5, claude-opus-5-5=4/20``。寫錯的項目略過並記警告——
+    不讓一個打錯的價格讓整個設定（進而所有工作）起不來。
+    """
+    result: Dict[str, Dict[str, float]] = {}
+    for part in str(text or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        model, sep, numbers = part.partition("=")
+        try:
+            values = [float(v) for v in numbers.split("/")]
+            if not sep or not model.strip() or not 2 <= len(values) <= 4 or any(v < 0 or v != v for v in values):
+                raise ValueError(part)
+        except ValueError:
+            get_logger("llm-log").warning("LLM_PRICE_BY_MODEL 這一項看不懂，已略過：%s", part)
+            continue
+        result[model.strip().lower()] = dict(zip((name for name, _k, _f in _PRICE_FIELDS), values))
+    return result
+
+
+def prices_from(settings: Any) -> Dict[str, Any]:
+    """從 Settings 取出有設定的價格；沒設定的項目不放進結果。
+
+    四個基本價格之外，另有 ``by_model``（``LLM_PRICE_BY_MODEL`` 的各模型價格，沒列到的模型用基本價格）
+    與 ``alert_usd``（``LLM_DAILY_COST_ALERT_USD``，當天估計金額達到就提醒）。
+    """
+    prices: Dict[str, Any] = {}
     for name, _token_key, field_name in _PRICE_FIELDS:
         value = getattr(settings, field_name, None)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
             prices[name] = float(value)
+    by_model = parse_model_prices(getattr(settings, "llm_price_by_model", ""))
+    if by_model:
+        prices["by_model"] = by_model
+    alert = getattr(settings, "llm_daily_cost_alert_usd", None)
+    if isinstance(alert, (int, float)) and not isinstance(alert, bool) and alert > 0:
+        prices["alert_usd"] = float(alert)
     return prices
 
 
@@ -575,17 +623,58 @@ def add_cost(usage: Dict[str, Any], prices: Optional[Dict[str, float]]) -> Dict[
     """在 ``usage_for_date`` 的結果加上 ``estimated_cost_usd``；估不出來就不加這個欄位。
 
     Message Batches 的呼叫（``priced_batch``）打五折：先照原價算全部，再扣掉批次那部分的一半。
+    有 ``priced_by_model`` 時逐模型計價：``LLM_PRICE_BY_MODEL`` 有列的用它的價格，沒列的用基本價格；
+    任何一個模型算不出來就整筆不估（少算一個模型的總額會被當真），算得出來時另加 ``cost_by_model``。
+    金額達到 ``alert_usd`` 時加 ``cost_alert_usd``（門檻值）。
     """
     priced = usage.get("priced") if isinstance(usage, dict) else None
-    if isinstance(priced, dict) and int(priced.get("calls") or 0) > 0:
+    if not (isinstance(priced, dict) and int(priced.get("calls") or 0) > 0):
+        return usage
+    prices = prices or {}
+    by_model = usage.get("priced_by_model")
+    cost: Optional[float]
+    if isinstance(by_model, dict) and by_model:
+        overrides = prices.get("by_model") or {}
+        parts: Dict[str, float] = {}
+        for model, bucket in by_model.items():
+            model_prices = overrides.get(model) or prices
+            part = estimate_cost(bucket, model_prices)
+            batch = bucket.get("batch")
+            if part is not None and isinstance(batch, dict):
+                batch_cost = estimate_cost(batch, model_prices)
+                part = None if batch_cost is None else part - batch_cost * BATCH_DISCOUNT
+            if part is None:
+                parts = {}
+                break
+            parts[model] = part
+        cost = sum(parts.values()) if parts else None
+        if cost is not None and len(parts) > 1:
+            usage["cost_by_model"] = {model: round(value, 4) for model, value in parts.items()}
+    else:  # 舊格式的用量（沒有逐模型的拆分）
         cost = estimate_cost(priced, prices)
         batch = usage.get("priced_batch")
         if cost is not None and isinstance(batch, dict) and int(batch.get("calls") or 0) > 0:
             batch_cost = estimate_cost(batch, prices)
             cost = None if batch_cost is None else cost - batch_cost * BATCH_DISCOUNT
-        if cost is not None:
-            usage["estimated_cost_usd"] = round(cost, 4)
+    if cost is not None:
+        usage["estimated_cost_usd"] = round(cost, 4)
+        alert = prices.get("alert_usd")
+        if isinstance(alert, (int, float)) and cost >= alert:
+            usage["cost_alert_usd"] = float(alert)
     return usage
+
+
+def format_cost_alert(usage: Dict[str, Any]) -> str:
+    """當天估計金額達到提醒門檻時的一句話；沒達到回空字串。"""
+    alert = usage.get("cost_alert_usd") if isinstance(usage, dict) else None
+    if not isinstance(alert, (int, float)) or isinstance(alert, bool):
+        return ""
+    text = f"當天模型花費{format_cost(usage.get('estimated_cost_usd'))}，已達提醒門檻 US${alert:,.2f}"
+    parts = usage.get("cost_by_model")
+    if isinstance(parts, dict) and parts:
+        text += "（" + "、".join(f"{model} US${value:,.2f}" for model, value in sorted(
+            parts.items(), key=lambda kv: -kv[1])) + "）"
+    return text
 
 
 def format_cost(cost: Any) -> str:
@@ -614,6 +703,13 @@ def format_usage(usage: Dict[str, Any]) -> str:
         priced_calls = int((usage.get("priced") or {}).get("calls") or 0)
         scope = f"只算 Claude 的 {priced_calls} 次呼叫；" if priced_calls else ""
         line += f"{cost}（{scope}依設定的每百萬 token 價格估計，實際帳單以供應商為準）。"
+        parts = usage.get("cost_by_model")
+        if isinstance(parts, dict) and parts:
+            line += "各模型：" + "、".join(f"{model} US${value:,.2f}" for model, value in sorted(
+                parts.items(), key=lambda kv: -kv[1])) + "。"
+        alert = format_cost_alert(usage)
+        if alert:
+            line += "注意：" + alert + "。"
     if usage.get("calls_without_usage"):
         line += f"其中 {usage['calls_without_usage']} 次沒有用量紀錄，不在加總內。"
     if usage.get("truncated"):
@@ -653,4 +749,4 @@ def get_call_logger(
 
 __all__ = ["LlmCallLogger", "LlmCallRecord", "analysis_record_id", "research_run_id", "get_call_logger",
            "usage_for_date", "format_usage", "estimate_cost", "add_cost", "format_cost",
-           "prices_from", "load_prices"]
+           "format_cost_alert", "parse_model_prices", "prices_from", "load_prices"]

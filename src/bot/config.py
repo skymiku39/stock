@@ -410,9 +410,12 @@ class Settings(BaseSettings):
     # 沿用前一份報告、不送模型；這是那份報告最多可以沿用幾天（從模型產生它的那天起算），0＝停用。
     # 見 bot/verified_research_batch.py 的 carry_forward。
     research_reuse_unchanged_days: int = Field(default=90, ge=0, le=366)
-    # 研究（verified_research_batch）第一次送出用的 Claude 模型；同一檔當天被驗證拒收或失敗過之後的重送
-    # 改用 CLAUDE_API_MODEL。空白＝不分級，全部用 CLAUDE_API_MODEL。只在 LLM_PROVIDER=claude 時有效。
+    # 研究（verified_research_batch）第一次送出用的 Claude 模型；同一檔當天因為模型輸出不合格
+    # （驗證拒收、拒答、截斷）被擋過之後的重送改用 CLAUDE_API_MODEL。空白＝不分級，全部用 CLAUDE_API_MODEL。只在 LLM_PROVIDER=claude 時有效。
     research_claude_model: str = "claude-haiku-5-5"
+    # 研究專用模型的 effort（low／medium／high／xhigh／max）；空白＝沿用 CLAUDE_API_EFFORT。
+    # 不認得的值會印警告並沿用 CLAUDE_API_EFFORT（不讓整個設定驗證失敗）。
+    research_claude_effort: str = ""
 
     # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
     # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。
@@ -420,9 +423,15 @@ class Settings(BaseSettings):
     llm_price_output_per_mtok: Optional[float] = Field(default=None, ge=0)
     llm_price_cache_write_per_mtok: Optional[float] = Field(default=None, ge=0)
     llm_price_cache_read_per_mtok: Optional[float] = Field(default=None, ge=0)
+    # 各模型自己的價格：模型=輸入/輸出[/快取寫入[/快取讀取]]，逗號隔開；沒列到的模型用上面四個。
+    # 例：claude-haiku-5-5=0.1/0.5,claude-opus-5-5=4/20。研究分級後兩個模型單價差四十倍，只有一組價格會估錯。
+    llm_price_by_model: str = ""
+    # 當天 Claude 呼叫的估計金額達到這個數字就提醒（每日摘要、研究通知、系統異常通知）；空白或 0＝不提醒。
+    llm_daily_cost_alert_usd: Optional[float] = Field(default=None, ge=0)
 
     @field_validator("llm_price_input_per_mtok", "llm_price_output_per_mtok",
-                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok", mode="before")
+                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok",
+                     "llm_daily_cost_alert_usd", mode="before")
     @classmethod
     def _blank_price_is_unset(cls, v: object) -> object:
         return None if isinstance(v, str) and not v.strip() else v

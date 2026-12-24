@@ -245,3 +245,78 @@ def test_research_notify_mentions_cost_only_when_estimated():
     state["llm_usage"]["estimated_cost_usd"] = 3.1
     text = summary_text(state)
     assert "模型用量：當天 3 次呼叫，估計約 US$3.10" in text and "供應商" in text
+
+
+# ---- 分模型計價與每日花費提醒（LLM_PRICE_BY_MODEL、LLM_DAILY_COST_ALERT_USD）----
+
+def test_model_price_list_is_parsed_and_bad_entries_are_skipped():
+    from bot.llm_log import parse_model_prices, prices_from
+    assert parse_model_prices("claude-haiku-5-5=0.1/0.5, Claude-Opus-5-5=4/20/5/0.4; ") == {
+        "claude-haiku-5-5": {"input": 0.1, "output": 0.5},
+        "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.4}}
+    assert parse_model_prices("x=1, y=a/b, =1/2, z=-1/2, ok=1/2") == {"ok": {"input": 1.0, "output": 2.0}}
+    assert parse_model_prices("") == {} and parse_model_prices(None) == {}
+    settings = SimpleNamespace(llm_price_input_per_mtok=4, llm_price_output_per_mtok=20,
+                               llm_price_by_model="claude-haiku-5-5=0.1/0.5", llm_daily_cost_alert_usd=5)
+    assert prices_from(settings) == {"input": 4.0, "output": 20.0, "alert_usd": 5.0,
+                                     "by_model": {"claude-haiku-5-5": {"input": 0.1, "output": 0.5}}}
+    assert "alert_usd" not in prices_from(SimpleNamespace(llm_daily_cost_alert_usd=0))
+
+
+def test_each_model_is_priced_with_its_own_rate_and_the_alert_fires_at_the_threshold(tmp_path):
+    from bot.llm_log import add_cost, format_cost_alert
+    client = _Client([
+        ("ok", _claude_meta(model="claude-haiku-5-5", input_tokens=1_000_000, output_tokens=1_000_000)),
+        ("ok", _claude_meta(input_tokens=100_000, output_tokens=50_000)),
+        ("ok", _claude_meta(model="claude-haiku-5-5", input_tokens=1_000_000, output_tokens=0, processing="batch")),
+    ])
+    for model in ("claude-haiku-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+        client.model = model
+        _call(tmp_path, client)
+    total = usage_for_date(tmp_path, now_tw().date().isoformat())
+    haiku = total["priced_by_model"]["claude-haiku-5-5"]
+    assert haiku["calls"] == 2 and haiku["input_tokens"] == 2_000_000 and haiku["batch"]["input_tokens"] == 1_000_000
+    assert total["priced_by_model"]["claude-opus-5-5"]["calls"] == 1
+
+    prices = {"input": 4.0, "output": 20.0, "by_model": {"claude-haiku-5-5": {"input": 0.1, "output": 0.5}}}
+    priced = add_cost(json.loads(json.dumps(total)), prices)
+    # Haiku：2M*0.1 + 1M*0.5 − 批次 1M*0.1 的一半 = 0.65；Opus：0.1M*4 + 0.05M*20 = 1.4
+    assert priced["cost_by_model"] == {"claude-haiku-5-5": 0.65, "claude-opus-5-5": 1.4}
+    assert priced["estimated_cost_usd"] == 2.05 and "cost_alert_usd" not in priced
+    assert format_cost_alert(priced) == ""
+    assert "各模型：claude-opus-5-5 US$1.40、claude-haiku-5-5 US$0.65" in format_usage(priced)
+
+    # 只有一組價格：兩個模型都用它（和改動前相同的總額）
+    flat = add_cost(json.loads(json.dumps(total)), {"input": 4.0, "output": 20.0})
+    assert flat["estimated_cost_usd"] == round(2.1 * 4 + 1.05 * 20 - 0.5 * 4, 4)
+    # 某個模型沒有價格可用：整筆不估
+    assert "estimated_cost_usd" not in add_cost(json.loads(json.dumps(total)), {"by_model": prices["by_model"]})
+
+    alerted = add_cost(json.loads(json.dumps(total)), {**prices, "alert_usd": 2.0})
+    assert alerted["cost_alert_usd"] == 2.0
+    text = format_cost_alert(alerted)
+    assert "已達提醒門檻 US$2.00" in text and "claude-opus-5-5 US$1.40" in text
+    assert "注意：" in format_usage(alerted)
+
+
+def test_cost_alert_reaches_the_research_notice_and_the_health_check(tmp_path, monkeypatch):
+    from bot import data_freshness, health_notify
+    from bot.research_notify import summary_text
+    state = {"date": "2026-12-24", "requested": 1, "completed": 1, "pending": [],
+             "llm_usage": {"calls": 3, "estimated_cost_usd": 6.0, "cost_alert_usd": 5.0}}
+    assert "注意：當天模型花費估計約 US$6.00，已達提醒門檻 US$5.00" in summary_text(state)
+    assert "模型花費" in health_notify.WARN_CHECKS
+
+    for name in ("LLM_PRICE_INPUT_PER_MTOK", "LLM_PRICE_OUTPUT_PER_MTOK", "LLM_PRICE_BY_MODEL",
+                 "LLM_DAILY_COST_ALERT_USD"):
+        monkeypatch.delenv(name, raising=False)
+    _call(tmp_path, _Client([("ok", _claude_meta(input_tokens=1_000_000, output_tokens=100_000))]))
+    assert data_freshness._model_cost(tmp_path, now_tw()) == []          # 沒設定門檻：不列這一項
+    (tmp_path / ".env").write_text(
+        "LLM_PRICE_BY_MODEL=claude-opus-5-5=4/20\nLLM_DAILY_COST_ALERT_USD=10\n", encoding="utf-8")
+    (check,) = data_freshness._model_cost(tmp_path, now_tw())
+    assert check["status"] == data_freshness.OK and "US$6.00" in check["detail"]
+    (tmp_path / ".env").write_text(
+        "LLM_PRICE_BY_MODEL=claude-opus-5-5=4/20\nLLM_DAILY_COST_ALERT_USD=5\n", encoding="utf-8")
+    (check,) = data_freshness._model_cost(tmp_path, now_tw())
+    assert check["status"] == data_freshness.WARN and "已達提醒門檻 US$5.00" in check["detail"]
