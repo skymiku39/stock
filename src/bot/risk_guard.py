@@ -297,8 +297,9 @@ class RiskGuard:
         with self._lock:
             try:
                 self.kill_switch_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.logger.warning("Kill switch 檔刪除失敗：%s（%s: %s）",
+                                    self.kill_switch_path, type(exc).__name__, exc)
             self.state.kill_switch_engaged = False
             self._persist()
             self.logger.info("🟢 Kill switch released")

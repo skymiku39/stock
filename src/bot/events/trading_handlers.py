@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING
 
 from bot.events.types import (
@@ -13,6 +14,7 @@ from bot.events.types import (
     TradeBuyFilled,
     TradeSellFilled,
 )
+from bot.utils import now_tw
 
 if TYPE_CHECKING:
     from bot.notifier import TelegramNotifier
@@ -25,6 +27,25 @@ class NotificationHandler:
 
     def __init__(self, notifier: TelegramNotifier) -> None:
         self._notifier = notifier
+        self._blocked_day = None  # _blocked_seen 屬於哪個台灣日期
+        self._blocked_seen: set = set()  # 當天已通知過的 (symbol, blocking_rule)
+        self._blocked_lock = threading.Lock()
+
+    def _first_block_today(self, event: RiskEntryBlocked) -> bool:
+        """同一檔、同一條規則當天第一次被擋才回 True。
+
+        策略每筆報價都會重發這個事件；reason 含會變的價格與秒數，不能拿來去重。
+        """
+        today = now_tw().date()
+        key = (event.symbol, event.blocking_rule)
+        with self._blocked_lock:
+            if today != self._blocked_day:
+                self._blocked_day = today
+                self._blocked_seen.clear()
+            if key in self._blocked_seen:
+                return False
+            self._blocked_seen.add(key)
+            return True
 
     def __call__(self, event) -> None:
         if isinstance(event, BotStarted):
@@ -36,9 +57,10 @@ class NotificationHandler:
         elif isinstance(event, NotifyRequested):
             self._notifier.send(event.text)
         elif isinstance(event, RiskEntryBlocked):
-            self._notifier.send(
-                f"⛔ 進場被風控擋下 {event.symbol}：{event.reason}",
-            )
+            if self._first_block_today(event):
+                self._notifier.send(
+                    f"⛔ 進場被風控擋下 {event.symbol}：{event.reason}",
+                )
         elif isinstance(event, TradeBuyFilled):
             self._notifier.notify_buy(
                 event.symbol, event.price, event.quantity,

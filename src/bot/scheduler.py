@@ -595,6 +595,27 @@ class Scheduler:
                     market_hours_only=False,
                     extra_args=["--root", str(self.project_root), "--mode", "full"],
                 ))
+        health_interval = getattr(s, "scheduler_health_notify_interval_min", 15)
+        if getattr(s, "scheduler_health_notify_enabled", True) and health_interval > 0:
+            # 系統異常主動通知（工作失敗、資料落後、磁碟空間）；任何時段都要檢查。
+            jobs.append(Job(
+                name="health_notify",
+                console_script="",
+                module="bot.health_notify",
+                interval_min=max(5, health_interval),
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root)],
+            ))
+        if getattr(s, "log_retention_days", 0) > 0:
+            # 每天清一次超過保留天數的舊日誌；<=0（預設）不建立工作。
+            jobs.append(Job(
+                name="log_cleanup",
+                console_script="",
+                module="bot.log_cleanup",
+                interval_min=1440,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root)],
+            ))
         return jobs
 
     # ------------------------------------------------------------------

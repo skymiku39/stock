@@ -262,7 +262,9 @@ class Settings(BaseSettings):
     # --- Discord bot（token 加上至少一個目的地才啟用；見 bot/discord_notify.py）---
     discord_bot_token: str = ""
     discord_user_id: str = ""      # 私訊對象的使用者 ID，可用逗號分隔填多個
-    discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到
+    discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到（只收美股隔夜重點）
+    # 模擬盤交易事件另外送的頻道（可多個；留空＝只私訊擁有者）。只在 SIMULATION=true 時使用
+    discord_trade_channel_ids: str = ""
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---
     local_notify_enabled: bool = True
 
@@ -554,6 +556,14 @@ class Settings(BaseSettings):
     #   預設 60 分鐘：公告高峰在收盤後 17:30–22:00，即時頁只列當天，每小時一次才不會漏掉深夜的公告。
     scheduler_material_news_interval_min: int = 5
     scheduler_material_news_full_interval_min: int = 60
+    # 系統異常主動通知（bot.health_notify）：工作失敗或資料落後時送到 Telegram／Discord。
+    # 間隔 <=0 停用；1～4 分鐘當成 5 分鐘。
+    scheduler_health_notify_enabled: bool = True
+    scheduler_health_notify_interval_min: int = 15
+    # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；<=0 不清理。
+    # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
+    # 刪除既有檔案要使用者自己開。
+    log_retention_days: int = 0
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:

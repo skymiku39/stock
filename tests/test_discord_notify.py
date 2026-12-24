@@ -268,3 +268,227 @@ def test_embed_with_image_is_attached_for_every_target():
         "/channels/d1/messages", "/channels/700/messages"]
     assert all(c["files"]["files[0]"][1] == b"png" for c in posts)
     assert posts[0]["files"] is not posts[1]["files"]
+
+
+# --- 連線錯誤重試與背景補送（#134）---
+
+from datetime import datetime  # noqa: E402
+
+import requests  # noqa: E402
+from urllib3.exceptions import (  # noqa: E402
+    MaxRetryError,
+    NameResolutionError,
+    NewConnectionError,
+    ProtocolError,
+)
+
+DUE = datetime(2026, 12, 23, 9, 5)
+
+
+def _refused():
+    """連線被拒絕時 requests 實際丟出的例外結構。"""
+    return requests.ConnectionError(
+        MaxRetryError(None, "/x", NewConnectionError(None, "refused Bot TOKEN123")))
+
+
+@pytest.mark.parametrize("exc", [
+    _refused(), requests.ConnectTimeout("t"),
+    requests.ConnectionError(MaxRetryError(None, "/x", NameResolutionError("h", None, OSError("dns"))))])
+def test_connection_error_retries_once_and_sends_a_single_message(exc):
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), exc,
+                      FakeResp(200, {"id": "m"})], sleep=waits.append)
+    assert n.send_plain("x") is True
+    assert waits == [dn.CONNECT_ERROR_WAIT]
+    assert [c["url"].removeprefix(dn.API_BASE) for c in s.calls] == [
+        "/users/@me/channels", "/channels/9/messages", "/channels/9/messages"]
+
+
+def test_connection_error_twice_gives_up_without_token_in_log(caplog):
+    n, s = _notifier([requests.ConnectTimeout("t TOKEN123"), _refused()])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain("x") is False
+    assert len(s.calls) == 2 and "ConnectionError" in caplog.text and "TOKEN123" not in caplog.text
+
+
+@pytest.mark.parametrize("exc", [
+    requests.ConnectionError(ProtocolError("Connection aborted.")),
+    requests.ConnectionError(MaxRetryError(None, "/x", ProtocolError("reset"))),
+    requests.ConnectionError()])
+def test_disconnect_after_request_is_not_retried_immediately(exc):
+    # 對方收完請求才斷線：可能已經送到，不立即重送，交給背景補送
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), exc], sleep=waits.append)
+    assert n.send_plain("x") is False
+    assert waits == [] and len(s.calls) == 2
+    n, s = _notifier([FakeResp(200, {"id": "9"}), exc, FakeResp(200, {})], sleep=waits.append)
+    n._send_with_resend("x", DUE)
+    assert waits == [dn.RESEND_WAITS[0]] and len(s.calls) == 3
+
+
+def test_read_timeout_is_not_retried_inside_one_request():
+    # 讀取逾時時對方可能已經收到，馬上重送會變兩則
+    n, s = _notifier([FakeResp(200, {"id": "9"}), requests.ReadTimeout("slow")])
+    assert n.send_plain("x") is False
+    assert len(s.calls) == 2
+
+
+def test_error_hint_for_no_mutual_guild(caplog):
+    n, _ = _notifier([FakeResp(403, {"code": 50278})])
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain("x") is False
+    assert "50278" in caplog.text and "邀請連結" in caplog.text
+
+
+def test_background_send_resends_after_transient_failure(caplog):
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), FakeResp(503), FakeResp(503),  # 第一次：5xx 兩次
+                      FakeResp(200, {"id": "m"})], sleep=waits.append)            # 補送成功
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        n._send_with_resend("1514 接近單檔停損\n第二行", DUE)
+    assert waits == [dn.SERVER_ERROR_WAIT, dn.RESEND_WAITS[0]]
+    content = s.calls[-1]["json"]["content"]
+    assert content.startswith("（補送，原訂 09:05）") and content.endswith("1514 接近單檔停損\n第二行")
+    assert "放棄" not in caplog.text
+
+
+def test_background_send_does_not_resend_when_first_try_succeeds():
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), FakeResp(200, {})], sleep=waits.append)
+    n._send_with_resend("x", DUE)
+    assert waits == [] and len(s.calls) == 2
+
+
+def test_background_send_only_resends_to_targets_that_missed():
+    waits = []
+    session = FakeSession([FakeResp(200, {"id": "d1"}), FakeResp(200, {}),            # 私訊送到
+                           _refused(), _refused(),  # 頻道連不上
+                           FakeResp(200, {})])                                       # 補送只打頻道
+    n = dn.DiscordNotifier("TOKEN123", "42", session=session, sleep=waits.append,
+                           logger=logging.getLogger("t-discord"), channel_ids="700")
+    n._send_with_resend("x", DUE)
+    urls = [c["url"].removeprefix(dn.API_BASE) for c in session.calls]
+    assert urls == ["/users/@me/channels", "/channels/d1/messages", "/channels/700/messages",
+                    "/channels/700/messages", "/channels/700/messages"]
+    assert session.calls[1]["json"]["content"] == "x"
+    assert session.calls[-1]["json"]["content"].startswith("（補送")
+
+
+def test_background_send_skips_resend_for_permanent_failure():
+    # 權限不足、token 無效：重送也不會好，不補送
+    waits = []
+    n, s = _notifier([FakeResp(403, {"code": 50007})], sleep=waits.append)
+    n._send_with_resend("x", DUE)
+    assert waits == [] and len(s.calls) == 1
+    n, s = _notifier([RuntimeError("bug")], sleep=waits.append)
+    n._send_with_resend("x", DUE)
+    assert waits == [] and len(s.calls) == 1
+
+
+def test_background_send_gives_up_after_all_resends(caplog):
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"})] + [FakeResp(429, {"retry_after": 60})] * 4,
+                     sleep=waits.append)
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        n._send_with_resend("標題", DUE)  # 不拋
+    assert waits == [60.0, 120.0, 300.0] and len(s.calls) == 5  # 第一次補送照對方要求等 60 秒
+    assert "補送 3 次後仍有 1 個目的地沒送到，放棄：標題" in caplog.text
+
+
+@pytest.mark.parametrize("retry_after, expected", [(200, 200.0), (10, 30.0), (9999, 600.0)])
+def test_background_resend_respects_longer_retry_after(retry_after, expected):
+    waits = []
+    n, s = _notifier([FakeResp(200, {"id": "9"}), FakeResp(429, {"retry_after": retry_after}),
+                      requests.ReadTimeout("slow"), FakeResp(200, {})], sleep=waits.append)
+    n._send_with_resend("x", DUE)
+    assert waits == [expected, dn.RESEND_WAITS[1]]  # 之後沒再被限流就回到原訂間隔
+
+
+def test_background_resend_waits_for_the_longest_retry_after_among_targets():
+    waits = []
+    session = FakeSession([FakeResp(429, {"retry_after": 90}), FakeResp(429, {"retry_after": 40}),
+                           FakeResp(200, {}), FakeResp(200, {})])
+    n = dn.DiscordNotifier("TOKEN123", "", session=session, sleep=waits.append,
+                           logger=logging.getLogger("t-discord"), channel_ids="700,701")
+    n._send_with_resend("x", DUE)
+    assert waits == [90.0] and len(session.calls) == 4
+
+
+def test_resend_shows_the_time_send_was_called(monkeypatch):
+    clock, threads = [DUE], []
+    monkeypatch.setattr(dn, "now_tw", lambda: clock[0])
+    monkeypatch.setattr(dn.threading, "Thread", lambda target, args, daemon: SimpleNamespace(
+        start=lambda: threads.append(lambda: target(*args))))
+    n, s = _notifier([FakeResp(200, {"id": "9"}), requests.ReadTimeout("slow"), FakeResp(200, {})])
+    n.send("提醒")
+    clock[0] = datetime(2026, 12, 23, 9, 7)  # 背景執行緒真正送出時已經過了兩分鐘
+    threads[0]()
+    assert s.calls[-1]["json"]["content"] == "（補送，原訂 09:05）\n提醒"
+
+
+def test_background_send_never_raises():
+    n, _ = _notifier([])  # 假 session 沒有回應可給：pop 丟 IndexError
+    n._send_with_resend("x", DUE)
+
+
+# --- 私人內容只私訊擁有者、成功日誌列出目的地數量 ---
+
+def test_owner_notifier_only_messages_the_first_user_and_no_channel():
+    session = FakeSession([FakeResp(200, {"id": "d1"}), FakeResp(200, {})])
+    n = dn.owner_notifier("TOKEN123", "42, 43", logging.getLogger("t-discord"), session=session)
+    assert n.user_ids == ["42"] and n.channel_ids == []
+    assert n.send_plain("持股") is True
+    assert [c["url"].removeprefix(dn.API_BASE) for c in session.calls] == [
+        "/users/@me/channels", "/channels/d1/messages"]
+    assert session.calls[0]["json"] == {"recipient_id": "42"}
+
+
+@pytest.mark.parametrize("user_id", ["", None, " , "])
+def test_owner_notifier_without_user_is_disabled(user_id):
+    assert not dn.owner_notifier("TOKEN123", user_id, session=FakeSession([])).enabled
+
+
+def test_success_log_counts_destinations_by_kind(caplog):
+    n, _ = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(200, {})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("標題\n第二行") is True
+    assert "Discord 已送出：標題（送到：私訊 1 個、頻道 1 個）" in caplog.text
+
+
+def test_success_log_counts_only_delivered_destinations(caplog):
+    n, _ = _multi([FakeResp(200, {"id": "d1"}), FakeResp(200, {}), FakeResp(403, {"code": 50001})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_plain("標題") is True
+    assert "Discord 已送出：標題（送到：私訊 1 個、頻道 0 個）" in caplog.text
+
+
+def test_embed_success_log_counts_delivered_destinations(caplog):
+    n, _ = _multi([FakeResp(403, {"code": 50007}), FakeResp(200, {})])
+    with caplog.at_level(logging.INFO, logger="t-discord"):
+        assert n.send_embed({"title": "卡片"}, image=b"png") is True
+    assert "Discord 已送出（卡片＋圖）：卡片（送到：私訊 0 個、頻道 1 個）" in caplog.text
+
+
+def test_smile_watch_wires_discord_to_the_owner_only(tmp_path, monkeypatch):
+    from bot import smile_watch
+    from bot.config import Settings
+
+    settings = Settings(_env_file=None, telegram_bot_token="", telegram_chat_id="",
+                        discord_bot_token="T", discord_user_id="42,43", discord_channel_ids="700",
+                        local_notify_enabled=False)
+    monkeypatch.setattr("bot.config.Settings", lambda: settings)
+    built = []
+
+    class Stop(Exception):
+        pass
+
+    real = dn.owner_notifier
+
+    def spy(*args, **kwargs):
+        built.append(real(*args, **kwargs))
+        raise Stop  # 建好通知器就停下，不進盯盤迴圈
+
+    monkeypatch.setattr(dn, "owner_notifier", spy)
+    with pytest.raises(Stop):
+        smile_watch._watch(SimpleNamespace(once=False), [], tmp_path, logging.getLogger("t-discord"))
+    assert built[0].user_ids == ["42"] and built[0].channel_ids == []

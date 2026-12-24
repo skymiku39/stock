@@ -11,6 +11,23 @@
 同一則訊息每個目的地各送一次，互不影響；只要有一個送到就回 True（呼叫端因此不會整批重送、
 已經收到的人不會收到第二則），沒送到的目的地記一行警告。
 
+哪些內容送哪裡（頻道裡的其他人看得到，私人內容不能進頻道）：
+- 只私訊擁有者（`DISCORD_USER_ID` 的第一個人，用 `owner_notifier`）：盯盤提醒（券商實際庫存）、
+  每日研究摘要、系統異常、看門狗通知。
+- 私訊擁有者，另外加送 `DISCORD_TRADE_CHANNEL_IDS`：模擬盤的交易事件（`SIMULATION=true` 時；
+  真實委託只私訊擁有者）。
+- 送所有目的地（直接用 `DiscordNotifier` 帶 `channel_ids`）：美股隔夜重點，以及測試訊息
+  （`--test`、儀表板）。`DISCORD_CHANNEL_IDS` 的頻道只會收到這兩類。
+
+失敗時的處理（#134）：
+- 單次請求：被限流（等待 ≤ 5 秒）、5xx、確定沒連上各重試一次。讀取逾時、連上後才斷線不在這一層
+  重試（對方可能已經收到，馬上再送會重複）。
+- `send`（背景送出，盯盤提醒用）：暫時性失敗（限流、5xx、連線問題）而沒送到的目的地，在背景
+  依 `RESEND_WAITS` 的間隔補送，只補沒送到的；對方要求等更久（429 的 retry_after）
+  就照對方的，最多 600 秒；補送的訊息開頭標明原訂時間。權限不足、token 無效
+  這類重送也不會好的失敗不補送。補送只在同一個行程內，行程結束時還沒補送的會遺失。
+- `send_plain`、`send_embed`（同步）不補送，由呼叫端自己決定（隔夜重點、每日研究摘要各有補送）。
+
     python -m bot.discord_notify --test "測試訊息"   # 送一則測試私訊，不印 token
 
 不新增套件：只用既有的 requests。token 只放在 Authorization 標頭，日誌不記 token 與回應全文。
@@ -22,16 +39,20 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime
 from typing import Optional
 
 import requests
 
-from bot.utils import get_logger
+from bot.notifier import never_connected, resend_wait
+from bot.utils import get_logger, now_tw
 
 API_BASE = "https://discord.com/api/v10"
 MAX_CONTENT = 2000  # Discord 單則訊息上限
 MAX_RETRY_AFTER = 5.0  # 被限流時最多等幾秒重試一次；更久就放棄這則
 SERVER_ERROR_WAIT = 1.0  # 5xx（Discord 端暫時性錯誤）時等這麼久重試一次
+CONNECT_ERROR_WAIT = 1.0  # 確定沒連上（拒絕連線、DNS、連線逾時）時等這麼久重試一次
+RESEND_WAITS = (30.0, 120.0, 300.0)  # 背景送出沒送到時，依序等這幾秒各補送一次
 _TAG = re.compile(r"</?(?:b|i|u|s|pre|code)>", re.IGNORECASE)
 
 
@@ -52,10 +73,16 @@ def to_discord_text(text: str) -> str:
     return plain
 
 
+def _delivered_to(targets: list, missed: list) -> str:
+    """成功日誌用：targets 中實際送到的目的地數量（私訊、頻道分開算）。"""
+    kinds = [kind for kind, target in targets if (kind, target) not in missed]
+    return f"（送到：私訊 {kinds.count('user')} 個、頻道 {kinds.count('channel')} 個）"
+
+
 class DiscordNotifier:
     def __init__(self, bot_token: str = "", user_id: str = "",
                  logger: Optional[logging.Logger] = None, session=None,
-                 sleep=time.sleep, channel_ids="") -> None:
+                 sleep=time.sleep, channel_ids="", resend_waits=RESEND_WAITS) -> None:
         self.bot_token = (bot_token or "").strip()
         self.user_ids = parse_ids(user_id)
         self.channel_ids = parse_ids(channel_ids)
@@ -63,6 +90,9 @@ class DiscordNotifier:
         self.logger = logger or get_logger("notifier")
         self._session = session or requests.Session()
         self._sleep = sleep
+        self._resend_waits = tuple(resend_waits or ())
+        self._transient = False  # 最近一次送出失敗是不是暫時性的（只在 _lock 內讀寫）
+        self._retry_after: Optional[float] = None  # 最近一次 429 要求等待的秒數（只在 _lock 內讀寫）
         self._dm_channels: dict = {}  # 使用者 ID -> 私訊頻道 ID
         self._lock = threading.Lock()
         # 私訊在前、頻道在後：頻道出問題不會拖慢本人收到的那一則
@@ -75,21 +105,50 @@ class DiscordNotifier:
         return self._enabled
 
     def send(self, text: str) -> None:
-        """在背景執行緒送出，不阻塞盯盤；不拋例外。"""
+        """在背景執行緒送出，不阻塞盯盤；暫時性失敗會在背景補送。不拋例外。"""
         if not self._enabled:
             return
-        threading.Thread(target=self.send_plain, args=(text,), daemon=True).start()
+        threading.Thread(target=self._send_with_resend, args=(text, now_tw()), daemon=True).start()
 
     def send_plain(self, text: str) -> bool:
         """同步送出，回傳是否成功；未設定回 False。不拋例外。"""
         if not self._enabled:
             return False
+        missed, _, _ = self._send_text(text, self._targets)
+        return len(missed) < len(self._targets)
+
+    def _send_text(self, text: str, targets: list) -> tuple:
+        """把純文字送到 targets；回傳值同 `_deliver`。"""
         payload = {"content": to_discord_text(text), "allowed_mentions": {"parse": []}}
-        sent = self._deliver(lambda url: self._post(url, payload) is not None)
-        if sent:
+        missed, retryable, retry_after = self._deliver(
+            lambda url: self._post(url, payload) is not None, targets)
+        if len(missed) < len(targets):
             # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
-            self.logger.info("Discord 已送出：%s", (text.strip().splitlines() or [""])[0][:60])
-        return sent
+            self.logger.info("Discord 已送出：%s%s", (text.strip().splitlines() or [""])[0][:60],
+                             _delivered_to(targets, missed))
+        return missed, retryable, retry_after
+
+    def _send_with_resend(self, text: str, due: datetime) -> None:
+        """背景送出用：先送一次；暫時性失敗而沒送到的目的地依 RESEND_WAITS 補送。不拋例外。
+
+        due 是呼叫 send 的時間：第一次送出可能等鎖或逾時，之後才取時間會偏晚。
+        """
+        try:
+            _, pending, retry_after = self._send_text(text, self._targets)
+            if not pending:
+                return
+            # 盯盤提醒有時效：補送的那一則要讓人看得出它是延遲的
+            late = f"（補送，原訂 {due:%H:%M}）\n{text}"
+            for wait in self._resend_waits:
+                self._sleep(resend_wait(wait, retry_after))
+                _, pending, retry_after = self._send_text(late, pending)
+                if not pending:
+                    return
+            self.logger.warning("Discord 補送 %d 次後仍有 %d 個目的地沒送到，放棄：%s",
+                                len(self._resend_waits), len(pending),
+                                (text.strip().splitlines() or [""])[0][:60])
+        except Exception as exc:  # noqa: BLE001 - 背景執行緒不能把例外丟出去；內容可能含標頭，只記類別
+            self.logger.warning("Discord 背景送出例外：%s", type(exc).__name__)
 
     def send_embed(self, embed: dict, *, image: Optional[bytes] = None,
                    image_name: str = "chart.png", content: str = "") -> bool:
@@ -111,32 +170,45 @@ class DiscordNotifier:
                     "files[0]": (image_name, image, "image/png")}) is not None
             return self._post(url, payload) is not None
 
-        sent = self._deliver(post)
+        missed, _, _ = self._deliver(post, self._targets)
+        sent = len(missed) < len(self._targets)
         if sent:
             # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
-            self.logger.info("Discord 已送出（卡片%s）：%s", "＋圖" if image else "",
-                             str(embed.get("title") or "")[:60])
+            self.logger.info("Discord 已送出（卡片%s）：%s%s", "＋圖" if image else "",
+                             str(embed.get("title") or "")[:60], _delivered_to(self._targets, missed))
         return sent
 
     # ------------------------------------------------------------------
 
-    def _deliver(self, post) -> bool:
-        """每個目的地各送一次（互不影響）；有任何一個送到就回 True。不拋例外。"""
-        delivered, missed = 0, []
+    def _deliver(self, post, targets: list) -> tuple:
+        """targets 裡每個目的地各送一次（互不影響）。不拋例外。
+
+        回傳（沒送到的目的地, 其中屬於暫時性失敗、之後重送可能會成功的,
+        那些目的地被限流時要求等待的最長秒數或 None）。
+        """
+        missed, retryable, retry_after = [], [], None
         with self._lock:
-            for kind, target in self._targets:
+            for kind, target in targets:
+                self._transient, self._retry_after = False, None
                 try:
                     channel = self._dm_channel(target) if kind == "user" else target
                     if channel and post(f"{API_BASE}/channels/{channel}/messages"):
-                        delivered += 1
                         continue
                 except Exception as exc:  # noqa: BLE001 - 例外內容可能含標頭，不記內容，只記類別
                     self.logger.warning("Discord 發送例外：%s", type(exc).__name__)
-                missed.append(f"{'私訊' if kind == 'user' else '頻道'} {target}")
-        if missed and len(self._targets) > 1:  # 只有一個目的地時，上面的失敗原因已經夠清楚
-            self.logger.warning("Discord 沒送到的目的地（共 %d 個，送到 %d 個）：%s",
-                                len(self._targets), delivered, "、".join(missed))
-        return delivered > 0
+                    # 連線、逾時這類 requests 的例外是暫時性的；其他例外重送也不會好
+                    self._transient = isinstance(exc, requests.RequestException)
+                missed.append((kind, target))
+                if self._transient:
+                    retryable.append((kind, target))
+                    if self._retry_after is not None:
+                        retry_after = max(retry_after or 0.0, self._retry_after)
+        if missed and len(targets) > 1:  # 只有一個目的地時，上面的失敗原因已經夠清楚
+            self.logger.warning(
+                "Discord 沒送到的目的地（共 %d 個，送到 %d 個）：%s", len(targets),
+                len(targets) - len(missed),
+                "、".join(f"{'私訊' if kind == 'user' else '頻道'} {target}" for kind, target in missed))
+        return missed, retryable, retry_after
 
     def _headers(self, *, json_body: bool = True) -> dict:
         headers = {"Authorization": f"Bot {self.bot_token}",
@@ -155,12 +227,20 @@ class DiscordNotifier:
 
     def _post(self, url: str, payload: dict, files: Optional[dict] = None) -> Optional[dict]:
         for attempt in range(2):
-            if files:
-                resp = self._session.post(url, data={"payload_json": json.dumps(payload)},
-                                          files=files, headers=self._headers(json_body=False),
-                                          timeout=30)
-            else:
-                resp = self._session.post(url, json=payload, headers=self._headers(), timeout=10)
+            try:
+                if files:
+                    resp = self._session.post(url, data={"payload_json": json.dumps(payload)},
+                                              files=files, headers=self._headers(json_body=False),
+                                              timeout=30)
+                else:
+                    resp = self._session.post(url, json=payload, headers=self._headers(), timeout=10)
+            except requests.ConnectionError as exc:
+                # 確定沒連上才在這裡重試；連上後才斷線時對方可能已經收到，和讀取逾時一樣
+                # 交給上層記錄（背景送出會補送）。
+                if attempt == 0 and never_connected(exc):
+                    self._sleep(CONNECT_ERROR_WAIT)
+                    continue
+                raise
             if resp.status_code == 429 and attempt == 0:
                 wait = _retry_after(resp)
                 if wait is not None and wait <= MAX_RETRY_AFTER:
@@ -171,12 +251,22 @@ class DiscordNotifier:
                 continue
             if not resp.ok:
                 self.logger.warning("Discord 發送失敗：HTTP %s%s", resp.status_code, _error_hint(resp))
+                self._transient = resp.status_code == 429 or resp.status_code >= 500
+                self._retry_after = _retry_after(resp) if resp.status_code == 429 else None
                 return None
             try:
                 return resp.json() or {}
             except ValueError:
                 return {}
         return None
+
+
+def owner_notifier(bot_token: str = "", user_id="", logger=None, **kwargs) -> DiscordNotifier:
+    """私人內容用：只私訊 DISCORD_USER_ID 的第一個人（擁有者），不送其他私訊對象。
+
+    預設不送伺服器頻道；呼叫端明確傳 channel_ids 時才加送（模擬盤交易事件用）。
+    """
+    return DiscordNotifier(bot_token, (parse_ids(user_id) or [""])[0], logger, **kwargs)
 
 
 def _retry_after(resp) -> Optional[float]:
@@ -192,6 +282,7 @@ def _error_hint(resp) -> str:
     except (ValueError, AttributeError):
         code = None
     hints = {50007: "（無法私訊：bot 要和你在同一個伺服器，並允許伺服器成員私訊）",
+             50278: "（無法私訊：bot 和你沒有共同的伺服器，先用邀請連結把 bot 加進你的伺服器）",
              10013: "（找不到這個使用者 ID）", 10003: "（找不到這個頻道 ID）",
              50001: "（看不到這個頻道：bot 要先加進那個伺服器，並有該頻道的「檢視頻道」權限）",
              50013: "（權限不足：給 bot 該頻道的傳送訊息、嵌入連結、附加檔案權限）", 0: ""}

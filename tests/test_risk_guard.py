@@ -224,6 +224,20 @@ class TestKillSwitch:
         guard.release_kill_switch()
         assert not guard.is_kill_switch_engaged()
 
+    def test_release_logs_when_file_cannot_be_deleted(self, guard: RiskGuard, monkeypatch) -> None:
+        guard.engage_kill_switch("test")
+
+        def locked(self, *args, **kwargs):
+            raise PermissionError("in use")
+
+        messages = []
+        monkeypatch.setattr(Path, "unlink", locked)
+        monkeypatch.setattr(guard.logger, "warning", lambda msg, *args: messages.append(msg % args))
+        guard.release_kill_switch()
+        assert guard.state.kill_switch_engaged is False and guard.kill_switch_path.exists()
+        assert len(messages) == 1
+        assert str(guard.kill_switch_path) in messages[0] and "PermissionError: in use" in messages[0]
+
 
 class TestExitAndState:
     def test_exit_always_allowed(self, guard: RiskGuard) -> None:

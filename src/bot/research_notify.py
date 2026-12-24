@@ -112,9 +112,8 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 from bot.notifier import TelegramNotifier
                 telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
             if discord is None:
-                from bot.discord_notify import DiscordNotifier
-                discord = DiscordNotifier(settings.discord_bot_token, settings.discord_user_id,
-                                          channel_ids=getattr(settings, "discord_channel_ids", ""))
+                from bot.discord_notify import owner_notifier
+                discord = owner_notifier(settings.discord_bot_token, settings.discord_user_id)
         text = summary_text(state)
         results = {}
         for name, channel in zip(CHANNELS, (telegram, discord)):

@@ -40,6 +40,7 @@ from bot.events import (
     publish_if_bus,
     wire_trading_handlers,
 )
+from bot.discord_notify import owner_notifier
 from bot.events.protocols import EventPublisher
 from bot.models import MarketTick, OrderRecord, PositionInfo, QtyUnit, SignalEvent, qty_multiplier
 from bot.notifier import TelegramNotifier
@@ -190,10 +191,17 @@ class BaseStrategy(ABC):
             ),
         )
 
-        # 通知
+        # 通知（Discord 有設定時，同一段文字也私訊擁有者）。模擬盤的交易事件不是真實部位，
+        # 另外送到 DISCORD_TRADE_CHANNEL_IDS；真實委託（SIMULATION=false）一律只私訊擁有者。
+        discord = owner_notifier(
+            settings.discord_bot_token,
+            settings.discord_user_id,
+            channel_ids=settings.discord_trade_channel_ids if settings.simulation else "",
+        )
         self.notifier = TelegramNotifier(
             bot_token=settings.telegram_bot_token,
             chat_id=settings.telegram_chat_id,
+            extra_senders=[discord.send] if discord.enabled else [],
         )
 
         # 風險 / 資金控制 (所有實際下單都會經過)

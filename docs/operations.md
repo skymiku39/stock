@@ -63,6 +63,12 @@ Dashboard 背景任務另由 `DASHBOARD_TASK_TIMEOUT_SECONDS` 限制，預設 36
   `stock_service_control.ps1 -Action start` 也會拒絕。確定找不到程序（`alive=false` 且沒有 `unidentified`）才會啟動。
   整體 `status`：全部正常或略過是 `ok`；只有無法辨識、沒有確定的異常是 `unidentified`；其餘是 `degraded`。
   結束碼只有 `ok`、`maintenance` 是 0。
+- **異常通知（#137）。** 檢查與重啟之後，服務狀態是 `recovering`（正在啟動或重啟）、`cooldown`、`blocked` 這類確定的異常時送 Telegram 與 Discord；`starting`、`suspect`、`waiting_for_job`、`unidentified` 是過渡或無法確定的狀態，不發也不算恢復。第一次進入異常、同一段異常裡第一次進入 `cooldown`、第一次進入 `blocked` 時各送一則；
+  服務一直起不來時 `recovering` 與 `cooldown` 輪流出現，不重複送。持續異常每 24 小時提醒一次，通知過的服務回到正常時送一則恢復。
+  頻道逐一送，任一頻道送到就先寫下紀錄（算已通知）；已用滿約 20 秒就不再送其餘頻道，下一次通知由沒輪到的頻道先送。
+  所有頻道都沒送到時下一輪再送。通知紀錄在
+  `data/watchdog_notify.json`，日誌在 `log/watchdog-notify_*.log`。手動測試加 `--no-notify` 就不送；
+  `--observe-only` 與維護模式本來就不送。
 
 **不要在主工作目錄 `C:\skymiku\stock` 切換分支或做開發。** 排程器執行的就是這個目錄上的程式，
 工作跑到一半被換掉程式會載入到混用的模組（2026-12-10 02:18 的 `research` 因此以
@@ -353,7 +359,7 @@ Guardian 兩個與 Euronews 一個，長期回 403；2026-12-23 起加上 Nasdaq
 
 查詢函式：`disposals_on(db, 代號, 日期)` 某日是否在處置期間；`attention_days(db, 代號, 迄日, 天數)` 近 N 個日曆天被列注意股的天數。
 
-**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒。
+**通知送到哪裡、怎麼查有沒有送出**：會送 Telegram 與 Discord 的有美股隔夜重點（08:00）、每日研究摘要（#83）、盯盤提醒、系統異常通知（#135，見 4.4.4）。
 隔夜重點各頻道的結果在 `data\overnight_brief\latest.json` 的 `notify_results`（`ok`／`failed`／`skipped`）；早上失敗的頻道會在 08:50 那次補送一次；08:00 那次整個沒跑時，08:50 那次會發第一則（見「〇・七、美股隔夜重點」）。
 每日研究跑完會送一則進度摘要（完成幾檔、待完成、原因），分「模型無法使用／部分完成／全部完成」三級，每級一天最多一則，
 結果在 `data\daily_research\<日期>
@@ -932,7 +938,10 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 1. 確認 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID` 正確
 2. 確認 Bot 沒有被停用
 3. Telegram 通知失敗不影響交易，可忽略。程式已處理的情況：超過 4096 字會截短；HTML 解析失敗
-   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、或 5xx 時重試一次
+   （內容含未跳脫的 `<`、`&`）改用純文字重送；被限流且等待 5 秒內、5xx、或連線建立失敗時重試一次。
+   背景送出（交易通知、盯盤提醒）遇到限流、5xx、連線或逾時而沒送到時，依序等 30 秒、2 分鐘、5 分鐘各補送一次
+   （開頭是「（補送，原訂 HH:MM）」），三次都失敗記一行 `Telegram 補送 3 次後仍沒送到，放棄`；
+   token 無效、chat not found 不補送；行程結束時還沒補送的會遺失。交易通知在 Discord 有設定時也會送 Discord（見 4.4.1）
 4. 用測試指令確認：`uv run python -m bot.notifier --test "測試訊息"`（不會印 token）
 5. 美股隔夜重點（早上那次，`--slot morning`，沒加 `--no-notify`）會同時發本機通知與 Telegram；
    兩個通道互不影響，只要任一個送出就會寫入 `notified_at`。preopen 那次不發新的，只補送早上沒送到的頻道。
@@ -941,14 +950,23 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 ### 4.4.1 Discord 通知（私訊與伺服器頻道）
 
-盯盤提醒、美股隔夜重點（morning 那次）與每日研究摘要會同時送 Discord。目的地有兩種，可以並用：
+盯盤提醒、美股隔夜重點（morning 那次）、每日研究摘要、系統異常通知（4.4.4）、看門狗通知會同時送 Discord；模擬盤的交易通知（啟動、買進、賣出、收盤、錯誤、進場被風控擋下等，#136）也會。目的地有兩種，可以並用：
 `DISCORD_USER_ID`（私訊對象）與 `DISCORD_CHANNEL_IDS`（伺服器頻道，頻道裡的人都看得到），兩者都能用逗號分隔填多個。
 沒設定 `DISCORD_BOT_TOKEN`，或兩種目的地都沒填，就略過。
-每個目的地收到的內容相同，**包含盯盤提醒（會露出持股、成本與停損位置）**；不想公開就不要把頻道 ID 填進來。
+`DISCORD_CHANNEL_IDS` 的頻道只會收到美股隔夜重點（與測試訊息）；盯盤提醒（券商實際庫存）、每日研究摘要、系統異常與看門狗通知只私訊 `DISCORD_USER_ID` 的第一個人
+（其他私訊對象收不到這些；`DISCORD_USER_ID` 沒填時這些內容不經 Discord 送出。之後要加第二個私訊對象，要排在自己的 ID 後面）。
+模擬盤的交易事件私訊同一個人，另外送到 `DISCORD_TRADE_CHANNEL_IDS`（可多個；留空就只私訊；想和隔夜重點同一個頻道就填同一個 ID）。
+`SIMULATION=false`（真實委託）時交易事件一律只私訊，不看這個設定。
+送出成功時記一行 `Discord 已送出：<第一行>（送到：私訊 N 個、頻道 M 個）`（卡片是 `Discord 已送出（卡片…）：<標題>（送到：…）`），
+數量只算實際送到的目的地。
 同一則訊息每個目的地各送一次、互不影響；有任何一個送到就算送出（不會整批重送，已收到的人不會收到第二則），
 沒送到的記一行 `Discord 沒送到的目的地（共 N 個，送到 M 個）：頻道 <ID>`。
 失敗只記 `Discord 發送失敗：HTTP …`（連線例外記 `Discord 發送例外：<例外類別>`），不影響本機通知、Telegram 與盯盤。日誌不記 token。
-被限流且等待 5 秒內、或 5xx 時重試一次。
+被限流且等待 5 秒內、5xx、或連線建立失敗（斷線、DNS、連線逾時）時重試一次；讀取逾時不重試（對方可能已收到，重送會重複）。
+盯盤提醒另外有背景補送（#134）：因為限流、5xx 或連線問題沒送到的目的地，依序等 30 秒、2 分鐘、5 分鐘各補送一次，
+只補沒送到的目的地，補送的那一則開頭是「（補送，原訂 HH:MM）」。三次都失敗記一行 `Discord 補送 3 次後仍有 N 個目的地沒送到，放棄：<第一行>`。
+權限不足、token 無效這類重送也不會好的失敗不補送。補送只在盯盤行程內，行程結束（例如重啟排程器）時還沒補送的會遺失。
+隔夜重點與每日研究摘要不走這條，各自在下一次執行時補送。
 
 設定（只需做一次）：
 1. 到 Discord Developer Portal（`https://discord.com/developers/applications`）按 New Application，取個名字。
@@ -1044,6 +1062,42 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 4. 都正常後把 `.env` 的 `LLM_PROVIDER` 改成 `claude`，重啟排程器。
 
 常見失敗：`authentication`＝金鑰無效；`billing: HTTP 400 … credit balance is too low`＝餘額用完（要到 Console 儲值，60 分鐘後才會再試）；`model not found`＝這把金鑰不能用設定的模型；`rate limit`＝被限流，稍後自動重試。
+
+### 4.4.4 系統異常主動通知（#135）
+
+排程器每 15 分鐘執行一次 `bot.health_notify`，把系統異常送到 Telegram 與 Discord（Discord 只私訊擁有者，見 4.4.1）。
+它只讀狀態檔與資料新鮮度檢查的結果，不呼叫模型。
+
+會通知的異常：
+- 排程工作 `failed` 或 `timed_out`（每個工作一項，附原因前 160 字，例如 `database is locked`）。不在目前排程設定裡、或 14 天以上沒有動靜的工作視為已停用：不通知，通知過的也直接移除、不發恢復。
+- 太久沒有成功的工作（狀態可能一直是 `running`、`busy`、`partial`）：一般工作 3 天、只在平日跑的 10 天，間隔長的是間隔的 3 倍。已經因為失敗通知的工作不重複列。
+- 資料新鮮度檢查（`python -m bot.data_freshness`）裡狀態是「落後」的項目，例如排程器心跳停止、日 K 落後。
+- 「磁碟空間」（低於 20 GB）與「模型服務」（被擋）到警告就通知。
+
+什麼時候發：
+- 同一項異常連續兩次檢查都在才發；一直都在的異常最慢約 30 分鐘會發。工作失敗後自動重試成功的不會發。
+- 工作失敗後，下一次檢查時剛好在重試（`running`）或是 `busy`、`interrupted`、`blocked`：這一輪不發、紀錄留著，之後的檢查再看到失敗才發，所以會超過 30 分鐘。中間成功過就重新計算。
+- 發過的不重複；超過 24 小時還在，每 24 小時再提醒一次（列在「仍未解決」）。
+- 發過的異常解決時發一則「系統恢復」。工作要到 `succeeded`、`partial` 或 `waiting` 才算恢復；重試中（`running`）、`busy`、`interrupted`、`blocked` 不算。「太久沒有成功」要真的成功（`succeeded`）才算。
+- `scheduler_status.json` 一時讀不到時，那一輪不判斷任何工作，紀錄原樣保留。
+- 所有頻道都沒送到時不記成已通知，下一輪再送。
+
+訊息範例：
+
+```
+系統異常｜10:20
+新異常：
+- 工作 research：failed（exit_code=1：database is locked）
+- 磁碟空間：資料所在磁碟剩 18.2 GB（低於 20 GB）；請清出空間…
+明細：python -m bot.data_freshness 或儀表板。
+```
+
+- 狀態檔：`data/health_notify/state.json`（刪掉它等於全部重新偵測，現有的異常會再通知一次）。日誌：`log/scheduler_health_notify_*.log`。
+- 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`
+  （第一次看到的異常只記錄不發，所以狀態檔還沒有紀錄時 `--dry-run` 會顯示「沒有要送出的訊息」）。
+- 關閉：`.env` 設 `SCHEDULER_HEALTH_NOTIFY_ENABLED=false`；間隔用 `SCHEDULER_HEALTH_NOTIFY_INTERVAL_MIN`（`<=0` 停用，1～4 當成 5）。兩者都要重啟排程器才生效。
+- 限制：這個工作由排程器執行，排程器自己停掉時由看門狗通知（#137，見「看門狗」一節）；深夜也會發，沒有靜音時段；
+  連假期間資料落後（新鮮度檢查只排除週末）會被當成異常通知一次，之後每 24 小時提醒。
 
 ### 4.5 程式當掉（未正常出場）
 
@@ -1146,7 +1200,7 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 ### 每週
 
-- 檢查 `log/` 目錄大小，清理過舊的 log
+- 檢查 `log/` 目錄大小；沒開自動清理時手動清理過舊的 log（見「六、清理命令」）
 - 檢查 `data/` 目錄，備份交易紀錄
 - 備份本地 SQLite：`uv run stock-db-backup`（預設保留最近 14 份於 `data/backups/`）；
   從其他工作目錄執行時使用 `uv run stock-db-backup --root C:\\skymiku\\stock --json`
@@ -1171,6 +1225,20 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
   未登錄或狀態不明的收據一律照舊重算 hash；`--apply` 前仍會重新驗證每一份待套用的 raw。
 
 ## 六、清理命令
+
+### 舊日誌
+
+`bot.log_cleanup` 刪除 `log/`（含子目錄）裡超過指定天數沒修改的檔案；目錄留著，不跟隨符號連結與
+junction，使用中或沒有權限的檔案略過。`log/llm_calls/` 整個不清理（完整 prompt 與回應，保留供重播；資料庫只有摘要）。
+預設 `LOG_RETENTION_DAYS=0`，不清理（`<=0` 都是停用）。`--root` 底下沒有 `src/bot` 時拒絕執行，結束碼 2。
+
+1. 先看會刪多少（不刪任何檔案）：
+   `uv run python -m bot.log_cleanup --root . --days 30 --dry-run`
+2. 確認數量後在 `.env` 設 `LOG_RETENTION_DAYS=30`，重啟排程器才生效；之後排程工作 `log_cleanup`
+   每天執行一次。
+3. 要立刻清一次就拿掉 `--dry-run`。刪掉的檔案無法復原。
+
+備用的手動指令（只清 `log/` 最上層的 `*.log`）與其他清理：
 
 ```powershell
 # 清理 30 天前的 log
