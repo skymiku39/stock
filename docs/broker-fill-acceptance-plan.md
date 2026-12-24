@@ -43,7 +43,7 @@
 兩個重點：
 
 - **微笑策略沒辦法只靠改設定送出真實委託**，有四處寫死的檢查。要讓它送真實委託就必須改程式。
-- 文件與程式不一致：`docs/archive/day-trading.md` 只寫用 `DAY_TRADING_UNFREEZE=true` 解除封存，但程式裡把 `DAY_TRADING_ARCHIVED` 設成 false 也會解除（`src/bot/archive_status.py:21`）。驗收前後都要確認這兩個設定的值。
+- 解除封存的開關有兩個：`DAY_TRADING_UNFREEZE=true`，或把 `DAY_TRADING_ARCHIVED` 設成 false（`src/bot/archive_status.py:21`），單獨一個就會放行；`docs/archive/day-trading.md` 已寫明。驗收前後都要確認這兩個設定的值。是否改成一定要 `DAY_TRADING_UNFREEZE=true` 才放行，列在 #106。
 
 ## 三、兩種做法
 

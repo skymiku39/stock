@@ -48,6 +48,7 @@ HEARTBEAT_MAX_AGE = 10.0         # 讀的人：心跳超過這個秒數就當成
 STALL_SECONDS = 90.0             # 盤中這麼久沒有任何事件就重連
 RECONNECT_BACKOFF = (10, 30, 60, 120, 300)
 LATENCY_SAMPLES = 5000
+ARCHIVE_FLUSH_SECONDS = 1.0      # tick 存檔最久隔多久把緩衝寫到檔案
 DEFAULT_START = dt.time(8, 30)
 DEFAULT_UNTIL = dt.time(13, 35)
 
@@ -294,11 +295,18 @@ class TickArchive:
         self._queue.put((received.date().isoformat(), symbol, json.dumps(row, ensure_ascii=False)))
 
     def _run(self) -> None:
+        flushed = time.monotonic()
         while True:
+            # 佇列一直有東西時也要定時把緩衝寫出去：訂閱 181 檔後佇列幾乎不會空，
+            # 冷門股的幾筆 tick 會卡在緩衝裡很久，追著存檔讀的行程（當沖模擬盤 #105）就讀不到。
+            if time.monotonic() - flushed >= ARCHIVE_FLUSH_SECONDS:
+                self._flush()
+                flushed = time.monotonic()
             try:
                 item = self._queue.get(timeout=1.0)
             except queue.Empty:
                 self._flush()
+                flushed = time.monotonic()
                 continue
             if item is None:
                 break
