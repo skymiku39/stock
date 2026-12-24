@@ -40,13 +40,29 @@ def test_collection_text_and_channel_only_delivery(tmp_path, monkeypatch):
     state = {"date": "2026-12-24", "collection_complete": False, "official_complete": True,
              "collection_errors": ["twse timeout"], "collection_warnings": []}
     text = research_notify.collection_text(state)
-    assert "資料收集：未完成；官方財務：完成；當日輸入：尚未執行" in text and "錯誤：twse timeout" in text
+    assert "資料收集：未完成；官方財務：完成；當日輸入：尚未執行" in text and "- twse timeout" in text
     sent = []
     monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
                         lambda self, t: sent.append((self.user_ids, self.channel_ids)) or True)
     research_notify.notify_collection(tmp_path, state, settings())                      # 沒設定：不送
     research_notify.notify_collection(tmp_path, state, settings(discord_channel_collection="30"))
     assert sent == [([], ["30"])]
+
+
+def test_collection_text_separates_reminders_from_failed_sources():
+    """2026-12-24 的通知：0 個錯誤、5 行 ADR 日期提醒，被看成「抓取一堆錯」。"""
+    adr = [f"macro: ADR {s} 來源日期未對齊: {s}:adr=2026-12-23, {s}:tw=2026-12-22, {s}:fx=2026-12-23" for s in ("TSM", "UMC")]
+    notes = adr + ["macro: macro 來源日期混合；請依 source_dates 判斷是否可直接比較", "macro: source_date_status=mixed"]
+    state = {"date": "2026-12-24", "collection_complete": True, "official_complete": True, "collection_errors": [],
+             "collection_warnings": notes + ["籌碼少一天"], "collection_advisory_warnings": notes}
+    inputs = {"complete": True, "rss": {"status": "ok", "feeds_failed": ["politico_eu"],
+                                        "failing_since": {"politico_eu": "2026-12-23"}},
+              "extended": {"failed": {"2330": "timeout"}}}
+    text = research_notify.collection_text(state, inputs)
+    assert "新聞來源 1 個：politico_eu（12-23 起）" in text and "股價 1 檔：2330" in text and "當日輸入：完成" in text
+    assert "要留意：\n- 籌碼少一天" in text and "source_date" not in text
+    assert "提醒（不是抓錯，資料可用）：\n- TSM、UMC 的 ADR 與台股收盤日不同天：ADR 12-23、台股 12-22" in text
+    assert "沒有抓取失敗的來源" in research_notify.collection_text(state)
 
 
 def test_collection_result_is_sent_once_per_state_and_retried_after_failure(tmp_path, monkeypatch):

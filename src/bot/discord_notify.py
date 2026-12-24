@@ -29,8 +29,10 @@
 - `send`（背景送出，盯盤提醒用）：暫時性失敗（限流、5xx、連線問題）而沒送到的目的地，在背景
   依 `RESEND_WAITS` 的間隔補送，只補沒送到的；對方要求等更久（429 的 retry_after）
   就照對方的，最多 600 秒；補送的訊息開頭標明原訂時間。權限不足、token 無效
-  這類重送也不會好的失敗不補送。補送只在同一個行程內，行程結束時還沒補送的會遺失。
-- `send_plain`、`send_embed`（同步）不補送，由呼叫端自己決定（隔夜重點、每日研究摘要各有補送）。
+  這類重送也不會好的失敗不在這裡補送。
+- `send_plain`、`send_embed`（同步）全部沒送到時由呼叫端自己決定（隔夜重點、每日研究摘要各有補送）。
+- 建立時有給 `root`：每則全文與結果記在 `data/notify_sent/`；沒送到的目的地放進 `data/notify_outbox/`，
+  由 `bot.health_notify` 每 15 分鐘補送（見 `bot.notify_outbox`），行程結束也不會遺失。
 
     python -m bot.discord_notify --test "測試訊息"   # 送一則測試私訊，不印 token
 
@@ -43,11 +45,13 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 import requests
 
+from bot import notify_outbox
 from bot.notifier import never_connected, resend_wait
 from bot.utils import get_logger, now_tw
 
@@ -86,7 +90,9 @@ def _delivered_to(targets: list, missed: list) -> str:
 class DiscordNotifier:
     def __init__(self, bot_token: str = "", user_id: str = "",
                  logger: Optional[logging.Logger] = None, session=None,
-                 sleep=time.sleep, channel_ids="", resend_waits=RESEND_WAITS) -> None:
+                 sleep=time.sleep, channel_ids="", resend_waits=RESEND_WAITS,
+                 root: Optional[Path] = None) -> None:
+        self.root = Path(root) if root else None  # 有給才寫發送紀錄與待補送匣
         self.bot_token = (bot_token or "").strip()
         self.user_ids = parse_ids(user_id)
         self.channel_ids = parse_ids(channel_ids)
@@ -119,7 +125,23 @@ class DiscordNotifier:
         if not self._enabled:
             return False
         missed, _, _ = self._send_text(text, self._targets)
-        return len(missed) < len(self._targets)
+        if len(missed) == len(self._targets):
+            return False
+        self._queue(missed, text)  # 只送到一部分：呼叫端會當成已送出，沒送到的由待補送匣補
+        return True
+
+    def _queue(self, targets: list, text: str) -> None:
+        if self.root is not None and targets:
+            notify_outbox.put(self.root, targets, text, now_tw())
+
+    def queue_all(self, text: str) -> None:
+        """整則都沒送到、但呼叫端已從別的管道（Telegram）送出而不會再試時，放進待補送匣。"""
+        if self._enabled:
+            self._queue(self._targets, text)
+
+    def resend(self, text: str, targets: list) -> list:
+        """只送給 targets，回傳仍沒送到的（補送用，不會再放進待補送匣）。不拋例外。"""
+        return self._send_text(text, targets)[0] if self.bot_token else list(targets)
 
     def _send_text(self, text: str, targets: list) -> tuple:
         """把純文字送到 targets；回傳值同 `_deliver`。"""
@@ -130,6 +152,8 @@ class DiscordNotifier:
             # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
             self.logger.info("Discord 已送出：%s%s", (text.strip().splitlines() or [""])[0][:60],
                              _delivered_to(targets, missed))
+        if self.root is not None:
+            notify_outbox.record(self.root, text, len(targets), missed)
         return missed, retryable, retry_after
 
     def _send_with_resend(self, text: str, due: datetime) -> None:
@@ -138,7 +162,13 @@ class DiscordNotifier:
         due 是呼叫 send 的時間：第一次送出可能等鎖或逾時，之後才取時間會偏晚。
         """
         try:
-            _, pending, retry_after = self._send_text(text, self._targets)
+            missed, pending, retry_after = self._send_text(text, self._targets)
+            held = [target for target in missed if target not in pending]  # 這裡不補送的（權限等）
+            item = ""
+            if self.root is not None and missed:
+                # 先存檔再等：行程在等待期間結束也不會遺失。這裡還在補送時，別的行程先不要動它。
+                wait = sum(resend_wait(w, retry_after) for w in self._resend_waits) + 120
+                item = notify_outbox.put(self.root, missed, text, due, not_before=now_tw() + timedelta(seconds=wait))
             if not pending:
                 return
             # 盯盤提醒有時效：補送的那一則要讓人看得出它是延遲的
@@ -146,18 +176,23 @@ class DiscordNotifier:
             for wait in self._resend_waits:
                 self._sleep(resend_wait(wait, retry_after))
                 _, pending, retry_after = self._send_text(late, pending)
+                if item:
+                    notify_outbox.put(self.root, held + pending, text, due, item_id=item,
+                                      not_before=now_tw() + timedelta(minutes=20) if pending else None)
                 if not pending:
                     return
-            self.logger.warning("Discord 補送 %d 次後仍有 %d 個目的地沒送到，放棄：%s",
+            self.logger.warning("Discord 補送 %d 次後仍有 %d 個目的地沒送到，%s：%s",
                                 len(self._resend_waits), len(pending),
+                                "留給待補送匣" if item else "放棄",
                                 (text.strip().splitlines() or [""])[0][:60])
         except Exception as exc:  # noqa: BLE001 - 背景執行緒不能把例外丟出去；內容可能含標頭，只記類別
             self.logger.warning("Discord 背景送出例外：%s", type(exc).__name__)
 
     def send_embed(self, embed: dict, *, image: Optional[bytes] = None,
-                   image_name: str = "chart.png", content: str = "") -> bool:
+                   image_name: str = "chart.png", content: str = "", fallback_text: str = "") -> bool:
         """同步送出一張嵌入卡片，可附一張圖（卡片用 attachment://<image_name> 引用）。
 
+        只送到一部分時，沒送到的目的地之後補送 fallback_text（純文字）。
         回傳是否成功；未設定回 False。不拋例外。
         """
         if not self._enabled:
@@ -180,6 +215,10 @@ class DiscordNotifier:
             # 卡片成功也記一行：原本只有純文字有紀錄，改送卡片後日誌裡就看不出有沒有送出。
             self.logger.info("Discord 已送出（卡片%s）：%s%s", "＋圖" if image else "",
                              str(embed.get("title") or "")[:60], _delivered_to(self._targets, missed))
+            title = fallback_text or str(embed.get("title") or "")
+            if self.root is not None:
+                notify_outbox.record(self.root, title, len(self._targets), missed)
+            self._queue(missed, title)
         return sent
 
     # ------------------------------------------------------------------

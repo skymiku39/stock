@@ -89,6 +89,7 @@ class Settings(BaseSettings):
         "scheduler_overnight_brief_update_time",
         "scheduler_overnight_brief_update_end_time",
         "scheduler_finmind_crosscheck_time",
+        "notify_daily_report_time",
         "scheduler_finmind_crosscheck_end_time",
         "claude_api_batch_deadline",
         mode="before",
@@ -579,6 +580,9 @@ class Settings(BaseSettings):
     # 間隔 <=0 停用；1～4 分鐘當成 5 分鐘。
     scheduler_health_notify_enabled: bool = True
     scheduler_health_notify_interval_min: int = 15
+    # 每日工作總表（bot.notify_audit）：每天這個時間之後送一則到 Discord 系統狀態頻道，由上面的檢查順便送。
+    # 預設 21:30：晚間的指數（18:00 起）與 FinMind 核對（21:00 起）這時通常都跑完了。
+    notify_daily_report_time: datetime.time = datetime.time(21, 30)
     # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；<=0 不清理。
     # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
     # 刪除既有檔案要使用者自己開。

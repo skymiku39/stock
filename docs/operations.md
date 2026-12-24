@@ -1006,9 +1006,9 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 | 設定 | 內容 |
 | :-- | :-- |
 | `DISCORD_CHANNEL_INTRADAY` | 模擬盤交易事件（只在 `SIMULATION=true`；和 `DISCORD_TRADE_CHANNEL_IDS` 並用）。券商實際庫存的盯盤提醒不送頻道 |
-| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（收集完成就送，和研究摘要分開；一天最多兩則：沒收完整、收完整各一則；只送頻道、不私訊） |
+| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果與抓不到的來源（收集完成就送，和研究摘要分開；一天最多兩則：沒收完整、收完整各一則；只送頻道、不私訊） |
 | `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要；研究暫停時改成每天一則「暫停中」（只送頻道） |
-| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗 |
+| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗、每日工作總表（只送頻道） |
 | `DISCORD_CHANNEL_DEV` | 開發與測試結果：`python -m bot.discord_notify --test "<摘要>" --category dev` |
 
 頻道 ID 可以用機器人自己查（`GET /users/@me/guilds`、`GET /guilds/<id>/channels`），不必開 Discord 的開發者模式。改 `.env` 後，盯盤、排程器這類長時間執行的行程要重啟才會讀到；每日研究、系統異常通知每一輪都是新行程，下一輪就生效。
@@ -1155,6 +1155,20 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 磁碟空間：資料所在磁碟剩 18.2 GB（低於 20 GB）；請清出空間…
 明細：python -m bot.data_freshness 或儀表板。
 ```
+
+**通知完整性**（`bot.notify_audit`、`bot.notify_outbox`；由同一個工作每 15 分鐘順便做，不另開排程工作）：
+
+- 該跑卻沒跑：每日一次的工作過了時段 10 分鐘仍沒有成功；有時段的間隔工作開始後沒動靜；全天的間隔工作超過 2 小時（或 3 倍間隔）沒再執行。
+  失敗的由上面的異常通知發，暫停中、週末、排程器還沒載入的新工作不算。
+- 該發卻沒發：美股隔夜重點 09:10、資料抓取結果 10:00、每日研究結果（或暫停說明）12:00 之前沒有送到 Discord。排程器啟動不到 2 小時、或工作還在跑時先不判斷。
+- 上面兩項同樣連續兩次看到才發、同一天同一件事一則，補上之後送一則恢復；隔天換新的一組，不會誤報恢復。
+- 沒送到的目的地（部分頻道失敗、Telegram 成功但 Discord 失敗、盯盤與模擬盤交易的背景補送仍失敗）存在 `data/notify_outbox/`，
+  每 15 分鐘補送，只補沒送到的，開頭標「補送，原訂 HH:MM」；12 小時仍送不到就移到 `failed/` 並列在總表。隔夜重點兩個時段都沒送到時也會補送。
+- 每天 `NOTIFY_DAILY_REPORT_TIME`（預設 21:30）送一則「每日工作總表」到系統狀態頻道（沒設定頻道才私訊）：每個工作成功、失敗、沒執行或暫停，
+  各通知有沒有送達，哪些資料來源抓不到。當晚沒送成，隔天補送。各工作成功時不另外發，避免洗版。
+- 每則 Discord 通知的全文與結果記在 `data/notify_sent/<日期>.jsonl`。
+- 這個檢查自己停掉超過一小時（排程器正常）時由看門狗通知。
+- 只看不送：`python -m bot.notify_audit --root C:\skymiku\stock [--date 2026-12-24]`。
 
 - 狀態檔：`data/health_notify/state.json`（刪掉它等於全部重新偵測，現有的異常會再通知一次）。日誌：`log/scheduler_health_notify_*.log`。
 - 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`

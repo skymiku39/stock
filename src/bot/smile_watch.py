@@ -731,7 +731,8 @@ def _watch(args, targets, root: Path, logger) -> int:
     notifier = TelegramNotifier(base_settings.telegram_bot_token, base_settings.telegram_chat_id,
                                 logger)
     local = LocalNotifier(base_settings.local_notify_enabled, logger=logger)
-    discord = owner_notifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger)
+    discord = owner_notifier(base_settings.discord_bot_token, base_settings.discord_user_id, logger,
+                             root=root)
     senders = [n.send for n in (notifier, local, discord) if n.enabled]
 
     notify_all = make_notify_all(
