@@ -34,6 +34,11 @@
 - 建立時有給 `root`：每則全文與結果記在 `data/notify_sent/`；沒送到的目的地放進 `data/notify_outbox/`，
   由 `bot.health_notify` 每 15 分鐘補送（見 `bot.notify_outbox`），行程結束也不會遺失。
 
+通知下面的快捷按鈕：建立時有給 `root`、而且聊天機器人（`bot.discord_chat`）在線上時，認得的通知下面會附一排按鈕
+（例如系統異常附「系統狀態」「今天工作總表」，盯盤提醒附那一檔的報價與公告；對照表在 `bot.discord_panel.QUICK`）。
+按鈕由聊天機器人回應，結果只有點的人看得到。按鈕只是附加的：機器人不在線上就不附，Discord 不接受時（HTTP 400）
+拿掉按鈕重送，通知本身不會因此送不到。
+
     python -m bot.discord_notify --test "測試訊息"   # 送一則測試私訊，不印 token
 
 不新增套件：只用既有的 requests。token 只放在 Authorization 標頭，日誌不記 token 與回應全文。
@@ -103,6 +108,7 @@ class DiscordNotifier:
         self._resend_waits = tuple(resend_waits or ())
         self._transient = False  # 最近一次送出失敗是不是暫時性的（只在 _lock 內讀寫）
         self._retry_after: Optional[float] = None  # 最近一次 429 要求等待的秒數（只在 _lock 內讀寫）
+        self._status = 0  # 最近一次送出失敗的 HTTP 狀態碼（只在 _lock 內讀寫）
         self._dm_channels: dict = {}  # 使用者 ID -> 私訊頻道 ID
         self._lock = threading.Lock()
         # 私訊在前、頻道在後：頻道出問題不會拖慢本人收到的那一則
@@ -143,11 +149,37 @@ class DiscordNotifier:
         """只送給 targets，回傳仍沒送到的（補送用，不會再放進待補送匣）。不拋例外。"""
         return self._send_text(text, targets)[0] if self.bot_token else list(targets)
 
+    def _buttons(self, title: str) -> list:
+        """這則通知下面要附的快捷按鈕；不認得的通知、沒給 root、聊天機器人不在線上（點了沒人回應）都不附。"""
+        if self.root is None:
+            return []
+        try:
+            from bot import discord_panel
+            rows = discord_panel.quick_actions(title)
+            return rows if rows and discord_panel.chat_alive(self.root) else []
+        except Exception:  # noqa: BLE001 - 按鈕只是附加的，算不出來不能影響通知
+            return []
+
+    def _post_message(self, url: str, payload: dict, files=None) -> bool:
+        """送一則訊息；files 是「產生附檔」的函式（每次送出各建一份：requests 送過一次後不能重用）。
+
+        附了快捷按鈕而 Discord 說格式不對（HTTP 400）時，拿掉按鈕再送一次：通知不能因為按鈕而送不到。
+        """
+        if self._post(url, payload, files=files() if files else None) is not None:
+            return True
+        if not payload.get("components") or self._status != 400:
+            return False
+        self.logger.warning("Discord 不接受通知上的按鈕，改送沒有按鈕的版本")
+        bare = {key: value for key, value in payload.items() if key != "components"}
+        return self._post(url, bare, files=files() if files else None) is not None
+
     def _send_text(self, text: str, targets: list) -> tuple:
         """把純文字送到 targets；回傳值同 `_deliver`。"""
         payload = {"content": to_discord_text(text), "allowed_mentions": {"parse": []}}
-        missed, retryable, retry_after = self._deliver(
-            lambda url: self._post(url, payload) is not None, targets)
+        buttons = self._buttons(text)
+        if buttons:
+            payload["components"] = buttons
+        missed, retryable, retry_after = self._deliver(lambda url: self._post_message(url, payload), targets)
         if len(missed) < len(targets):
             # 成功也記一行：原本只有失敗才有日誌，事後無法確認排程觸發的通知有沒有送出。
             self.logger.info("Discord 已送出：%s%s", (text.strip().splitlines() or [""])[0][:60],
@@ -202,12 +234,13 @@ class DiscordNotifier:
             payload["content"] = to_discord_text(content)
         if image:
             payload["attachments"] = [{"id": 0, "filename": image_name}]
+        buttons = self._buttons(str(embed.get("title") or ""))
+        if buttons:
+            payload["components"] = buttons
 
         def post(url: str) -> bool:
-            if image:  # 每個目的地各建一份 files：requests 送過一次後不能重用
-                return self._post(url, payload, files={
-                    "files[0]": (image_name, image, "image/png")}) is not None
-            return self._post(url, payload) is not None
+            return self._post_message(url, payload, (lambda: {"files[0]": (image_name, image, "image/png")})
+                                      if image else None)
 
         missed, _, _ = self._deliver(post, self._targets)
         sent = len(missed) < len(self._targets)
@@ -232,7 +265,7 @@ class DiscordNotifier:
         missed, retryable, retry_after = [], [], None
         with self._lock:
             for kind, target in targets:
-                self._transient, self._retry_after = False, None
+                self._transient, self._retry_after, self._status = False, None, 0
                 try:
                     channel = self._dm_channel(target) if kind == "user" else target
                     if channel and post(f"{API_BASE}/channels/{channel}/messages"):
@@ -294,6 +327,7 @@ class DiscordNotifier:
                 continue
             if not resp.ok:
                 self.logger.warning("Discord 發送失敗：HTTP %s%s", resp.status_code, _error_hint(resp))
+                self._status = resp.status_code
                 self._transient = resp.status_code == 429 or resp.status_code >= 500
                 self._retry_after = _retry_after(resp) if resp.status_code == 429 else None
                 return None

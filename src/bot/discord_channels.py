@@ -10,6 +10,8 @@
 - 建立時把頻道 ID 記在 `data/discord_chat/channels.json`；改名與刪除只接受名單裡的 ID，其他頻道一律不動。
 - 刪除要先選、再按一次確認。頻道刪掉後訊息救不回來。
 - 需要「管理頻道」權限；沒有「釘選訊息」時照樣放面板，只是不釘選。不需要「管理員」。
+
+`rooms` 另外回答「哪個頻道放哪一種面板」：機器人自己建立的頻道看名單，通知用的頻道看 `.env` 的頻道設定。
 """
 from __future__ import annotations
 
@@ -65,13 +67,38 @@ def _button(label: str, action: str, *, style: int = panel.GREY) -> dict:
     return {"type": 2, "style": style, "label": label, "custom_id": f"{PREFIX}:{action}"}
 
 
-def ask_intro() -> dict:
-    """AI 問答頻道裡釘選的那一則。"""
-    return {"content": "", "embeds": [{"title": "問 AI", "color": 0x3B82F6, "description":
-                                       "點「問 AI」輸入問題，或在這裡 @我 加上問題。回答只根據本機資料，會附來源。"}],
-            "components": [panel.row(panel.button("問 AI", "問", style=panel.GREEN, emoji="💬"),
-                                     panel.button("使用說明", "說明", emoji="❓"))],
-            "allowed_mentions": {"parse": []}}
+# 通知用的頻道 → 面板種類（`bot.discord_panel.ROOMS`）。開發紀錄頻道不放面板。
+ROOM_SETTINGS = (("main", "discord_channel_ids"), ("intraday", "discord_trade_channel_ids"),
+                 ("intraday", "discord_channel_intraday"), ("analysis", "discord_channel_analysis"),
+                 ("collection", "discord_channel_collection"), ("system", "discord_channel_system"))
+
+
+def rooms(root: Path, settings: Any) -> Dict[str, str]:
+    """哪個頻道放哪一種面板：{頻道 ID: 種類}。
+
+    一個頻道身兼好幾種用途（例如系統異常和資料抓取都送同一個頻道），或整個伺服器只設定了主要頻道時，
+    放完整的面板：不然有些按鈕會沒有地方可以點。
+    """
+    from bot.discord_notify import parse_ids
+    found: Dict[str, List[str]] = {}
+
+    def add(channel: str, kind: str) -> None:
+        kinds = found.setdefault(str(channel), [])
+        if kind not in kinds:
+            kinds.append(kind)
+
+    state = read_json(Path(root) / STATE_REL, {})
+    mine = state.get("channels") if isinstance(state, dict) else None
+    for channel, item in (mine if isinstance(mine, dict) else {}).items():
+        if isinstance(item, dict) and item.get("key") in ("query", "ask"):
+            add(channel, item["key"])
+    for kind, field in ROOM_SETTINGS:
+        value = getattr(settings, field, "")
+        for channel in parse_ids(value if isinstance(value, str) else ""):
+            add(channel, kind)
+    only_main = all(kinds == ["main"] for kinds in found.values())
+    return {channel: kinds[0] if len(kinds) == 1 and not only_main else panel.DEFAULT_ROOM
+            for channel, kinds in found.items()}
 
 
 class ChannelAdmin:
@@ -153,16 +180,9 @@ class ChannelAdmin:
             return "\n".join(lines) or "建議的頻道都已經有了。"
 
     def _furnish(self, key: str, channel: str) -> str:
-        """新頻道放上按鈕；回傳要附註的話。"""
-        if key == "query":
-            result = self.pinned.place(channel)
-            return "" if result == panel.PLACED else f"：{result or '面板沒有放成功，請在那裡用 /面板'}"
-        sent = self.rest.send("POST", f"/channels/{channel}/messages", ask_intro())
-        if not isinstance(sent, dict) or not sent.get("id"):
-            return "：按鈕沒有放成功"
-        if not self.rest.call("PUT", f"/channels/{channel}/messages/pins/{sent['id']}"):
-            return "：按鈕放好了，但沒有釘選權限"
-        return ""
+        """新頻道放上這種頻道的面板；回傳要附註的話。"""
+        result = self.pinned.place(channel, key)
+        return "" if result == panel.PLACED else f"：{result or '面板沒有放成功，請在那裡用 /面板'}"
 
     def rename(self, guild: str, channel: str, name: str) -> str:
         old, name = self._one(guild, channel), " ".join(name.split())[:100]

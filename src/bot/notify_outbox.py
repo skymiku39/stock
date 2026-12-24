@@ -41,6 +41,29 @@ def record(root: Path, text: str, targets: int, missed: Iterable[Tuple[str, str]
         get_logger("notify-outbox", log_dir=Path(root) / "log").warning("通知紀錄寫入失敗", exc_info=True)
 
 
+def sent(root: Path, day: dt.date) -> List[dict]:
+    """這一天送出的通知，照時間順序；沒有紀錄回空清單，壞掉的行略過。"""
+    try:
+        raw = (Path(root) / SENT_REL / f"{day.isoformat()}.jsonl").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rows = []
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("text"):
+            rows.append(row)
+    return rows
+
+
+def body_lines(text: str) -> List[str]:
+    """通知的內容行（去掉空行與補送那一則開頭的說明）；第一行就是標題。"""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    return lines[1:] if len(lines) > 1 and lines[0].startswith("（補送") else lines
+
+
 def put(root: Path, targets: Iterable[Tuple[str, str]], text: str, due: dt.datetime, *,
         not_before: Optional[dt.datetime] = None, item_id: str = "") -> str:
     """把沒送到的目的地放進待補送匣，回傳 id；同一個 id 會覆寫，targets 是空的就移除。"""

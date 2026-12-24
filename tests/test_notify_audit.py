@@ -277,3 +277,47 @@ def test_watchdog_reports_a_dead_health_check(tmp_path):
     assert watchdog_notify.health_service(tmp_path, {"scheduler": {"status": "recovering"}}, now, cfg()) is None
     write(tmp_path, "data/scheduler_status.json", {"config": {"started_at": at("11:55").isoformat()}})
     assert watchdog_notify.health_service(tmp_path, services, now, cfg()) is None
+
+
+def sent_rows(root, *rows, day=DAY):
+    path = root / outbox.SENT_REL / f"{day}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({"at": f"{day}T{clock}:09+08:00", "delivered": 2, "missed": missed, "text": text},
+                                       ensure_ascii=False) + "\n" for clock, text, missed in rows), encoding="utf-8")
+
+
+def test_daily_report_shows_alerts_sent_that_day_even_after_they_recovered(healthy):
+    settings, day, now = cfg(), dt.date.fromisoformat(DAY), at("23:50")
+    assert audit.report_text(healthy, settings, day, now).splitlines()[0].endswith("｜全部正常")
+    sent_rows(healthy, ("08:00", "美股隔夜重點｜12-24（四）\nx", []),
+              ("15:23", "系統異常｜15:23\n新異常：\n- 日 K 落後：2884\n- 新聞落後\n明細：x", []),
+              ("15:38", "系統恢復｜15:38\n已恢復：\n- 日 K 落後：2884", []),
+              ("15:45", "資料抓取｜2026-12-24\nx", []), ("15:45", "每日研究｜2026-12-24｜暫停中\n原因：x", []),
+              ("16:00", "（補送，原訂 13:00）\n微笑盯盤 2330：跌破月線", []), ("03:48", "每日研究｜2026-12-24｜全部完成", []))
+    text = audit.report_text(healthy, settings, day, now)
+    assert text.splitlines()[0] == "每日工作總表｜2026-12-24｜目前正常，今天發過 1 則異常"
+    assert ("今天發過的異常與恢復：\n- 15:23 系統異常：日 K 落後：2884（共 2 項）\n- 15:38 系統恢復：日 K 落後：2884\n"
+            "今天的其他通知：每日研究｜2026-12-24｜暫停中 15:45、微笑盯盤 2330：跌破月線 16:00\n") in text
+    sent_rows(healthy, *((f"{9 + i // 2:02d}:{i % 2 * 30:02d}", f"系統異常｜x\n新異常：\n- 第{i}項", []) for i in range(12)))
+    text = audit.report_text(healthy, settings, day, now)
+    assert "更早還有 4 則" in text and "第11項" in text and "第3項" not in text and len(text) <= audit.MAX_CHARS
+
+
+def test_a_chat_bot_that_lost_discord_is_reported_until_it_is_back(healthy):
+    now, settings, status = at("12:00"), cfg(), "data/discord_chat/status.json"
+
+    def job(state, started):
+        patch(healthy, "data/scheduler_status.json", lambda s: s["jobs"].update(
+            discord_chat={"state": state, "started_at": at(started).isoformat()}))
+    job("running", "08:00")
+    assert audit.chat_problem(healthy, now) == ""                                # 舊版沒有狀態檔：不亂報
+    write(healthy, status, {"online": True, "beat_at": at("11:44").isoformat()})
+    assert "12-24 11:44 起沒有連上 Discord" in audit.chat_problem(healthy, now)
+    assert audit.find_problems(healthy, settings, now)[f"notify:{DAY}:chat"]
+    write(healthy, status, {"online": True, "beat_at": at("11:55").isoformat()})
+    assert audit.chat_problem(healthy, now) == ""
+    write(healthy, status, {"online": False, "beat_at": at("09:00").isoformat()})
+    job("running", "11:50")                                                      # 剛重新啟動：給它時間
+    assert audit.chat_problem(healthy, now) == ""
+    job("succeeded", "08:00")                                                    # 沒在跑：別的檢查會說
+    assert audit.chat_problem(healthy, now) == ""

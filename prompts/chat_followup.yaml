@@ -1,0 +1,34 @@
+id: chat_followup
+version: "1.0"
+description: Discord 接續提問補成一句完整的問題（只看前幾題的問題，不看回答）
+model_hint: gemini-2.5-flash
+max_output_tokens: 300
+temperature: 0.0
+inputs:
+  - name: history
+    required: true
+    max_chars: 1500
+  - name: question
+    required: true
+    max_chars: 400
+template: |
+  你負責把聊天裡的「接續提問」改寫成一句不看上文也讀得懂的問題。你不回答問題。
+
+  同一段對話先前的問題（由舊到新）：
+  {history}
+
+  使用者現在說：
+  {question}
+
+  做法：
+  - 現在這句如果省略了主詞（哪一檔股票、哪家公司）或省略了要問的項目（營收、本益比、公告等），
+    從先前的問題補上，寫成一句完整的問題。
+    例：先前問「台積電最近月營收成長多少」，現在說「那聯電呢」，改寫成「聯電最近月營收成長多少」。
+    例：先前問「2330 的本益比」，現在說「殖利率呢」，改寫成「2330 的殖利率」。
+  - 現在這句如果本身已經完整，或和先前的問題無關，question 原樣照抄，changed 填 false。
+  - 只能使用先前的問題與現在這句裡出現過的詞。不得加入沒有出現過的股票代號、數字、日期或結論，
+    不得回答問題，也不得替使用者多問別的事。
+  - 保留使用者的用字與語言。
+
+  只輸出合法 JSON，不要其他文字：
+  {{"question": "改寫後的一句問題", "changed": true}}

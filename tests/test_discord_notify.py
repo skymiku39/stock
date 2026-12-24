@@ -492,3 +492,103 @@ def test_smile_watch_wires_discord_to_the_owner_only(tmp_path, monkeypatch):
     with pytest.raises(Stop):
         smile_watch._watch(SimpleNamespace(once=False), [], tmp_path, logging.getLogger("t-discord"))
     assert built[0].user_ids == ["42"] and built[0].channel_ids == []
+
+
+# --- 通知下面的快捷按鈕 ---
+
+def _online(root, online=True, minutes_ago=0):
+    """聊天機器人的連線狀態檔（bot.discord_chat 每分鐘寫一次）。"""
+    import datetime as _dt
+    import json as _json
+
+    from bot.utils import now_tw
+    path = root / "data/discord_chat/status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    beat = now_tw() - _dt.timedelta(minutes=minutes_ago)
+    path.write_text(_json.dumps({"online": online, "beat_at": beat.isoformat(timespec="seconds")}), encoding="utf-8")
+
+
+def _ids(payload):
+    return [[b["custom_id"] for b in row["components"]] for row in payload.get("components", [])]
+
+
+ALERT = "系統異常｜15:23\n新異常：\n- 日 K 落後"
+
+
+def test_known_notifications_carry_quick_buttons_while_the_chat_bot_is_online(tmp_path):
+    _online(tmp_path)
+    sent = {}
+    for text in (ALERT, "系統恢復｜15:40\n已恢復：\n- x", "看門狗｜09:00\nx", "每日工作總表｜2026-12-24｜全部正常",
+                 "資料抓取｜2026-12-24\nx", "每日研究｜2026-12-24｜暫停中", "（補送，原訂 08:00）\n美股隔夜重點｜12-24（四）",
+                 "微笑盯盤 2330：跌破月線", "持股開盤跳空 00878：開低 -2.1%", "測試訊息", "模擬盤買進 2330"):
+        n, s = _multi([FakeResp(200, {})], users="", root=tmp_path)
+        assert n.send_plain(text) is True
+        sent[text.splitlines()[0]] = _ids(s.calls[0]["json"])
+        assert s.calls[0]["json"]["content"] == text       # 內文一個字都沒變
+    assert sent == {
+        "系統異常｜15:23": [["cmd:狀態:", "cmd:總表:", "cmd:來源:"]],
+        "系統恢復｜15:40": [["cmd:狀態:", "cmd:總表:"]],
+        "看門狗｜09:00": [["cmd:狀態:", "cmd:總表:"]],
+        "每日工作總表｜2026-12-24｜全部正常": [["cmd:流程:", "cmd:通知紀錄:", "cmd:來源:", "cmd:狀態:"]],
+        "資料抓取｜2026-12-24": [["cmd:來源:", "cmd:抓取:", "cmd:流程:"]],
+        "每日研究｜2026-12-24｜暫停中": [["cmd:研究:", "cmd:個股:", "cmd:問:", "cmd:流程:"]],
+        "（補送，原訂 08:00）": [["cmd:報價:", "cmd:個股:", "cmd:問:", "cmd:公告:"]],
+        "微笑盯盤 2330：跌破月線": [["cmd:報價:2330", "cmd:個股:2330", "cmd:公告:2330", "cmd:暫停通知:"]],
+        "持股開盤跳空 00878：開低 -2.1%": [["cmd:報價:00878", "cmd:個股:00878", "cmd:公告:00878", "cmd:暫停通知:"]],
+        "測試訊息": [], "模擬盤買進 2330": []}
+    # 每一顆按鈕都是聊天機器人認得的指令，不會點了沒反應
+    from bot import discord_chat, discord_panel
+    for rows in sent.values():
+        for custom_id in (i for row in rows for i in row):
+            assert discord_panel.parse_click({"custom_id": custom_id})[1] in discord_chat.BY_NAME
+
+
+@pytest.mark.parametrize("prepare", [lambda root: None, lambda root: _online(root, online=False),
+                                     lambda root: _online(root, minutes_ago=11)])
+def test_no_buttons_when_nobody_would_answer_the_click(tmp_path, prepare):
+    prepare(tmp_path)                       # 沒有狀態檔、正常結束了、太久沒有心跳
+    n, s = _multi([FakeResp(200, {})], users="", root=tmp_path)
+    assert n.send_plain(ALERT) is True and "components" not in s.calls[0]["json"]
+
+
+def test_no_buttons_without_a_root_folder(tmp_path):
+    n, s = _multi([FakeResp(200, {})], users="")
+    assert n.send_plain(ALERT) is True and "components" not in s.calls[0]["json"]
+
+
+def test_a_rejected_button_row_is_dropped_and_the_notification_still_arrives(tmp_path, caplog):
+    _online(tmp_path)
+    n, s = _multi([FakeResp(400, {"code": 50035}), FakeResp(200, {})], users="", root=tmp_path)
+    with caplog.at_level(logging.WARNING, logger="t-discord"):
+        assert n.send_plain(ALERT) is True
+    assert [bool(c["json"].get("components")) for c in s.calls] == [True, False]
+    assert s.calls[1]["json"]["content"] == ALERT and "改送沒有按鈕的版本" in caplog.text
+    # 別種失敗（沒有權限）拿掉按鈕也沒用：不多送一次
+    n, s = _multi([FakeResp(403, {"code": 50001})], users="", root=tmp_path)
+    assert n.send_plain(ALERT) is False and len(s.calls) == 1
+    # 沒有按鈕的通知被拒絕：照原本的規則，不重送
+    n, s = _multi([FakeResp(400, {"code": 50035})], users="", root=tmp_path)
+    assert n.send_plain("測試訊息") is False and len(s.calls) == 1
+
+
+def test_cards_get_buttons_from_their_title_and_survive_a_rejection_with_the_image(tmp_path):
+    import json as _json
+    _online(tmp_path)
+    n, s = _multi([FakeResp(200, {}), FakeResp(400, {"code": 50035}), FakeResp(200, {})], users="", root=tmp_path)
+    embed = {"title": "美股隔夜重點｜12-24（四）", "description": "x"}
+    assert n.send_embed(embed) is True
+    assert _ids(s.calls[0]["json"]) == [["cmd:報價:", "cmd:個股:", "cmd:問:", "cmd:公告:"]]
+    assert n.send_embed(embed, image=b"png", image_name="o.png") is True
+    first, second = (_json.loads(c["data"]["payload_json"]) for c in s.calls[1:])
+    assert first["components"] and "components" not in second and second["embeds"] == [embed]
+    assert s.calls[1]["files"] == s.calls[2]["files"] and s.calls[1]["files"] is not s.calls[2]["files"]
+    n, s = _multi([FakeResp(200, {})], users="", root=tmp_path)
+    assert n.send_embed({"title": "別的卡片"}) is True and "components" not in s.calls[0]["json"]
+
+
+def test_a_broken_status_file_never_blocks_a_notification(tmp_path):
+    path = tmp_path / "data/discord_chat/status.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{壞掉", encoding="utf-8")
+    n, s = _multi([FakeResp(200, {})], users="", root=tmp_path)
+    assert n.send_plain(ALERT) is True and "components" not in s.calls[0]["json"]
