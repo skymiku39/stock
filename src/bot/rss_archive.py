@@ -44,6 +44,10 @@ COMMON_ENGLISH_NAMES = frozenset({
 })
 
 
+# 簡稱會出現在常見詞裡：「擁兩大成長動能」曾被標成 1210 大成。
+_ZH_NAME_PATTERNS = {"大成": r"大成(?![長功就立本])"}
+
+
 def build_tagger(root: Path, symbols: Iterable[str]):
     """回傳 tag(lang, text) → 提到的追蹤標的代號。只讀本機的公司名冊，不連網。
 
@@ -83,7 +87,7 @@ def build_tagger(root: Path, symbols: Iterable[str]):
     def tag(lang: str, text: str) -> List[str]:
         if lang == "en":
             return [s for s, matcher, code in en if (matcher and matcher.search(text)) or code.search(text)]
-        return [s for s, name, code in zh if (name and name in text) or code.search(text)]
+        return [s for s, name, code in zh if (name and re.search(_ZH_NAME_PATTERNS.get(name, re.escape(name)), text)) or code.search(text)]
 
     return tag
 
@@ -148,7 +152,7 @@ def collect_rss_archive(
         if content is None:
             continue
         try:
-            parsed = web_search.parse_feed_items(content)
+            parsed = web_search.parse_feed_items(content, feed.name)
         except Exception as exc:  # 內容不是合法 XML
             feed_status[feed.name] = f"unparseable: {type(exc).__name__}"
             continue
