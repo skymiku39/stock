@@ -64,6 +64,11 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
 - 2026-12-15 以前的完成紀錄與過程紀錄已搬到 `docs/archive/progress-2026-11-06_2026-12-15.md`（內容沒有改寫）；要查舊決策的原因與數字時再讀。
 
 ## 進行中 / 下一步
+- **2026-12-24 12:01 重啟排程器並實際跑一遍（使用者要求；Haiku 與 Discord 分流已合併，`5917423`，全套 2,866 passed）**：
+  - 重啟：系統匣同樣的做法（`Stop-`／`Start-ScheduledTask`「SkyMiku Stock Daily Scheduler」），重啟前只有盯盤與 `quote_stream` 在跑，兩者約 1 分鐘內被重新派送。新工作 `health_notify` 12:01 第一次執行成功（沒有異常所以沒發訊息）。`log_cleanup` 沒出現在工作清單（`LOG_RETENTION_DAYS` 沒設定）。
+  - 正式流程實打 Haiku：`verified_research_batch --tickers 1101 2303 --execute`（輸出目錄在暫存區）。實際模型 `claude-haiku-5-5`，輸入 32,074、輸出 27,423 tokens（約 US$0.02），113 秒，兩檔都通過驗證，`verify_saved` 稽核通過。副作用：`data/verified_research_cache/2026-12-24/` 的 1101、2303 被這兩份（手動範圍的輸入）取代；明天沿用會往回對到 12-23 以前的報告，或各重送一次。
+  - Discord：`#盤中提醒`、`#資料抓取`、`#資料分析`、`#系統狀態` 各送一則測試訊息成功，`#開發紀錄` 已收過摘要。
+  - **仍沒驗證**：今天的每日研究早已完成（436/470、待完成 0），所以沿用（`carry_forward`）與「拒收後升級到 Opus」在正式流程還沒發生過；每日研究摘要與資料抓取訊息送進頻道要等 12-25 那一輪。12-25 早上看 `data/daily_research/2026-12-25/summary.txt` 的沿用檔數、研究日誌的 `Escalating`、`llm_usage`。
 - **2026-12-24 研究預設模型改成 Haiku 5.5，驗證不過或失敗才升級到 `CLAUDE_API_MODEL`（使用者決定「改成 Haiku」）**：新設定 `RESEARCH_CLAUDE_MODEL`（預設 `claude-haiku-5-5`，空白＝不分級）。`verified_research_batch.research_client` 用 `settings.model_copy` 另建一個用戶端；`needs_escalation` 看當天的拒收／失敗計數，重送的那一檔改用原本的模型。只影響 `verified_research_batch`，其他任務仍是 Opus。依據是下面那次 50 檔試跑。用正式設定確認過：主模型 `claude-opus-5-5`、研究模型 `claude-haiku-5-5`，Haiku 健康檢查可用。**12-25 第一晚要看**：沿用檔數、升級檔數（日誌的 `Escalating`）、`llm_usage` 的花費。
 - **2026-12-24 Discord 依工作類別分頻道（使用者：「合併並做分流」；頻道 ID 使用者自己填進 `.env`）**：`discord_notify.category_notifier(settings, 類別)`＝私訊擁有者＋該類別的頻道；設定 `DISCORD_CHANNEL_INTRADAY`／`COLLECTION`／`ANALYSIS`／`SYSTEM`／`DEV`，留空＝只私訊。對應：模擬盤交易事件 → INTRADAY（與既有的 `DISCORD_TRADE_CHANNEL_IDS` 並用）；每日研究摘要 → ANALYSIS；系統異常、看門狗 → SYSTEM；資料收集結果（新訊息 `research_notify.collection_text`，摘要送出時一起送、只送頻道）→ COLLECTION；`python -m bot.discord_notify --test "…" --category dev` → DEV。
   - 決策：盯盤提醒（券商實際庫存）不屬於任何類別，仍然只私訊。為什麼：12-23 使用者說「庫存都發我」，頻道裡有其他人。每日研究摘要與系統異常原本也只私訊，現在是使用者建了頻道、自己填 ID 才會加送。
