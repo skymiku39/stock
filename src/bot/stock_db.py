@@ -1224,6 +1224,40 @@ _INTERNAL_SCHEMA: Dict[str, str] = {
             PRIMARY KEY (ticker, announced_at, subject_key)
         )
     """,
+    # #140 加權指數日資料：每個交易日一列。
+    "taiex_daily": """
+        CREATE TABLE IF NOT EXISTS taiex_daily (
+            trade_date       TEXT PRIMARY KEY,
+            open             REAL NOT NULL,
+            high             REAL NOT NULL,
+            low              REAL NOT NULL,
+            close            REAL NOT NULL,
+            source           TEXT NOT NULL DEFAULT '',
+            source_url       TEXT NOT NULL DEFAULT '',
+            retrieved_at     TEXT NOT NULL DEFAULT '',
+            quality_status   TEXT NOT NULL DEFAULT 'unknown',
+            source_record_id TEXT NOT NULL DEFAULT ''
+        )
+    """,
+    # #140 可現股當沖名單：不在名單上＝不可當沖；eligible=0 是當天臨時變更交易而暫停當沖的證券。
+    # sell_first_suspended=1 是暫停先賣後買，仍可先買後賣。
+    "day_trade_list": """
+        CREATE TABLE IF NOT EXISTS day_trade_list (
+            trade_date           TEXT NOT NULL,
+            market               TEXT NOT NULL,
+            symbol               TEXT NOT NULL,
+            name                 TEXT NOT NULL DEFAULT '',
+            eligible             INTEGER NOT NULL,
+            sell_first_suspended INTEGER NOT NULL DEFAULT 0,
+            note                 TEXT NOT NULL DEFAULT '',
+            source               TEXT NOT NULL DEFAULT '',
+            source_url           TEXT NOT NULL DEFAULT '',
+            retrieved_at         TEXT NOT NULL DEFAULT '',
+            quality_status       TEXT NOT NULL DEFAULT 'unknown',
+            source_record_id     TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (market, trade_date, symbol)
+        )
+    """,
     # #70 盤中零股每日行情：單位是股與元；不含盤後零股。
     "odd_lot_daily": """
         CREATE TABLE IF NOT EXISTS odd_lot_daily (

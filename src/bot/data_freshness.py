@@ -593,6 +593,32 @@ def _material_news(root: Path, now: dt.datetime, settings: Any = None) -> List[D
     return [check]
 
 
+def _market_reference(root: Path, now: dt.datetime, settings: Any = None) -> List[Dict[str, Any]]:
+    """加權指數日資料與可現股當沖名單（#140，bot.market_reference）：各自最新一天落後幾個工作日。沒有啟用就不列。"""
+    if not getattr(settings, "scheduler_market_reference_enabled", True):
+        return []
+    names = {"taiex_daily": "加權指數日資料", "twse": "可現股當沖名單（上市）", "tpex": "可現股當沖名單（上櫃）"}
+    path = root / "data/stock.db"
+    if not path.exists():
+        return [_check(name, INFO, "找不到 data/stock.db") for name in names.values()]
+    latest: Dict[str, str] = {}
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        latest["taiex_daily"] = con.execute("SELECT MAX(trade_date) FROM taiex_daily").fetchone()[0] or ""
+        for market in ("twse", "tpex"):
+            latest[market] = con.execute("SELECT MAX(trade_date) FROM day_trade_list WHERE market = ?",
+                                         (market,)).fetchone()[0] or ""
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        con.close()
+    # 排程 18:00 起才收，19 點前不要求有當天的資料
+    expected = expected_market_date(now, 19)
+    return [_dated(latest[key], expected, name, 2, 4) if latest.get(key)
+            else _check(name, WARN, "還沒有資料（排程工作 market_reference 還沒跑過，或一直失敗）")
+            for key, name in names.items()]
+
+
 def _balance_sheet(root: Path, now: dt.datetime) -> Dict[str, Any]:
     """資產負債表與現金流量（#69）：最新已知的一季（法定期限隔天起）應該已經入庫。"""
     import sqlite3
@@ -676,6 +702,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _odd_lot(root, now),
         lambda: _quote_stream(root, now, settings),
         lambda: _material_news(root, now, settings),
+        lambda: _market_reference(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
         lambda: _disk(root),

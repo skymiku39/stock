@@ -402,6 +402,30 @@ otify.json`；不想送就加 `--no-notify`。兩者成功與失敗都會寫進 
 
 查詢函式 `material_news_since_prev_close(代號, 時間, root=...)` 回傳「當天或前一個交易日收盤後」有沒有重大訊息與清單，簽名與欄位在 `docs/data-sources.md` 的「重大訊息定時收集」。
 
+**加權指數日資料與可現股當沖名單**（#140，`bot.market_reference`；只收資料、不下單）由排程器的 `market_reference` 工作收集，
+平日 18:00–23:00 之間跑一次（`SCHEDULER_MARKET_REFERENCE_TIME`、`SCHEDULER_MARKET_REFERENCE_END_TIME`）：
+
+- 內容：本月的加權指數（上個月還沒收完整就一起收）寫進 `taiex_daily`；最近 7 天裡缺的上市、上櫃名單寫進 `day_trade_list`。
+  平常一天 3 次請求，請求之間停 3 秒；已收齊的日期不連線，重跑不會多出列。
+- 失敗：單一月份或單日單市場失敗不影響其他；有任何失敗時結束碼是 1，時段內每 5 分鐘重試。
+  今天有名單但加權指數還沒有今天的收盤，或加權指數有那一天、名單卻是空的，都算沒收齊。休市日兩邊都沒有資料，算正常。
+- 15:00 前手動執行時不收當天的指數；當天的名單照收，15:00 後再跑會重收一次。
+- 狀態在 `data\market_reference\status.json`：最近一次的結果、錯誤，以及整月收完的月份 `taiex_months_done`。
+- 新鮮度檢查的「加權指數日資料」「可現股當沖名單（上市／上櫃）」：落後 2 個工作日警告、4 個工作日算落後。
+- 停用：`SCHEDULER_MARKET_REFERENCE_ENABLED=false`。改完要重啟排程器。
+
+手動執行、回補（起訖可以寫 `YYYY-MM` 或 `YYYY-MM-DD`；指數一個月一次請求、名單一個交易日兩次）、查詢：
+
+```powershell
+.venv\Scripts\python.exe -m bot.market_reference --root C:\skymiku\stock
+.venv\Scripts\python.exe -m bot.market_reference --root C:\skymiku\stock --mode backfill --only taiex --start 2026-11 --end 2026-12
+.venv\Scripts\python.exe -m bot.market_reference --root C:\skymiku\stock --mode backfill --start 2026-12-01 --end 2026-12-23
+.venv\Scripts\python.exe -m bot.market_reference --root C:\skymiku\stock --query 2330 --date 2026-12-24
+```
+
+指數要從需要的第一天的前一個月開始補，否則第一個交易日沒有前一天可以算漲跌幅。
+查詢函式 `taiex_prev_close(日期)` 與 `day_trade_status(日期, 代號)` 的簽名與欄位在 `docs/data-sources.md` 的「加權指數與可現股當沖名單」。
+
 **資產負債表與現金流量**（#69）每日收集會自動收「最新已知的一季」（法定期限隔天起；資料庫已有就不連線）。
 來源是公開資訊觀測站的全市場彙總（資產負債表 `ajax_t163sb05`、現金流量表 `ajax_t163sb20`），存 `quarterly_balance`，
 不動 `quarterly_report`。金額單位仟元；現金流量是年初至當季累計；已有的列不覆寫。回補區間、看名單的涵蓋情形：

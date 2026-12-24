@@ -616,6 +616,19 @@ class Scheduler:
                 market_hours_only=False,
                 extra_args=["--root", str(self.project_root)],
             ))
+        if getattr(s, "scheduler_market_reference_enabled", False):
+            # 加權指數日資料與可現股當沖名單（#140，只收資料）：收盤後一次。
+            jobs.append(Job(
+                name="market_reference",
+                console_script="",
+                module="bot.market_reference",
+                interval_min=1440,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root), "--mode", "daily"],
+                run_once_per_day=True,
+                window_start=s.scheduler_market_reference_time,
+                window_end=s.scheduler_market_reference_end_time,
+            ))
         return jobs
 
     # ------------------------------------------------------------------

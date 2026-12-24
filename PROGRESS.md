@@ -64,6 +64,17 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
 - 2026-12-15 以前的完成紀錄與過程紀錄已搬到 `docs/archive/progress-2026-11-06_2026-12-15.md`（內容沒有改寫）；要查舊決策的原因與數字時再讀。
 
 ## 進行中 / 下一步
+- **2026-12-24 當沖模擬盤（#105）上線前準備（分支 `claude/project-thread-seb9rl`，沒開 PR）**：使用者說模擬盤與系統改善「兩個都要」；這裡只做模擬盤，系統改善在另一個對話。
+  - #140 的 `feat/140-taiex-daytrade-list` 已併進這個分支，5 個檔案的衝突都是兩邊各加一段、兩邊都保留。正式庫沒有寫入。
+  - 獨立稽核 `claude/feat-105-daytrade-paper-8dd82c`（Fable 做，主對話重跑重現腳本確認前四項）：訊號、停損、13:15 出場、跌停留倉與重算器一致。發現（**都還沒改程式**）：
+    - 某天沒結算時隔天照跑、不警告；事後補跑，那天的損益與留倉進不了 `state.json`。
+    - R1／R2 在第一次訊號因滿倉被拒後會收同一檔的第二次訊號，與 `docs/daytrade-paper.md` 解讀 8 相反。
+    - 留倉中的股票隔天再觸發會再買一次，同一檔佔兩個名額；文件沒寫。
+    - 留倉部位不處理除權息，成本不沖減，留倉帳偏悲觀。
+    - 規則寫「12:30 之後不進場」，程式容許 12:30 前成立的訊號在 13:15 前成交（解讀 3）。
+    - 留倉交易的 `net` 是空值、不在 60 筆平倉內；只看已實現會漏掉跌停鎖死的虧損，期望值與回撤都偏樂觀。
+  - 待使用者決定（第一筆紀錄前）：第二次訊號、12:30 後成交、留倉股再進場、評估時留倉怎麼計。
+  - 還沒做：#105 合併（等 12-24 的 181 檔串流結果）、`daytrade_paper/context.py` 改讀 #140 的兩份資料。
 - **2026-12-24 研究預設模型改成 Haiku 5.5，驗證不過或失敗才升級到 `CLAUDE_API_MODEL`（使用者決定「改成 Haiku」）**：新設定 `RESEARCH_CLAUDE_MODEL`（預設 `claude-haiku-5-5`，空白＝不分級）。`verified_research_batch.research_client` 用 `settings.model_copy` 另建一個用戶端；`needs_escalation` 看當天的拒收／失敗計數，重送的那一檔改用原本的模型。只影響 `verified_research_batch`，其他任務仍是 Opus。依據是下面那次 50 檔試跑。用正式設定確認過：主模型 `claude-opus-5-5`、研究模型 `claude-haiku-5-5`，Haiku 健康檢查可用。**12-25 第一晚要看**：沿用檔數、升級檔數（日誌的 `Escalating`）、`llm_usage` 的花費。
 - **2026-12-24 Discord 依工作類別分頻道（使用者：「合併並做分流」；頻道 ID 使用者自己填進 `.env`）**：`discord_notify.category_notifier(settings, 類別)`＝私訊擁有者＋該類別的頻道；設定 `DISCORD_CHANNEL_INTRADAY`／`COLLECTION`／`ANALYSIS`／`SYSTEM`／`DEV`，留空＝只私訊。對應：模擬盤交易事件 → INTRADAY（與既有的 `DISCORD_TRADE_CHANNEL_IDS` 並用）；每日研究摘要 → ANALYSIS；系統異常、看門狗 → SYSTEM；資料收集結果（新訊息 `research_notify.collection_text`，摘要送出時一起送、只送頻道）→ COLLECTION；`python -m bot.discord_notify --test "…" --category dev` → DEV。
   - 決策：盯盤提醒（券商實際庫存）不屬於任何類別，仍然只私訊。為什麼：12-23 使用者說「庫存都發我」，頻道裡有其他人。每日研究摘要與系統異常原本也只私訊，現在是使用者建了頻道、自己填 ID 才會加送。

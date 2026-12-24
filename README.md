@@ -835,6 +835,7 @@ uv run stock-scheduler --dry-run  # 只印排程計畫，不實際執行
 - **smile_watch** 任務：實際持股盯盤，只提醒 (平日 09:00～13:30；預設啟用，有 `config/smile_watch.json` 才排)。
 - **smile_mood_log** 任務：記錄微笑情緒分數 (平日 09:30～10:00 一次；預設啟用)。
 - **smile_mood_log_update** 任務：同上的第二次紀錄 (平日 13:00～13:25 一次；預設啟用)。
+- **market_reference** 任務：收集加權指數日資料與可現股當沖名單 (平日 18:00～23:00 一次；預設啟用)。
 - **quote_stream** 任務：永豐串流行情與 tick 存檔 (平日 08:30～13:30 之間啟動、跑到 13:35；預設啟用，有 `config/quote_stream.json` 才排)。
 - macro、fundamentals、watch_snapshot 與舊 research 設定受交易時段限制 (平日 08:30～14:30；前兩者與舊 research 可用 `SCHEDULER_MARKET_HOURS_ONLY=false` 解除)。
 - 各任務間隔、是否只在交易時段執行，皆由 `.env` 的 `SCHEDULER_*` 控制 (見 `.env.example`)。

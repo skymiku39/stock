@@ -573,6 +573,11 @@ class Settings(BaseSettings):
     # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
     # 刪除既有檔案要使用者自己開。
     log_retention_days: int = 0
+    # 加權指數日資料與可現股當沖名單（#140，bot.market_reference；只收資料、不下單）：平日收盤後跑一次。
+    # 沒收齊時結束碼是 1，時段內每 5 分鐘重試；錯過的日子由下一次執行往回補 7 天。
+    scheduler_market_reference_enabled: bool = True
+    scheduler_market_reference_time: datetime.time = datetime.time(18, 0)
+    scheduler_market_reference_end_time: datetime.time = datetime.time(23, 0)
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:
