@@ -479,6 +479,24 @@ class AskEngine:
             return plan, info, f"LLM planner 沒有回傳合法 JSON{cause}，已使用 deterministic fallback"
         return normalize_planner_payload(payload, fallback=plan), info, ""
 
+    @staticmethod
+    def _local_data_suffices(plan: QueryPlan, items: List[Dict[str, Any]]) -> bool:
+        """正式資料表的內容是不是已經足夠回答：每一項需要的資料、指定的期間都有，而且夠新。
+
+        夠的話就不必再搜尋證據索引。索引有幾十萬筆，搜尋是逐筆比對文字，一個搜尋詞就要幾十秒；
+        而正式資料表的那幾筆本來就優先採用，搜尋結果只會排在後面當補充。
+        """
+        from bot.query_scope import matches_query_scope, missing_requested_periods
+        needs = [r for r in plan.resource_needs if r not in {"memory", "ticker_snapshot"}]
+        if not plan.ticker or not needs or plan.planner_required or wants_conversation_context(plan):
+            return False
+        policy = getattr(plan, "temporal_policy", "warn_mixed")
+        usable = [item for item in items if item.get("quality_status") in {"ok", "partial"}
+                  and _evidence_matches_ticker(item, plan.ticker) and matches_query_scope(item, plan.query)
+                  and is_evidence_fresh(item, plan.freshness) and is_evidence_temporally_acceptable(item, policy)]
+        return (all(any(_evidence_matches_resource(item, need) for item in usable) for need in needs)
+                and not missing_requested_periods(usable, plan.query))
+
     def _collect_evidence(self, plan: QueryPlan) -> EvidencePack:
         items: List[Dict[str, Any]] = []
         seen: set[str] = set()
@@ -508,15 +526,16 @@ class AskEngine:
                 "live": False,
             })
         outcomes.extend(local_outcomes)
-        search_terms = [plan.normalized_query, *plan.keywords]
+        search_terms = list(dict.fromkeys([plan.normalized_query, *plan.keywords]))   # 整句常常也在關鍵詞裡，不搜兩次
         search_failures: Dict[str, str] = {}
+        search_index = not self._local_data_suffices(plan, local_items)
         for term in search_terms:
             if not str(term).strip():
                 continue
             try:
                 evidence_rows = self.db.search_evidence(
                     str(term), limit=plan.max_sources,
-                )
+                ) if search_index else []
             except Exception as exc:
                 log.warning("evidence 搜尋失敗：%r", term, exc_info=True)
                 search_failures.setdefault("evidence_search", f"{type(exc).__name__}: {exc}")

@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import pytest
 
 from bot.ask import AskEngine
 from bot.query_plan import plan_query
+from bot.utils import now_tw
 
 
 @pytest.fixture
@@ -95,3 +98,45 @@ def test_follow_up_with_unknown_trace_exits_2_without_traceback(tmp_path: Path, 
     captured = capsys.readouterr()
     assert "找不到 ask trace" in captured.err
     assert "Traceback" not in captured.err
+
+def test_the_evidence_index_is_not_searched_when_the_tables_already_answer(engine: AskEngine) -> None:
+    """索引有幾十萬筆、逐筆比對要好幾分鐘；正式資料表已經有需要的資料時不必搜尋。"""
+    today = now_tw()
+    month = (today.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+    with engine.db.transaction() as c:
+        c.execute("INSERT INTO monthly_revenue (symbol, year_month, revenue, yoy_pct, quality_status, source_date, "
+                  "retrieved_at) VALUES ('2330', ?, 561906541, 63.53, 'ok', ?, ?)",
+                  (month, today.date().isoformat(), today.isoformat()))
+
+    def searched(question: str) -> int:
+        with patch.object(engine.db, "search_evidence", return_value=[]) as search:
+            pack = engine._collect_evidence(plan_query(question))
+        assert any("561906541" in str(item.get("excerpt")) for item in pack.items)
+        return search.call_count
+    assert searched("2330 月營收") == 0
+    assert searched("2330 月營收與籌碼") > 0          # 籌碼沒有：照樣搜尋
+    assert searched("2330 月營收與最新公告") > 0
+
+
+def test_questions_read_past_runs_only_for_chips_and_stop_at_the_newest(tmp_path: Path) -> None:
+    """過去的執行紀錄有上千份，每問一題就全部重讀要十幾秒；問答只用得到最近一次的籌碼。"""
+    from bot import ticker_view
+    for day in ("20261222", "20261223", "20261224"):
+        folder = tmp_path / "data" / "pipeline_runs" / day
+        folder.mkdir(parents=True)
+        (folder / "run.json").write_text(json.dumps({"run_id": day, "chip_summaries": [
+            {"ticker": "2330", "days": 5, "foreign_net": int(day)}]}), encoding="utf-8")
+    offline = dict(auto_fill_missing=False, auto_llm=False, macro_cache_only=True, allow_live_sources=False)
+    with patch.object(ticker_view, "_load_run", side_effect=ticker_view._load_run) as load:
+        reads, chips = {}, {}
+        for how in ("all", "latest", "none"):
+            before = load.call_count
+            snap = ticker_view.build_snapshot("2330", tmp_path, past_runs=how, **offline)
+            reads[how], chips[how] = load.call_count - before, (snap.chip_summary or {}).get("foreign_net")
+    assert reads == {"all": 3, "latest": 1, "none": 0}
+    assert chips["latest"] == chips["all"] == 20261224 and chips["none"] is None
+    with patch("bot.ticker_view.build_snapshot", return_value=None) as build:
+        from bot.ask_adapters import collect_snapshot_resource_evidence
+        for needs, how in ((["fundamental"], "none"), (["chips"], "latest")):
+            collect_snapshot_resource_evidence("2330", root=tmp_path, resource_needs=needs)
+            assert build.call_args.kwargs["past_runs"] == how

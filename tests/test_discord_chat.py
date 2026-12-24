@@ -4,6 +4,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -171,6 +173,19 @@ def test_a_refused_answer_explains_itself_without_internal_words(desk, monkeypat
         citations=[], **extra))
     text = run(desk, "問 台積電最近月營收成長多少").text
     assert expected in text and not any(word in text for word in ("evidence", "claim", "fundamental", "Timeout"))
+
+
+def test_an_unanswered_question_about_announcements_lists_the_local_ones(desk, monkeypatch):
+    def refused(ticker):
+        monkeypatch.setattr(Engine, "ask", lambda self, q, **_: SimpleNamespace(
+            answer="目前無法確定。", status="insufficient_evidence", plan=SimpleNamespace(ticker=ticker), citations=[],
+            verification=SimpleNamespace(errors=["尚未取得必要資源: news, mops"]), pending_resources=["news", "mops"]))
+    refused("2330")
+    text = run(desk, "問 台積電最新公告有哪些重點").text
+    assert "本機收到的 2330 最近公告：\n・12-24 13:47 召開 法說會" in text
+    assert "最近公告" not in run(desk, "問 台積電的籌碼狀況如何呢").text
+    refused("1101")
+    assert "最近公告" not in run(desk, "問 台泥最新公告有哪些重點").text
 
 
 def test_status_uses_readable_names_and_says_when_research_is_paused(desk):
@@ -668,6 +683,40 @@ def test_a_usage_file_that_cannot_be_written_only_blocks_when_there_is_a_cap(des
     desk.settings.discord_ask_daily_limit = limit
     assert ("月營收成長" in run(desk, "問 台積電最近月營收成長多少").text) is answered
     assert Engine.calls == int(answered)
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("月營收 561906541 新台幣千元，營收年增率 63.528513%，月增率 -4.256976%",
+     "月營收 5,619.07 億元，營收年增率 63.53%，月增率 -4.26%"),
+    ("營收 85000 千元", "營收 8,500 萬元"), ("淨損 -300000000 元", "淨損 -3 億元"),
+    ("2330 收 2120 元，EPS 78.75 元，2026-11 年增 5.1%", "2330 收 2120 元，EPS 78.75 元，2026-11 年增 5.1%")])
+def test_answers_show_amounts_people_can_read(raw, shown):
+    assert chat.readable_numbers(raw) == shown
+
+
+def test_the_answer_keeps_the_unit_the_question_asked_for(desk):
+    Engine.answer = "月營收 561906541 新台幣千元"
+    assert "5,619.07 億元" in run(desk, "問 台積電最近月營收是多少").text
+    assert "561906541 新台幣千元" in run(desk, "問 台積電最近月營收是多少千元").text
+
+
+def test_typing_keeps_showing_until_the_answer_is_ready(dispatcher, monkeypatch):
+    monkeypatch.setattr(chat, "TYPING_SECONDS", 0.01)
+    rest, before = dispatcher.rest, threading.active_count()
+
+    def typed():
+        return [c for c in rest.calls if c[1].endswith("/typing")]
+    with dispatcher._typing("c"):
+        deadline = time.monotonic() + 5
+        while len(typed()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert len(typed()) >= 3
+    deadline = time.monotonic() + 5
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    count = len(typed())
+    time.sleep(0.05)
+    assert len(typed()) == count
 
 
 def test_a_question_that_crashed_is_still_remembered(desk, monkeypatch):

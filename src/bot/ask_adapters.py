@@ -352,6 +352,7 @@ def collect_snapshot_resource_evidence(
                     refresh_macro=False,
                     macro_cache_only=True,
                     allow_live_sources=False,
+                    past_runs="latest" if "chips" in needs else "none",   # 問答只用到其中的籌碼
                 )
             except Exception:
                 log.exception("[%s] build_snapshot 失敗", ticker)
