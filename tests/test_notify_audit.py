@@ -1,5 +1,6 @@
 """通知完整性：漏跑、漏發的檢查，待補送匣，每日工作總表。"""
 import datetime as dt
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -98,7 +99,10 @@ def test_failed_paused_unloaded_and_weekend_jobs_are_not_missing(healthy):
         s["jobs"]["overnight_brief"].update(state="running")))
     assert audit.missing_jobs(healthy, cfg(), at("23:50")) == {}
     # 排程器已經用目前的程式啟動過：從來沒跑過的新工作就是漏跑
-    patch(healthy, "data/scheduler_status.json", lambda s: s.update(runtime={"loaded": {"src/bot/x.py": ""}}))
+    (healthy / "x.py").write_text("")
+    empty = hashlib.sha256(b"").hexdigest()
+    patch(healthy, "data/scheduler_status.json",
+          lambda s: s.update(runtime={"files": {"x.py": empty}, "loaded": {"x.py": empty}}))
     assert set(audit.missing_jobs(healthy, cfg(), at("23:50"))) == {"market_reference"}
     assert not [k for k in audit.missing_jobs(healthy, cfg(), at("23:50", "2026-12-26")) if "mood" in k]
 
