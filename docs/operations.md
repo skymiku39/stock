@@ -1042,6 +1042,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 檢查時本機資料庫讀不到（被別的工作鎖住）：那一檔這一輪不送模型、不計入每日失敗上限，結果是 `failed`、`local_busy: true`，下一輪再檢查。
 - 已知限制：櫃買估值列裡的每股股利（`DividendPerShare`）跟著估值列一起不比對，股利改變要靠股利表那一列反映；每月營收更正重抓那天國內標的仍會重送一次；當天所有標的都沿用、沒有任何一檔要送時，不會去收尾前一天還沒結束的 Message Batch（要有至少一檔要送才會執行那段）。
 
+**研究專用模型與自動升級（`RESEARCH_CLAUDE_MODEL`，預設 `claude-haiku-5-5`；空白＝不分級）**：`verified_research_batch`（每日研究、`auto_research`、手動執行都算）第一次送出用這個模型；同一檔當天被驗證拒收過、或失敗過（拒答、截斷、執行例外）之後的重送改用 `CLAUDE_API_MODEL`。只在 `LLM_PROVIDER=claude` 時有效；簡報、問答、隔夜重點等其他任務不受影響，仍用 `CLAUDE_API_MODEL`。
+- 原因：這個工作是照抄來源數字加寫摘要，寫完由程式逐字驗證。2026-12-24 抽 50 檔試跑，Haiku 5.5 全數通過驗證，摘要裡的數字對得回來源的比例（99.4%）和 Opus（98.7%）相當，價格是四十分之一。
+- 升級看的是當天的拒收／失敗計數檔（`rejected-counts.json`），所以隔天又從便宜的模型開始。日誌會印 `Escalating N previously rejected or failed tickers to <模型>`。
+- 實際用的模型記在各筆呼叫紀錄的 `model`；兩個模型的熔斷狀態共用 `data/llm_availability.json` 一筆（設定鍵含模型名稱），其中一個被限流或餘額不足時，同一輪另一個也不再試。
+- 開了 Message Batches 時，批次用研究專用模型；升級的重送一律同步。
+- 要回到全部用 Opus：`.env` 設 `RESEARCH_CLAUDE_MODEL=`（空白）。
+- 已知限制：驗證只檢查結構與 observations 是否逐字對得上來源，不檢查摘要文字的品質；Haiku 的摘要比較長、照欄位逐項寫。
+
 **每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
 - 只有每日研究（`python -m bot.daily_research`，每日全追蹤模式下排程的 `research` 工作就是它；會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
 - 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
