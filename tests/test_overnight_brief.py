@@ -813,3 +813,10 @@ def test_quotes_from_an_older_session_are_not_mixed_into_the_brief(tmp_path):
     assert "^GSPC" not in [r["symbol"] for r in market["indices"]]
     assert snap.indices["^GSPC"].name in market["missing"]
     assert market["indices"] and market["stocks"]
+
+
+def test_candidate_times_from_every_source_are_shown_in_taipei_time():
+    ts = dt.datetime(2026, 12, 23, 18, 5, 21, tzinfo=dt.timezone.utc)
+    from bot.overnight_brief import build_candidates
+    [candidate] = build_candidates([(ts, {"title": "Tesla delivers", "url": "u", "published_at": "2026-12-23T18:05:21Z"})])
+    assert candidate["published_at"] == "2026-12-24T02:05:21+08:00"

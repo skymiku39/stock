@@ -567,12 +567,20 @@ def _build_futures_basis(
     front: Dict[str, Any],
     spot_price: float,
     *,
+    spot_date: Optional[str] = None,
     source_document_id: str = "",
     quality_status: str = "ok",
     cached: bool = False,
     note: str = "",
 ) -> Optional[FuturesBasis]:
     month = str(front.get("ContractMonth(Week)") or front.get("ContractMonth") or "").strip()
+    # 期貨與現貨不是同一天時不算價差：2026-12-24 用 12-22 的加權指數減 12-23 的期貨，
+    # 把約 +120 點的正價差算成 -1,276 點。spot_date 為 None 代表呼叫端已核對過日期。
+    futures_date = str(front.get("Date") or "")
+    if spot_date is not None and spot_date.replace("-", "") != futures_date.replace("/", "").replace("-", ""):
+        note = "；".join(filter(None, (
+            note, f"加權指數日期 {spot_date or '不明'} 與期貨 {futures_date or '不明'} 不同，不計算價差")))
+        spot_price = 0.0
     futures_price = _to_float_loose(front.get("Last"))
     if futures_price <= 0:
         futures_price = _to_float_loose(front.get("SettlementPrice"))
@@ -637,6 +645,7 @@ def _materialize_taifex_basis_research(
 def _load_cached_tx_futures_basis(
     spot_price: float,
     *,
+    spot_date: Optional[str] = None,
     root: Optional[Path],
     logger: logging.Logger,
 ) -> Optional[FuturesBasis]:
@@ -665,6 +674,7 @@ def _load_cached_tx_futures_basis(
                 fb = _build_futures_basis(
                     front,
                     spot_price,
+                    spot_date=spot_date,
                     source_document_id=source.document_id,
                     quality_status="partial",
                     cached=True,
@@ -681,6 +691,7 @@ def _load_cached_tx_futures_basis(
 def fetch_tx_futures_basis(
     spot_price: float,
     *,
+    spot_date: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
     root: Optional[Path] = None,
 ) -> Optional[FuturesBasis]:
@@ -702,13 +713,13 @@ def fetch_tx_futures_basis(
         )
         if resp.status_code != 200:
             log.warning("TAIFEX 期貨行情 HTTP %d", resp.status_code)
-            return _load_cached_tx_futures_basis(spot_price, root=root, logger=log)
+            return _load_cached_tx_futures_basis(spot_price, spot_date=spot_date, root=root, logger=log)
         rows = _taifex_rows(resp)
     except Exception:
         log.exception("TAIFEX 期貨行情抓取失敗")
-        return _load_cached_tx_futures_basis(spot_price, root=root, logger=log)
+        return _load_cached_tx_futures_basis(spot_price, spot_date=spot_date, root=root, logger=log)
     if not isinstance(rows, list):
-        return _load_cached_tx_futures_basis(spot_price, root=root, logger=log)
+        return _load_cached_tx_futures_basis(spot_price, spot_date=spot_date, root=root, logger=log)
 
     # 只取大台指 TX 的「月合約」(ContractMonth(Week) 為 6 位數，排除週合約 W)
     tx_rows: List[Dict[str, Any]] = []
@@ -723,15 +734,14 @@ def fetch_tx_futures_basis(
         if len(cm) == 6 and cm.isdigit():
             tx_rows.append(r)
     if not tx_rows:
-        return _load_cached_tx_futures_basis(spot_price, root=root, logger=log)
+        return _load_cached_tx_futures_basis(spot_price, spot_date=spot_date, root=root, logger=log)
 
     # 近月 = 最小 (最近) 的合約月
     tx_rows.sort(key=lambda r: str(r.get("ContractMonth(Week)") or ""))
     front = tx_rows[0]
-    fb = _build_futures_basis(front, spot_price)
+    fb = _build_futures_basis(front, spot_price, spot_date=spot_date)
     if fb is None:
-        return _load_cached_tx_futures_basis(spot_price, root=root, logger=log)
-    fut_price = fb.futures_price
+        return _load_cached_tx_futures_basis(spot_price, spot_date=spot_date, root=root, logger=log)
 
     if root is not None:
         try:
@@ -757,17 +767,6 @@ def fetch_tx_futures_basis(
                 fb.source_document_id = document.document_id
         except Exception:
             log.exception("TAIFEX 原始回應 provenance 保存失敗")
-    if spot_price and spot_price > 0:
-        fb.basis = round(fut_price - spot_price, 2)
-        fb.basis_pct = round(fb.basis / spot_price * 100.0, 3)
-        if fb.basis > 1:
-            fb.state = "正價差"
-        elif fb.basis < -1:
-            fb.state = "逆價差"
-        else:
-            fb.state = "平水"
-    else:
-        fb.state = "unknown"
     _materialize_taifex_basis_research(fb, root=root, logger=log)
     return fb
 
@@ -1045,6 +1044,10 @@ def fetch_macro_snapshot(
             notes.append(
                 f"ADR {adr_sym} 台股現貨來源 {tw_source} 未提供可確認的觀測日"
             )
+        if not tw_source_date or adr_source_date != tw_source_date:
+            # 兩邊不是同一個交易日（或日期不明），差距會混進另一天的漲跌
+            notes.append(f"ADR {adr_sym} 與台股現貨不是同一天的收盤，不計算溢價")
+            continue
         snap.adr_premiums.append(AdrPremium(
             tw_ticker=sq.parent_tw_ticker,
             tw_name=_tw_name_for(sq.parent_tw_ticker, adr_sym),
@@ -1066,7 +1069,7 @@ def fetch_macro_snapshot(
     try:
         twii = snap.indices.get("^TWII")
         spot = twii.price if twii else 0.0
-        fb = fetch_tx_futures_basis(spot, logger=log, root=root)
+        fb = fetch_tx_futures_basis(spot, spot_date=twii.source_date if twii else "", logger=log, root=root)
         if fb is not None:
             snap.futures_basis = fb
             if fb.cached:

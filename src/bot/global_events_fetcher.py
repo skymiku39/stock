@@ -571,17 +571,18 @@ def fetch_news_keyword_events(
 
 
 def _news_published_date(published_at: str, cutoff: dt.datetime) -> Optional[dt.date]:
+    """新聞發布日（中原標準時間）；來源沒給或讀不懂時回 None，不拿抓取日代替。"""
     if not published_at:
-        return now_tw().date()
+        return None
     try:
         pub = dt.datetime.fromisoformat(published_at.replace("Z", "+00:00"))
         if pub.tzinfo is None:
             pub = pub.replace(tzinfo=now_tw().tzinfo)
         if pub < cutoff:
             return None
-        return pub.date()
+        return pub.astimezone(now_tw().tzinfo).date()
     except Exception:
-        return now_tw().date()
+        return None
 
 
 def _organizer_from_text(text: str) -> str:

@@ -234,7 +234,8 @@ def build_candidates(items: list) -> list:
         score = 2 * n_sources + (2 if tickers else 0) + (1 if topics else 0)
         out.append((score, ts0, {
             "title": rep.get("title", ""), "url": rep.get("url", ""), "feed": rep.get("feed", ""),
-            "published_at": rep.get("published_at") or rep.get("first_seen_at", ""),
+            # 各來源的時區不同（API 新聞是 UTC），統一成中原標準時間
+            "published_at": ts0.astimezone(now_tw().tzinfo).isoformat(timespec="seconds"),
             "desc": rep.get("desc", ""), "feeds": feeds, "source_count": n_sources,
             "related_tickers": tickers, "us_tickers": us_tickers, "topics": topics,
             "score": score,

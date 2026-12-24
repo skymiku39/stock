@@ -25,6 +25,7 @@ from typing import Iterable, List, Optional, Sequence
 import requests
 
 from bot.backtest_universe import fetch_json, load_universe
+from bot.utils import now_tw
 
 TWSE_URL = (
     "https://www.twse.com.tw/exchangeReport/TWT49U"
@@ -148,7 +149,7 @@ def fetch_range(
     """一次查一段區間（上市、上櫃各一次請求）；有 registry 時把兩份原始回應登錄為來源文件。"""
     import json
 
-    stamp = now or dt.datetime.now().isoformat(timespec="seconds")
+    stamp = now or now_tw().isoformat(timespec="seconds")
     as_of = f"{start.isoformat()}~{end.isoformat()}"
     rows: List[dict] = []
     for source, url, parser in (
@@ -174,7 +175,7 @@ def fetch_year(
     fetcher=fetch_json,
     now: Optional[str] = None,
 ) -> List[dict]:
-    stamp = now or dt.datetime.now().isoformat(timespec="seconds")
+    stamp = now or now_tw().isoformat(timespec="seconds")
     twse_url = TWSE_URL.format(start=f"{year}0101", end=f"{year}1231")
     tpex_url = TPEX_URL.format(start=f"{year}/01/01", end=f"{year}/12/31")
     rows = parse_twse(fetcher(twse_url, session=session), url=twse_url, retrieved_at=stamp)
@@ -283,7 +284,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="取得除權息資料並存入 ex_rights_events")
     parser.add_argument("--from-year", type=int, default=2020)
-    parser.add_argument("--to-year", type=int, default=dt.date.today().year)
+    parser.add_argument("--to-year", type=int, default=now_tw().date().year)
     parser.add_argument("--universe", default="config/backtest_universe.json",
                         help="只保存這份清單內的標的；空字串表示全部")
     parser.add_argument("--symbols-file", type=Path,

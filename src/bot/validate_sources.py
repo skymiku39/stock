@@ -400,7 +400,7 @@ def check_etf_urls(root: Path) -> List[CheckResult]:
 def check_mops_conference(root: Optional[Path] = None) -> CheckResult:
     from bot.mops_scraper import fetch_conference_schedule
     r = CheckResult(name="MOPS/法說會行事曆 (mopsov ajax_t100sb02_1)", layer="parse")
-    today = dt.date.today()
+    today = now_tw().date()
     roc = today.year - 1911
     try:
         # 試本月與上月，至少一個月份 > 0
@@ -461,7 +461,7 @@ def check_mops_material(root: Optional[Path] = None) -> CheckResult:
                     "mops_material_openapi",
                     resp.content,
                     source_url=URL_MATERIAL_OPENAPI,
-                    source_ref=dt.date.today().isoformat(),
+                    source_ref=now_tw().date().isoformat(),
                     title="MOPS 重大訊息 OpenAPI",
                     kind="http_response",
                     suffix="json",
@@ -797,10 +797,10 @@ def check_futures_basis(root: Path) -> CheckResult:
         try:
             snap = fetch_macro_snapshot(root=root)
             twii = snap.indices.get("^TWII")
-            spot = twii.price if twii else 0.0
+            spot, spot_date = (twii.price, twii.source_date) if twii else (0.0, "")
         except Exception:  # noqa: BLE001
-            spot = 0.0
-        fb = fetch_tx_futures_basis(spot, root=root)
+            spot, spot_date = 0.0, ""
+        fb = fetch_tx_futures_basis(spot, spot_date=spot_date, root=root)
         if fb is None:
             r.error = "TAIFEX 期貨行情抓取失敗"
             return r
@@ -1260,7 +1260,7 @@ def summarize(results: List[CheckResult]) -> Dict[str, Any]:
     fail = sum(1 for r in results if not r.ok and not r.note)
     warn = sum(1 for r in results if not r.ok and r.note)
     return {
-        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "generated_at": now_tw().isoformat(timespec="seconds"),
         "total": len(results),
         "ok": ok,
         "warn": warn,

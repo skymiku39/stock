@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from bot.rss_archive import archive_path
+from bot.utils import now_tw
 from bot.web_search import OFFICIAL_STANCE
 
 # 市場悲觀詞（避免單獨的「跌」「虧」這類太泛的詞）
@@ -170,7 +171,7 @@ class MarketMood:
 def evaluate_mood(*, news: Optional[dict], news_age_minutes: Optional[float],
                   market_change_pct: Optional[float], settings) -> MarketMood:
     mood = MarketMood(market_change_pct=market_change_pct,
-                      computed_at=dt.datetime.now().isoformat(timespec="seconds"))
+                      computed_at=now_tw().isoformat(timespec="seconds"))
     fresh = (news is not None and news_age_minutes is not None
              and news_age_minutes <= settings.smile_news_max_age_minutes)
     if fresh:
