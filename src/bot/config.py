@@ -424,7 +424,8 @@ class Settings(BaseSettings):
     llm_daily_cost_alert_usd: Optional[float] = Field(default=None, ge=0)
 
     @field_validator("llm_price_input_per_mtok", "llm_price_output_per_mtok",
-                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok", mode="before")
+                     "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok",
+                     "llm_daily_cost_alert_usd", mode="before")
     @classmethod
     def _blank_price_is_unset(cls, v: object) -> object:
         return None if isinstance(v, str) and not v.strip() else v
