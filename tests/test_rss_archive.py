@@ -154,3 +154,22 @@ def test_feed_with_illegal_control_character_is_repaired():
     assert [item["url"][-1] for item in items] == ["1", "2"]
     assert items[0]["desc"] == "先後主持行政、立法兩院 A&B"
     assert "tab 保留" in items[1]["title"]
+
+
+def test_years_and_common_english_words_are_not_tickers(tmp_path, monkeypatch):
+    from bot import company_info
+    from bot.news_fetcher import _extract_tickers
+    from bot.stock_db import StockDB, StockInfo
+    monkeypatch.setattr(company_info, "english_name_for", lambda symbol, root=None: {"8112": "Supreme"}.get(symbol, ""))
+    db = StockDB.open(root=tmp_path)
+    try:
+        db.upsert_stock_info(StockInfo("2027", "大成不銹鋼", short_name="大成鋼"))
+        db.upsert_stock_info(StockInfo("8112", "至上電子", short_name="至上"))
+    finally:
+        db.close()
+    tag = rss_archive.build_tagger(tmp_path, ["2027", "8112"])
+    assert tag("zh", "明年 (2027) 展望") == [] and tag("en", "Supreme Court ruling") == []
+    assert tag("zh", "(2027-TW) 法說") == ["2027"] and tag("zh", "大成鋼(2027)獲利") == ["2027"]
+    assert tag("en", "Supreme (8112) sales") == ["8112"]
+    assert _extract_tickers("明年 (2027) 展望") == []
+    assert _extract_tickers("大成鋼(2027-TW)、台積電(2330)") == ["2027", "2330"]

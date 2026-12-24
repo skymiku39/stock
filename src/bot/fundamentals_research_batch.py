@@ -138,6 +138,14 @@ def _latest_documents(db: StockDB, source_prefix: str, *, include_history: bool 
 
 
 def _raw_rows(root: Path, source: SourceDocumentRow) -> List[Dict[str, Any]]:
+    """原始檔的各列；季報會先校正錯位的欄名，並略過加減對不起來的列。"""
+    from bot.income_statement_check import SOURCE_PREFIX, checked_rows
+
+    rows = _archived_rows(root, source)
+    return checked_rows(rows, source.source) if source.source.startswith(SOURCE_PREFIX) else rows
+
+
+def _archived_rows(root: Path, source: SourceDocumentRow) -> List[Dict[str, Any]]:
     """Read and hash-check one exact raw archive document."""
     path = resolve_source_document_path(root, source)
     if not path.is_file():

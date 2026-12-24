@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from bot.backtest_universe import fetch_json, is_common_stock, parse_tpex_daily, parse_twse_daily
-from bot.price_crosscheck import CACHE_REL, load_market_quotes, parse_tpex_quotes, parse_twse_quotes
+from bot.price_crosscheck import (CACHE_REL, load_market_quotes, parse_tpex_quotes, parse_twse_quotes,
+                                  saved_on_its_own_day)
 from bot.runtime_state import atomic_json
 from bot.utils import now_tw
 
@@ -104,7 +105,9 @@ def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
     today = today or now_tw().date()
     cache = _cache_dir(root)
     non_trading = load_non_trading_days(root)
-    have = {d for d in cached_sessions(root) if d <= end}
+    # 收盤當天存的上市日報還沒含鉅額交易，隔天起算成還沒有，重抓一次
+    stale = {d for d in cached_sessions(root) if saved_on_its_own_day(cache / f"twse-{d.isoformat()}.json", d)}
+    have = {d for d in cached_sessions(root) if d <= end} - stale
     used = {"n": 0}
     seen: List[tuple] = []
 
@@ -126,7 +129,8 @@ def backfill(root: Path, end: dt.date, sessions: int = DEFAULT_SESSIONS, *,
         if day.weekday() >= 5 or day in non_trading or day in have:
             day -= dt.timedelta(days=1)
             continue
-        need = sum(not (cache / f"{m}-{day.isoformat()}.json").exists() for m, _, _ in _MARKETS)
+        need = sum(not (cache / f"{m}-{day.isoformat()}.json").exists() or (m == "twse" and day in stale)
+                   for m, _, _ in _MARKETS)
         if used["n"] + need > max_requests:
             status = "max_requests"
             break

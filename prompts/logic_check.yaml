@@ -1,5 +1,5 @@
 id: logic_check
-version: "1.1"
+version: "1.2"
 description: 對比法說語意 (言) 與籌碼面動向 (行)，判斷管理階層是否言行一致
 model_hint: gemini-2.5-flash
 max_output_tokens: 512
@@ -34,7 +34,7 @@ inputs:
     desc: 借券賣出餘額變動 (%)
   - name: block
     required: true
-    desc: 鉅額交易淨額 (張)
+    desc: 鉅額交易成交量 (張)，無買賣方向
 output_format: json
 template: |
   你是一位專注於市場微結構的避險基金分析師。請依據以下兩段資料，
@@ -54,7 +54,7 @@ template: |
   自營商淨買超 (張): {dealer}
   融資餘額變動 (%): {margin}
   借券賣出餘額變動 (%): {short_borrow}
-  鉅額交易淨額 (張): {block}
+  鉅額交易成交量 (張，來源沒有買賣方向，不可當成買超或賣超): {block}
 
   判定原則：
   - 法說正向但外資/借券暗中放空 → suspicious_distribution

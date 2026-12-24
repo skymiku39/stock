@@ -184,3 +184,17 @@ def test_bare_us_symbols_use_foreign_collector_and_keep_specific_gap(tmp_path, m
     assert domestic_calls == [['2330']] and foreign_calls == [['NVDA', 'NBIS UW']]
     result = json.loads((out / 'verification-summary.json').read_text())
     assert result['results']['NVDA']['reason'] == 'fixture identity missing'
+
+
+@pytest.mark.parametrize("name, fresh, kept", [
+    ("quarterly_financials_history_sii", {"quarterly_financials_twse_ci"}, True),
+    ("monthly_revenue_history_otc", {"monthly_revenue_tpex"}, True),
+    ("monthly_revenue_comparative", {"monthly_revenue_twse"}, True),
+    ("quarterly_financials_history_sii", {"monthly_revenue_twse"}, False),   # 今天沒收到最新季報
+    ("quarterly_financials_twse_ci", {"quarterly_financials_twse_ci"}, False),
+    ("valuation_twse", {"valuation_twse"}, False),
+])
+def test_past_periods_are_kept_only_with_a_fresh_latest_period(name, fresh, kept):
+    from bot.verified_research_batch import _past_periods_of
+
+    assert _past_periods_of(name, fresh) is kept

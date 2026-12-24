@@ -19,12 +19,15 @@ from bot.research_symbols import sec_symbol
 
 
 CONCEPTS = (
-    ('RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues', 'SalesRevenueNet', 'Revenue'),
-    ('NetIncomeLoss', 'ProfitLoss'),
+    ('RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues', 'SalesRevenueNet', 'Revenue',
+     'RevenueFromContractWithCustomerIncludingAssessedTax', 'RevenuesNetOfInterestExpense',
+     'RevenueFromContractsWithCustomers'),
+    ('NetIncomeLoss', 'ProfitLoss', 'ProfitLossAttributableToOwnersOfParent'),
     ('Assets',), ('Liabilities',),
     ('NetCashProvidedByUsedInOperatingActivities', 'CashFlowsFromUsedInOperatingActivities'),
     ('EarningsPerShareDiluted', 'DilutedEarningsLossPerShare'),
 )
+STALE_FACT_DAYS = 200        # 約兩季：只申報年報的項目（例如 20-F）仍保留
 
 OFFICIAL_IDENTITIES = {
     '4062 JP': ('www.ibiden.com', '4062', 'IBIDEN CO., LTD.'),
@@ -155,6 +158,12 @@ def select_facts(facts, submissions, cutoff):
                         selected.append(records[0][:4])
                 continue
             selected.append(best[:4])
+    # 公司改用別的會計項目申報後，舊項目會停在好幾年前（12-24 實測 TSM、CBOE、JCI、BKNG、NU）。
+    # 和這家公司最新的一筆差超過 STALE_FACT_DAYS 就不採用：缺資料會標明，舊數字會被當成最新一期。
+    def end_of(key):
+        return date.fromisoformat(facts['facts'][key[0]][key[1]]['units'][key[2]][key[3]]['end'][:10])
+    newest = max(map(end_of, selected), default=None)
+    selected = [key for key in selected if (newest - end_of(key)).days <= STALE_FACT_DAYS]
     # Retain the previous comparable period and prior-year period. CompanyFacts
     # already contains them; dropping them made growth analysis impossible.
     history = list(selected)

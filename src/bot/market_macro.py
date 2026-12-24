@@ -319,6 +319,39 @@ def _us_quote(yf_module: Any, symbol: str, logger: logging.Logger, root: Optiona
             "pct_change": (quote["price"] - prev) / prev * 100.0}
 
 
+def _tw_index_quote(yf_module: Any, logger: logging.Logger, root: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """加權指數：以證交所官方日資料（``taiex_daily``）為準，官方還沒有的日期才用 Yahoo。
+
+    Yahoo 的 ^TWII 會晚一天，也會漏掉中間一天：2026-12-24 08:50 拿到的還是 12-22 的指數。
+    用 Yahoo 的較新日期時，漲跌幅的基準不能早於官方最後一天。
+    """
+    from bot.market_reference import taiex_prev_close
+
+    quote = _safe_quote(yf_module, "^TWII", logger)
+    try:
+        official = taiex_prev_close(now_tw().date() + dt.timedelta(days=1), root=root)
+    except Exception:
+        logger.exception("讀取官方加權指數失敗，改用 Yahoo")
+        official = None
+    if official is None:
+        return quote
+    if quote is None or quote["source_date"] <= official.trade_date:
+        if official.prev_close is None:
+            return quote if quote and quote["source_date"] == official.trade_date else None
+        return {
+            "price": official.close,
+            "prev_close": official.prev_close,
+            "pct_change": (official.close / official.prev_close - 1) * 100.0,
+            "volume": quote["volume"] if quote and quote["source_date"] == official.trade_date else 0.0,
+            "source_date": official.trade_date,
+            "prev_date": official.prev_trade_date,
+        }
+    if quote["prev_date"] < official.trade_date:
+        return {**quote, "prev_close": official.close, "prev_date": official.trade_date,
+                "pct_change": (quote["price"] / official.close - 1) * 100.0}
+    return quote
+
+
 def _index_date(value: Any) -> str:
     """歷史資料索引的日期（ISO）；讀不懂回空字串。"""
     try:
@@ -618,8 +651,8 @@ def _materialize_taifex_basis_research(
     root: Optional[Path],
     logger: logging.Logger,
 ) -> None:
-    if root is None or not fb.source_document_id:
-        return
+    if root is None or not fb.source_document_id or fb.state == "unknown":
+        return      # 算不出價差時不存研究切片，否則 0 會被當成真的平水
     try:
         from bot.taifex_research import materialize_taifex_slice
 
@@ -809,6 +842,12 @@ def _load_cache(date: dt.date, root: Optional[Path]) -> Optional[MacroSnapshot]:
                 snap.futures_basis = FuturesBasis(**fb)
             except TypeError:
                 snap.futures_basis = None
+        # 修正前存下的快取可能拿不同天的指數與期貨相減（12-24 早上存成 -1,276 點）；讀出來時再核對一次。
+        basis, spot = snap.futures_basis, snap.indices.get("^TWII")
+        if basis is not None and basis.state != "unknown" and (
+                spot is None or spot.source_date.replace("-", "") != basis.asof_date.replace("/", "").replace("-", "")):
+            basis.spot_price = basis.basis = basis.basis_pct = 0.0
+            basis.state, basis.note = "unknown", "加權指數與期貨不是同一天，不計算價差"
         # 舊快取與可重播的 raw archive 刻意保持相同內容；若快取 JSON
         # 沒有內嵌 provenance ID，從 manifest 以 exact source_ref 找回，
         # 不用 URL、標題或內容相似度猜測來源。
@@ -971,7 +1010,7 @@ def fetch_macro_snapshot(
 
     # ---- 指數 ----
     for sym, name, group in DEFAULT_INDICES:
-        q = _us_quote(yf, sym, log, root) if group == "us_index" else _safe_quote(yf, sym, log)
+        q = _us_quote(yf, sym, log, root) if group == "us_index" else _tw_index_quote(yf, log, root)
         if q is None:
             notes.append(f"index {sym} 抓不到")
             continue

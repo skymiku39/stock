@@ -431,7 +431,10 @@ def _parse_t86(data: Dict[str, Any]) -> Dict[str, ChipDailyRow]:
     idx_name = col_idx("證券名稱")
     idx_foreign = col_idx("外資及陸資買賣超股數", "外陸資買賣超股數", "外資買賣超股數")
     idx_trust = col_idx("投信買賣超股數")
-    idx_dealer = col_idx("自營商買賣超")
+    # 表頭依序有「外資自營商買賣超股數」「自營商買賣超股數」「自營商買賣超股數(自行買賣)」「…(避險)」。
+    # 要的是中間那欄合計；用包含比對會先對到整欄是 0 的「外資自營商」。
+    names = [str(f).strip() for f in fields]
+    idx_dealer = next((names.index(n) for n in ("自營商買賣超股數", "自營商買賣超") if n in names), -1)
     if min(idx_code, idx_foreign, idx_trust, idx_dealer) < 0:
         return out
 
@@ -547,7 +550,7 @@ def _parse_borrow(data: Dict[str, Any]) -> Dict[str, float]:
 
 
 def _parse_block(data: Dict[str, Any]) -> Dict[str, float]:
-    """回傳 {ticker: 鉅額交易淨額(張)}。TWSE 沒有明確的買賣方向，先用成交量做累計。"""
+    """回傳 {ticker: 鉅額交易成交量(張)}。來源沒有買賣方向，不能當成買超或賣超。"""
     out: Dict[str, float] = {}
     rows = data.get("data") or []
     fields = data.get("fields") or []

@@ -89,3 +89,27 @@ def test_is_final():
     assert check.is_final(day, _dt.datetime(2026, 11, 17, 9, 0))
     assert not check.is_final(day, _dt.datetime(2026, 11, 16, 14, 59))
     assert check.is_final(day, _dt.datetime(2026, 11, 16, 15, 0))
+
+
+def test_twse_file_saved_on_its_own_day_is_refetched_the_next_day(tmp_path, monkeypatch):
+    """鉅額交易 15:00 後才併入上市成交量：當天存的版本隔天要重抓一次，上櫃不用。"""
+    import os
+    monkeypatch.setattr(check, "MIN_QUOTES", 1)
+    day = _dt.date(2026, 11, 16)
+    row = ["2330", "台積電", "1,000", "1", "1", "1", "1", "1", "1"]
+    tpex = [["6488", "環球晶", "1", "0", "1", "1", "1", "1,000"]]
+
+    def load(shares, now):
+        calls = []
+        row[2] = shares
+        quotes = check.load_market_quotes(tmp_path, day, now=now, fetcher=_fetcher([list(row)], tpex, calls))
+        return quotes["2330"]["volume"], len(calls)
+
+    evening, next_day = _dt.datetime(2026, 11, 16, 21), _dt.datetime(2026, 11, 17, 2)
+    assert load("1,000", evening) == (1.0, 2)
+    for path in (tmp_path / check.CACHE_REL).glob("*.json"):
+        saved = _dt.datetime(2026, 11, 16, 21, tzinfo=check.TW_TZ).timestamp()
+        os.utime(path, (saved, saved))
+    assert load("9,000", evening) == (1.0, 0)
+    assert load("9,000", next_day) == (9.0, 1)
+    assert load("5,000", next_day) == (9.0, 0)      # 重抓後的檔案不再重抓

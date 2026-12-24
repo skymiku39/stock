@@ -2298,7 +2298,7 @@ def page_llm_analysis() -> None:
                     step=1.0,
                 )
                 block = st.number_input(
-                    "鉅額交易淨額 (張)",
+                    "鉅額交易成交量 (張)",
                     value=float(chips_source.block_trade_net) if chips_source else 0.0,
                     step=100.0,
                 )

@@ -340,6 +340,8 @@ def fetch_monthly_kline_with_meta(
         if not _twse_day_is_final(d, now):
             # 收盤當天 15:00 前：成交量還沒含盤後零股，不回傳，下次再抓（#73）
             continue
+        if i_close >= 0 and _to_float(r[i_close]) <= 0:
+            continue                                    # 當天沒有成交，來源給「--」：沒有價格，不是 0 元
         out.append({
             "date": d.isoformat(),
             "open": _to_float(r[i_open]) if i_open >= 0 else 0.0,
@@ -598,6 +600,8 @@ def _fetch_tpex_monthly_kline(
         d = _roc_to_iso(str(r[i_date]).strip())
         if not d:
             continue
+        if i_close >= 0 and _to_float(r[i_close]) <= 0:
+            continue                                    # 當天沒有成交：沒有價格，不是 0 元
         out.append({
             "date": d.isoformat(),
             "open": _to_float(r[i_open]) if i_open >= 0 else 0.0,

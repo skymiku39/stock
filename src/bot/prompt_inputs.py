@@ -87,7 +87,8 @@ RESEARCH_TABLES = (
         "營業收入", "營業毛利（毛損）", "營業利益（損失）", "營業外收入及支出", "稅前淨利（淨損）",
         # 金融、保險
         "利息淨收益", "利息以外淨收益", "利息以外淨損益", "淨收益",
-        "呆帳費用、承諾及保證責任準備提存", "保險負債準備淨變動",
+        "呆帳費用、承諾及保證責任準備提存", "保險負債準備淨變動", "保險其他營業成本",
+        "保險服務結果", "財務結果", "其他營業結果",
         "繼續營業單位稅前損益", "繼續營業單位稅前淨利（淨損）", "本期稅後淨利（淨損）",
         # 證券、其他業別的損益表
         "收入", "收益", "支出", "支出及費用", "營業利益", "營業外損益",
@@ -227,6 +228,14 @@ def sent_evidence_ids(item: Mapping[str, Any]) -> List[str]:
     return [s["evidence_id"] for s in item["sources"] if s["evidence_id"] in kept]
 
 
+def research_key_points(item: Mapping[str, Any]) -> list:
+    """這一檔摘要一定要寫到的重點（``bot.research_key_points``），用的就是送給模型的那幾期。"""
+    from bot.research_key_points import key_points
+
+    grouped, _, _ = _split_sources(item)
+    return key_points({name: [s["row"] for s in rows] for name, rows in grouped.items()})
+
+
 def research_view(item: Mapping[str, Any]) -> dict:
     """一檔標的送給模型的內容。相同結構的列合成表格，第一欄 ``id`` 是引用時用的短代號。"""
     ids = _row_ids(item)
@@ -347,7 +356,10 @@ def macro_view(macro: Optional[Mapping[str, Any]], short: Optional[Mapping[str, 
     if macro.get("adr_premiums"):
         out["adr_premiums"] = rows_table(macro["adr_premiums"], ADR_FIELDS)
     if macro.get("futures_basis"):
-        out["futures_basis"] = pick(macro["futures_basis"], FUTURES_FIELDS)
+        basis = macro["futures_basis"]
+        # 算不出價差時欄位是 0；只送期貨價，避免模型把 0 讀成平水
+        known = str(basis.get("state") or "unknown") != "unknown"
+        out["futures_basis"] = pick(basis, FUTURES_FIELDS if known else ("contract_month", "futures_price", "asof_date"))
     out.update(pick(macro, ("usdtwd",)))
     if short:
         cited = [short[e] for e in (macro.get("evidence_id"), (macro.get("futures_basis") or {}).get("evidence_id"))

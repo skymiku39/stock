@@ -120,9 +120,10 @@ class HoldingChange:
             return "新建倉"
         if self.weight_pct_after == 0 and self.weight_pct_before > 0:
             return "清倉"
-        if self.weight_delta > 0.05:
+        # 股價漲跌也會改變權重，所以要股數同方向變動才算；來源沒有股數時無法判斷，不當成加減碼。
+        if self.weight_delta > 0.05 and self.shares_before > 0 and self.shares_delta > 0:
             return "加碼"
-        if self.weight_delta < -0.05:
+        if self.weight_delta < -0.05 and self.shares_after > 0 and self.shares_delta < 0:
             return "減碼"
         return "持平"
 

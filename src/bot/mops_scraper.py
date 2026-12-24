@@ -186,6 +186,9 @@ class ConferenceFetchError(RuntimeError):
 MOPS_CONF_EMPTY_MARKER = "查無資料"     # 該月確實沒有法說會時，MOPS 回的頁面只有這一句
 
 
+CONFERENCE_MARKETS = ("sii", "otc")      # 上市、上櫃；行事曆頁一次只給一個市場
+
+
 def fetch_conference_schedule(
     year_roc: int,
     month: int,
@@ -195,23 +198,44 @@ def fetch_conference_schedule(
     root: Optional[Path] = None,
     strict: bool = False,
 ) -> List[ConferenceEntry]:
-    """抓 MOPS 法說會行事曆 (民國年 + 月)。
+    """抓上市與上櫃的 MOPS 法說會行事曆 (民國年 + 月)。
 
     Args:
         year_roc: 民國年，例如 2026 西元 → 115
         month: 月份 1-12
-        strict: False（預設）維持原行為，任何失敗都回空清單。True 時失敗會丟 ConferenceFetchError，
+        strict: False（預設）維持原行為，失敗的市場回空清單。True 時任一市場失敗會丟 ConferenceFetchError，
             只有「HTTP 200、沒有被擋、而且頁面寫明查無資料」才回空清單——呼叫端才分得出
             「沒抓到」和「這個月沒有法說會」。
     """
-    log = logger or get_logger("mops")
     sess = session or _new_session()
+    out: List[ConferenceEntry] = []
+    seen = set()
+    for market in CONFERENCE_MARKETS:
+        for entry in _fetch_market_conferences(year_roc, month, market, logger, sess, root=root, strict=strict):
+            key = (entry.date, entry.time, entry.ticker)
+            if key not in seen:
+                seen.add(key)
+                out.append(entry)
+    return out
+
+
+def _fetch_market_conferences(
+    year_roc: int,
+    month: int,
+    market: str,
+    logger: Optional[logging.Logger],
+    sess: requests.Session,
+    *,
+    root: Optional[Path],
+    strict: bool,
+) -> List[ConferenceEntry]:
+    log = logger or get_logger("mops")
     payload = {
         "encodeURIComponent": "1",
         "step": "1",
         "firstin": "1",
         "off": "1",
-        "TYPEK": "sii",
+        "TYPEK": market,
         "year": str(year_roc),
         "month": f"{month:02d}",
     }
@@ -224,12 +248,12 @@ def fetch_conference_schedule(
             getattr(resp, "content", b"") or resp.text,
             root=root,
             source_url=MOPS_CONF_URL,
-            source_ref=f"{year_roc}:{month:02d}",
-            title=f"MOPS 法說會行事曆 {year_roc}/{month:02d}",
+            source_ref=f"{year_roc}:{month:02d}" + ("" if market == "sii" else f":{market}"),
+            title=f"MOPS 法說會行事曆 {year_roc}/{month:02d}（{'上市' if market == 'sii' else '上櫃'}）",
             suffix="html",
             mime_type="text/html; charset=utf-8",
             quality_status="invalid" if blocked else "ok",
-            metadata={"year_roc": year_roc, "month": month},
+            metadata={"year_roc": year_roc, "month": month, "market": market},
             logger=log,
         )
         if blocked:

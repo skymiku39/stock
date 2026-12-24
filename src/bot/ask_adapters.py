@@ -606,8 +606,8 @@ def collect_snapshot_resource_evidence(
                     as_of=observed,
                     retrieved_at=_observed(fund.get("fetched_at"), fetched),
                     excerpt=(
-                        f"估值日期={val_date or '未知'} PER={val.get('pe_ratio')} "
-                        f"PBR={val.get('pb_ratio')} 殖利率={val.get('dividend_yield')}；"
+                        f"估值日期={val_date or '未知'} PER={val.get('pe_ratio') or '無'} "
+                        f"PBR={val.get('pb_ratio') or '無'} 殖利率={val.get('dividend_yield')}；"
                         f"最新月營收期間={rev_period or '未知'} "
                         f"金額={rev.get('revenue')} 千元，"
                         f"YoY={rev.get('yoy')}% MoM={rev.get('mom')}%，"
