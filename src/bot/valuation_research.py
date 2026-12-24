@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bot.evidence import make_evidence, persist_evidence_items
+from bot.canonical_reuse import reusable
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.stock_db import (
     ClaimEvidenceRow,
@@ -24,6 +25,10 @@ from bot.utils import now_tw
 PIPELINE = "valuation_daily_vertical_slice"
 SOURCE_NAME = "valuation_daily"
 _WHITESPACE_RE = re.compile(r"\s+")
+
+
+CLAIM_FIELDS = (("期間", "as_of"), ("PER", "pe_ratio"), ("PBR", "pb_ratio"), ("殖利率", "dividend_yield"))
+REUSE_FIELDS = ("pe_ratio", "pb_ratio", "dividend_yield", "dividend_year")
 
 
 @dataclass
@@ -52,8 +57,9 @@ def _payload(row: ValuationDaily, source_document_id: str) -> Dict[str, Any]:
     return {
         "symbol": row.symbol,
         "as_of": row.as_of,
-        "pe_ratio": float(row.pe_ratio or 0),
-        "pb_ratio": float(row.pb_ratio or 0),
+        # 本益比、淨值比不可能是 0：來源留白（例如虧損公司沒有本益比）解析後是 0，這裡還原成缺值。
+        "pe_ratio": float(row.pe_ratio) if row.pe_ratio else None,
+        "pb_ratio": float(row.pb_ratio) if row.pb_ratio else None,
         "dividend_yield": float(row.dividend_yield or 0),
         "dividend_year": row.dividend_year,
         "source_document_id": source_document_id,
@@ -63,6 +69,28 @@ def _payload(row: ValuationDaily, source_document_id: str) -> Dict[str, Any]:
         "quality_status": row.quality_status,
         "pipeline": PIPELINE,
     }
+
+
+def _text(payload: Dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _run_id(row: ValuationDaily, text: str) -> str:
+    return "valuation-slice:" + hashlib.sha256(
+        f"{row.source_record_id}|{row.symbol}|{row.as_of}|{text}".encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def _last_claim_id(row: ValuationDaily) -> str:
+    payload = _payload(row, str(row.source_record_id or ""))
+    last = max(i for i, (_, key) in enumerate(CLAIM_FIELDS) if payload[key] is not None)
+    return f"{_run_id(row, _text(payload))}:claim:{last}"
+
+
+def valuation_already_recorded(root: Path, db: StockDB, valuation: ValuationDaily) -> bool:
+    """同一天的估值已入庫且數值沒變；不必因為重抓就再存一套（見 ``bot.canonical_reuse``）。"""
+    existing = db.get_valuation(valuation.symbol, valuation.as_of)
+    return reusable(root, db, existing[0] if existing else None, valuation, REUSE_FIELDS, _last_claim_id)
 
 
 def _raw_ok(root: Path, db: StockDB, source_document_id: str) -> tuple[bool, str]:
@@ -110,7 +138,7 @@ def materialize_valuation_slice(
             )
 
         payload = _payload(valuation, source_document_id)
-        text = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+        text = _text(payload)
         research = SourceRegistry(Path(root), db=database).materialize_research_document(
             source_document_id,
             text,
@@ -141,9 +169,7 @@ def materialize_valuation_slice(
         )
         persist_evidence_items(database, [evidence])
         evidence_id = str(evidence["id"])
-        run_id = "valuation-slice:" + hashlib.sha256(
-            f"{source_document_id}|{valuation.symbol}|{valuation.as_of}|{text}".encode("utf-8")
-        ).hexdigest()[:24]
+        run_id = _run_id(valuation, text)
         now = now_tw().isoformat(timespec="seconds")
         database.upsert_llm_run(LlmRunRow(
             run_id=run_id,
@@ -169,15 +195,11 @@ def materialize_valuation_slice(
             run_id=run_id, evidence_id=evidence_id, ordinal=0, role="supporting",
         ))
 
-        specs = [
-            ("期間", "as_of"),
-            ("PER", "pe_ratio"),
-            ("PBR", "pb_ratio"),
-            ("殖利率", "dividend_yield"),
-        ]
         claim_ids: List[str] = []
-        for ordinal, (label, key) in enumerate(specs):
+        for ordinal, (label, key) in enumerate(CLAIM_FIELDS):
             value = payload[key]
+            if value is None:
+                continue
             snippet = f"{json.dumps(key, ensure_ascii=False)}: {json.dumps(value, ensure_ascii=False)}"
             verified = _normal(snippet) in _normal(text)
             claim_id = f"{run_id}:claim:{ordinal}"
@@ -221,4 +243,4 @@ def materialize_valuation_slice(
             database.close()
 
 
-__all__ = ["ValuationSlice", "materialize_valuation_slice"]
+__all__ = ["ValuationSlice", "materialize_valuation_slice", "valuation_already_recorded"]

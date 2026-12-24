@@ -11,6 +11,8 @@ from typing import Any, List, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
+from bot.utils import now_tw
+
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
@@ -124,7 +126,7 @@ def _ticker_local_data_summary(ticker: str) -> str:
     llm_ts = _safe_json_field(llm_path, "fetched_at")
     parts.append(f"LLM {'有 ' + llm_ts if llm_ts else _local_file_label(llm_path)}")
 
-    macro_path = _project_path("data", "macro", f"macro_{dt.date.today().isoformat()}.json")
+    macro_path = _project_path("data", "macro", f"macro_{now_tw().date().isoformat()}.json")
     parts.append(f"今日 macro {_local_file_label(macro_path)}")
     return "｜".join(parts)
 

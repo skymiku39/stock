@@ -19,6 +19,7 @@ from bot.data_quality import (
     QUALITY_PARTIAL,
     schema_hash,
 )
+from bot.utils import now_tw
 
 
 FieldSpec = Union[str, Sequence[str]]
@@ -177,7 +178,7 @@ def audit_rows(
 
     columns = schema_hash(materialized) if materialized else ""
     observed_dates: List[dt.date] = []
-    today = dt.date.today()
+    today = now_tw().date()
 
     for index, row in enumerate(materialized):
         for field_spec in required_fields:

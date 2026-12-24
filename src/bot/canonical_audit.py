@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from bot.data_quality import validate_ohlcv
 from bot.source_audit import AuditFinding, DatasetAudit, _parse_date, audit_rows
+from bot.utils import now_tw
 
 
 CANONICAL_TABLES = (
@@ -237,7 +238,7 @@ def _base_audit(table: str, rows: List[Dict[str, Any]]) -> DatasetAudit:
             rows, source=table, required_fields=("symbol", "year"),
             key_fields=("symbol", "year"),
             numeric_fields=("year", "cash_dividend", "stock_dividend", "fill_days", "payout_ratio"),
-            numeric_ranges={"year": (1900.0, float(dt.date.today().year + 1)),
+            numeric_ranges={"year": (1900.0, float(now_tw().date().year + 1)),
                             "cash_dividend": (0.0, None), "stock_dividend": (0.0, None),
                             "fill_days": (0.0, None), "payout_ratio": (0.0, None)},
         )

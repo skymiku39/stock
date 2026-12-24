@@ -74,7 +74,7 @@ def test_nan_quote_is_excluded_without_rejecting_other_verified_quotes(tmp_path)
     metadata = prepare_brief_metadata(root=tmp_path, task="us_market_brief", run_id="nan",
         variables=variables, macro_snapshot={**snapshot, "source_document_id": source.document_id})
     assert json.loads(variables["stocks_json"]) == {}
-    assert json.loads(variables["indices_json"])["SOX"]["price"] == 100
+    assert json.loads(variables["indices_json"]) == {"columns": ["source_date", "price"], "rows": [["2026-10-14", 100]]}
     assert any(e["component"] == "macro:META" for e in json.loads(variables["input_provenance_json"])["excluded"])
     assert "NaN" not in json.dumps(variables)
     assert metadata["evidence_ids"]

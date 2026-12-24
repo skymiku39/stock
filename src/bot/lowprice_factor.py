@@ -27,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 from bot import factor_research as fr
 from bot.backtest_universe import is_common_stock
 from bot.price_crosscheck import CACHE_REL, parse_tpex_quotes, parse_twse_quotes
+from bot.utils import now_tw
 
 MAX_PRICE = 30.0
 MIN_AVG_LOTS = 1000.0
@@ -160,7 +161,7 @@ def load_panel(root: Path, *, start: str = DEFAULT_START, end: str = "") -> tupl
     from bot.smile_curve_backtest import load_ex_rights
     from bot.swing_backtest import open_readonly_db
     from bot.swing_backtest import load_revenue
-    end = end or dt.date.today().isoformat()
+    end = end or now_tw().date().isoformat()
     calendar, bars, markers, volumes = read_cache(root, start, end)
     db = open_readonly_db(root)   # 只讀：不建檔、不跑 schema（見 swing_backtest.open_readonly_db）
     try:

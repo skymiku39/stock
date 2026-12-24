@@ -181,7 +181,7 @@ def execute_task(kind, params, root, progress):
         directory = root / "data" / "portfolio_analysis"
         directory.mkdir(parents=True, exist_ok=True)
         encoded = json.dumps(bundle, ensure_ascii=False, indent=2)
-        (directory / f"portfolio_bundle_{dt.datetime.now():%Y%m%d-%H%M%S}.json").write_text(encoded, encoding="utf-8")
+        (directory / f"portfolio_bundle_{now_tw():%Y%m%d-%H%M%S}.json").write_text(encoded, encoding="utf-8")
         (directory / "latest_bundle.json").write_text(encoded, encoding="utf-8")
         return TaskResult(bundle, f"已整理 {len(params['rows'])} 檔持股資料")
 
@@ -197,7 +197,7 @@ def execute_task(kind, params, root, progress):
         if kind == "macro_brief":
             from bot.pipeline_brief import prepare_brief_metadata
             metadata = prepare_brief_metadata(root=root, task="us_market_brief",
-                run_id="dashboard:" + dt.datetime.now().isoformat(), variables=inputs,
+                run_id="dashboard:" + now_tw().isoformat(), variables=inputs,
                 macro_snapshot=params.get("macro_snapshot"))
         raw, info = gemini_call("us_market_brief" if kind == "macro_brief" else kind,
                                 client=client, root=root, registry=get_registry(root / "prompts"),
@@ -208,7 +208,7 @@ def execute_task(kind, params, root, progress):
         if kind == "portfolio_analysis":
             directory = root / "data" / "portfolio_analysis"
             directory.mkdir(parents=True, exist_ok=True)
-            target = directory / f"portfolio_analysis_{dt.datetime.now():%Y%m%d-%H%M%S}.md"
+            target = directory / f"portfolio_analysis_{now_tw():%Y%m%d-%H%M%S}.md"
             header = f"<!-- prompt={info.get('prompt_id', '')} version={info.get('prompt_version', '')} model={info.get('model', '')} -->\n\n"
             target.write_text(header + raw, encoding="utf-8")
             (directory / "latest_analysis.md").write_text(header + raw, encoding="utf-8")
@@ -229,7 +229,8 @@ def execute_task(kind, params, root, progress):
         from bot.intraday_live import build_live_tracking_rows, save_live_review
         from bot.llm_analyzer import GeminiClient, gemini_call
         from bot.market_macro import fetch_macro_snapshot, macro_to_dict
-        from bot.news_fetcher import fetch_today_news, news_to_compact_text
+        from bot.news_fetcher import fetch_today_news
+        from bot.prompt_inputs import live_review_variables
         from bot.prompt_registry import get_registry
         from bot.utils import now_tw
         if params["date"] != now_tw().date().isoformat():
@@ -246,12 +247,8 @@ def execute_task(kind, params, root, progress):
         raw, info = gemini_call(
             "intraday_live_review", client=GeminiClient(settings=settings, model=settings.gemini_model, root=root),
             registry=get_registry(root / "prompts"), metadata={"task": "intraday_live_review", "asof": params["date"]},
-            asof_time=now_tw().isoformat(timespec="seconds"),
-            original_brief=report.get("brief_md") or report.get("overall_brief") or "",
-            themes_json=json.dumps(report.get("themes") or [], ensure_ascii=False, indent=2),
-            live_rows_json=json.dumps(tracking.get("rows") or [], ensure_ascii=False, indent=2),
-            macro_json=json.dumps(macro_to_dict(macro), ensure_ascii=False, indent=2),
-            news_text=news_to_compact_text(news, max_chars=5000),
+            **live_review_variables(report=report, rows=tracking.get("rows") or [],
+                                    macro=macro_to_dict(macro), news=news, now=now_tw()),
         )
         if not raw:
             raise ValueError("LLM 未產出內容，請查看 LLM 呼叫紀錄")

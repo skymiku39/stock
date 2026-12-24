@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
+from bot.canonical_reuse import reusable
 from bot.evidence import make_evidence, persist_evidence_items
 from bot.fundamentals_fetcher import MonthlyRevenue as ParsedMonthlyRevenue
 from bot.fundamentals_fetcher import _parse_one_revenue
@@ -347,6 +348,27 @@ def find_ticker_revenue(
     return None
 
 
+REUSE_FIELDS = ("revenue", "yoy_pct", "mom_pct", "cumulative", "cum_yoy_pct")
+
+
+def _last_claim_id(row: MonthlyRevenue) -> str:
+    """既有列完整寫入時最後一筆 claim 的 id（算法與 ``materialize_monthly_revenue_slice`` 相同）。"""
+    payload = build_canonical_payload(
+        symbol=row.symbol, year_month=row.year_month, revenue=float(row.revenue or 0),
+        yoy_pct=row.yoy_pct, mom_pct=row.mom_pct, cumulative=float(row.cumulative or 0),
+        cum_yoy_pct=row.cum_yoy_pct, source_document_id=row.source_record_id,
+        retrieved_at=row.retrieved_at, published_at=row.source_date, source_url=row.source_url,
+        quality_status=row.quality_status,
+    )
+    research_id = "research-doc:" + hashlib.sha256(
+        f"{row.source_record_id}|{canonical_text_from_payload(payload)}".encode("utf-8")
+    ).hexdigest()[:24]
+    run_id = "rev-slice:" + hashlib.sha256(
+        f"{row.source_record_id}|{research_id}".encode("utf-8")
+    ).hexdigest()[:24]
+    return f"{run_id}:claim:{len(_extractive_claims(payload)) - 1}"
+
+
 def materialize_monthly_revenue_slice(
     *,
     root: Path,
@@ -432,6 +454,28 @@ def materialize_monthly_revenue_slice(
                     f"既有值 {existing.revenue:,.0f} 來自 MOPS 彙總檔（含更正），"
                     f"不以 OpenAPI 的 {float(revenue):,.0f} 覆寫"
                 ),
+            )
+
+        incoming = MonthlyRevenue(
+            symbol=sym, year_month=ym, revenue=float(revenue), yoy_pct=_nullable_number(yoy_pct),
+            mom_pct=_nullable_number(mom_pct), cumulative=float(cumulative),
+            cum_yoy_pct=_nullable_number(cum_yoy_pct),
+            quality_status=quality_status or source.quality_status or "ok",
+        )
+        # MOPS 彙總檔首次確認 OpenAPI 的值時仍要改記為 MOPS 來源，should_keep_mops_value 才護得住它。
+        newly_confirmed_by_mops = (existing is not None and MOPS_MONTHLY_MARKER in incoming_url
+                                   and MOPS_MONTHLY_MARKER not in str(existing.source_url or ""))
+        if (existing is not None
+                and (existing.source_record_id, existing.retrieved_at) != (source_document_id, retrieved)
+                and not newly_confirmed_by_mops
+                and reusable(project_root, database, existing, incoming, REUSE_FIELDS, _last_claim_id)):
+            # 以既有來源再走一次，會落到下方的 reused 分支並帶回完整的識別碼，不寫入任何東西。
+            return materialize_monthly_revenue_slice(
+                root=project_root, source_document_id=existing.source_record_id, symbol=sym, year_month=ym,
+                revenue=existing.revenue, yoy_pct=existing.yoy_pct, mom_pct=existing.mom_pct,
+                cumulative=existing.cumulative, cum_yoy_pct=existing.cum_yoy_pct,
+                source_url=existing.source_url, published_at=existing.source_date,
+                retrieved_at=existing.retrieved_at, quality_status=existing.quality_status, db=database,
             )
 
         payload = build_canonical_payload(

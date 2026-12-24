@@ -91,7 +91,7 @@ def good_reply(root, entry):
     sent = json.loads(vrb._receipt_variables(root, entry['receipt'])['inputs_json'])
     return json.dumps({'reports': [
         {'ticker': v['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-         'observations': [{'evidence_id': v['sources'][0]['evidence_id'], 'field': '營收', 'value': '100'}]}
+         'observations': [{'evidence_id': v['sources'][0]['id'], 'field': '營收', 'value': '100'}]}
         for v in sent]})
 
 
@@ -136,7 +136,7 @@ def env(tmp_path, monkeypatch):
                 registry.db.conn.execute('INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES (?,?)', (run_id, eid))
             registry.db.conn.commit()
         reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                    'observations': [{'evidence_id': i['sources'][0]['id'], 'field': '營收',
                                       'value': '100'}]} for i in batch]
         return json.dumps({'reports': reports}), {}
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
