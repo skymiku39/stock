@@ -17,7 +17,7 @@ import html
 import logging
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -257,9 +257,27 @@ def _mega_tech_seeds_for_year(year: int) -> List[GlobalTechSeed]:
     ]
 
 
+# 已到主辦單位網站核對過的日期：(開始, 結束, 核對日)。其餘種子的月日只是往年慣例，一律標成估計。
+CONFIRMED_EVENT_DATES: Dict[str, Tuple[str, str, str]] = {
+    "ces-2027": ("2027-01-06", "2027-01-09", "2026-12-24"),
+    "mwc-barcelona-2027": ("2027-03-01", "2027-03-04", "2026-12-24"),
+    "nvidia-gtc-2027": ("2027-03-15", "2027-03-18", "2026-12-24"),
+}
+ESTIMATED_NOTE = "日期依往年慣例估計，尚未核對。"
+
+
+def _with_checked_date(seed: GlobalTechSeed) -> GlobalTechSeed:
+    confirmed = CONFIRMED_EVENT_DATES.get(seed.canonical_key)
+    if confirmed:
+        start, end, checked = confirmed
+        return replace(seed, date=start, end_date=end, verified_at=checked, source_quality="official")
+    return replace(seed, source_quality="estimated", verified_at="", note=f"{seed.note}{ESTIMATED_NOTE}")
+
+
 def _default_global_tech_seeds() -> List[GlobalTechSeed]:
+    """今年與明年的種子：年底時接下來的大展（CES、MWC）都在隔年。"""
     year = now_tw().year
-    return _mega_tech_seeds_for_year(year)
+    return [_with_checked_date(seed) for y in (year, year + 1) for seed in _mega_tech_seeds_for_year(y)]
 
 
 def tickers_for_organizer(
@@ -297,8 +315,6 @@ def _seed_to_row(seed: GlobalTechSeed, *, root: Optional[Path]) -> Dict[str, Any
     tickers = list(seed.tickers) or tickers_for_organizer(seed.organizer, root=root)
     row = asdict(seed)
     row["tickers"] = tickers
-    if not row.get("verified_at"):
-        row["verified_at"] = now_tw().date().isoformat()
     return row
 
 

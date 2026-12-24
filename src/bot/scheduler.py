@@ -111,6 +111,7 @@ class Job:
 
 
 _DAILY_FAILURE_RETRY_SECONDS = 5 * 60
+DISCORD_CHAT_TIMEOUT_SECONDS = 13 * 3600  # 聊天機器人每 12 小時自己正常結束一次；留餘裕
 QUOTE_STREAM_TIMEOUT_SECONDS = 6 * 3600  # 串流從 08:30 跑到 13:35，約 5 小時；留餘裕
 # 重大訊息收集自己最多跑 120 秒（bot.material_news 的 --deadline-seconds）；卡住時不能佔著工作一小時
 MATERIAL_NEWS_TIMEOUT_SECONDS = 300
@@ -552,6 +553,18 @@ class Scheduler:
                 window_start=dt.time(8, 30),
                 window_end=dt.time(13, 30),
             ))
+        if (getattr(s, "scheduler_discord_chat_enabled", True)
+                and str(getattr(s, "discord_bot_token", "") or "").strip()):
+            # Discord 聊天室互動（只讀資料、不下單）：全天常駐，含假日。結束後一分鐘內重派；
+            # 程式或 .env 有變更時它會自己正常結束，所以更新它不必重啟排程器。
+            jobs.append(Job(
+                name="discord_chat",
+                console_script="",
+                module="bot.discord_chat",
+                interval_min=1,
+                market_hours_only=False,
+                extra_args=["--root", str(self.project_root)],
+            ))
         daytrade_paper_config = Path(self.project_root) / "config" / "daytrade_paper.json"
         if getattr(s, "scheduler_daytrade_paper_enabled", False) and daytrade_paper_config.exists():
             # 當沖模擬盤（#105，只在內部記帳、不送委託、不登入券商）：追著串流寫的 tick 存檔讀，
@@ -788,6 +801,7 @@ class Scheduler:
 
         timeout = (self.settings.scheduler_research_timeout_seconds if job.name == "research"
                    else QUOTE_STREAM_TIMEOUT_SECONDS if job.name in ("quote_stream", "daytrade_paper")
+                   else DISCORD_CHAT_TIMEOUT_SECONDS if job.name == "discord_chat"
                    else MATERIAL_NEWS_TIMEOUT_SECONDS if job.name.startswith("material_news")
                    else self.settings.scheduler_job_timeout_seconds)
         env = _child_env(self.project_root)

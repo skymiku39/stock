@@ -976,6 +976,22 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 6. 還沒有 Bot：在 Telegram 找 `@BotFather` 發 `/newbot` 取得 token，對 Bot 發訊息後開
    `https://api.telegram.org/bot<TOKEN>/getUpdates` 找 `chat.id`，填入 `.env`（細節見 `docs/setup.md` Step 4）
 
+### 4.4.1a Discord 聊天室互動（指令與提問）
+
+排程器的 `discord_chat` 工作全天托管 `python -m bot.discord_chat`（有 `DISCORD_BOT_TOKEN`、`SCHEDULER_DISCORD_CHAT_ENABLED=true` 才排）。
+只讀本機資料，不登入券商、不下單；不需要開 Message Content 特權。
+
+| 指令 | 誰能用 | 內容 |
+| :-- | :-- | :-- |
+| `/報價`、`/個股`、`/公告`、`/研究`、`/隔夜重點`、`/說明` | 頻道裡的人 | 讀本機已有的資料（報價會查公開行情），不呼叫付費模型 |
+| `/問`、@機器人加問題、私訊問題 | 擁有者與 `DISCORD_ASK_USER_IDS` | 走 `bot.ask`，會呼叫付費模型；全部人合計每天最多 `DISCORD_ASK_DAILY_LIMIT` 次（預設 0＝不限），一次提問最多三次模型呼叫 |
+| `/庫存`、`/狀態`、`/暫停通知`、`/恢復通知` | 擁有者（`DISCORD_USER_ID` 的第一個人） | 回覆只有本人看得到；在頻道裡用 @ 問會被要求改用斜線指令 |
+
+- @機器人或私訊只打代號（`2330`）等於 `/個股`，打 `報價 2330` 等於同名指令，其他文字當成 AI 提問。
+- 先在本機看回答、不連 Discord：`python -m bot.discord_chat --preview "報價 2330"`（提問一樣會花費）。
+- 程式檔或 `.env` 改變後，行程會在閒置時自己結束，一分鐘內用新的重新啟動，不必重啟排程器。日誌在 `log/discord_chat_<日期>.log`。
+- 金融保險業的季報欄位修正前，`/研究` 不顯示那些公司的報告（`FINANCIAL_NOTE`）；修好後要拿掉這個限制。
+
 ### 4.4.1 Discord 通知（私訊與伺服器頻道）
 
 盯盤提醒、美股隔夜重點（morning 那次）、每日研究摘要、系統異常通知（4.4.4）、看門狗通知會同時送 Discord；模擬盤的交易通知（啟動、買進、賣出、收盤、錯誤、進場被風控擋下等，#136）也會。目的地有兩種，可以並用：
@@ -990,9 +1006,9 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 | 設定 | 內容 |
 | :-- | :-- |
 | `DISCORD_CHANNEL_INTRADAY` | 模擬盤交易事件（只在 `SIMULATION=true`；和 `DISCORD_TRADE_CHANNEL_IDS` 並用）。券商實際庫存的盯盤提醒不送頻道 |
-| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（每日研究摘要送出時一起送，只送頻道、不私訊） |
-| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要 |
-| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗 |
+| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果與抓不到的來源（收集完成就送，和研究摘要分開；一天最多兩則：沒收完整、收完整各一則；只送頻道、不私訊） |
+| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要；研究暫停時改成每天一則「暫停中」（只送頻道） |
+| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗、每日工作總表（只送頻道） |
 | `DISCORD_CHANNEL_DEV` | 開發與測試結果：`python -m bot.discord_notify --test "<摘要>" --category dev` |
 
 頻道 ID 可以用機器人自己查（`GET /users/@me/guilds`、`GET /guilds/<id>/channels`），不必開 Discord 的開發者模式。改 `.env` 後，盯盤、排程器這類長時間執行的行程要重啟才會讀到；每日研究、系統異常通知每一輪都是新行程，下一輪就生效。
@@ -1143,6 +1159,20 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 磁碟空間：資料所在磁碟剩 18.2 GB（低於 20 GB）；請清出空間…
 明細：python -m bot.data_freshness 或儀表板。
 ```
+
+**通知完整性**（`bot.notify_audit`、`bot.notify_outbox`；由同一個工作每 15 分鐘順便做，不另開排程工作）：
+
+- 該跑卻沒跑：每日一次的工作過了時段 10 分鐘仍沒有成功；有時段的間隔工作開始後沒動靜；全天的間隔工作超過 2 小時（或 3 倍間隔）沒再執行。
+  失敗的由上面的異常通知發，暫停中、週末、排程器還沒載入的新工作不算。
+- 該發卻沒發：美股隔夜重點 09:10、資料抓取結果 10:00、每日研究結果（或暫停說明）12:00 之前沒有送到 Discord。排程器啟動不到 2 小時、或工作還在跑時先不判斷。
+- 上面兩項同樣連續兩次看到才發、同一天同一件事一則，補上之後送一則恢復；隔天換新的一組，不會誤報恢復。
+- 沒送到的目的地（部分頻道失敗、Telegram 成功但 Discord 失敗、盯盤與模擬盤交易的背景補送仍失敗）存在 `data/notify_outbox/`，
+  每 15 分鐘補送，只補沒送到的，開頭標「補送，原訂 HH:MM」；12 小時仍送不到就移到 `failed/` 並列在總表。隔夜重點兩個時段都沒送到時也會補送。
+- 每天 `NOTIFY_DAILY_REPORT_TIME`（預設 21:30）送一則「每日工作總表」到系統狀態頻道（沒設定頻道才私訊）：每個工作成功、失敗、沒執行或暫停，
+  各通知有沒有送達，哪些資料來源抓不到。當晚沒送成，隔天補送。各工作成功時不另外發，避免洗版。
+- 每則 Discord 通知的全文與結果記在 `data/notify_sent/<日期>.jsonl`。
+- 這個檢查自己停掉超過一小時（排程器正常）時由看門狗通知。
+- 只看不送：`python -m bot.notify_audit --root C:\skymiku\stock [--date 2026-12-24]`。
 
 - 狀態檔：`data/health_notify/state.json`（刪掉它等於全部重新偵測，現有的異常會再通知一次）。日誌：`log/scheduler_health_notify_*.log`。
 - 先看會送什麼、不送出也不寫狀態：`.venv\Scripts\python.exe -m bot.health_notify --root C:\skymiku\stock --dry-run`

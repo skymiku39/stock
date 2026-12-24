@@ -89,6 +89,7 @@ class Settings(BaseSettings):
         "scheduler_overnight_brief_update_time",
         "scheduler_overnight_brief_update_end_time",
         "scheduler_finmind_crosscheck_time",
+        "notify_daily_report_time",
         "scheduler_finmind_crosscheck_end_time",
         "claude_api_batch_deadline",
         mode="before",
@@ -271,6 +272,11 @@ class Settings(BaseSettings):
     discord_channel_analysis: str = ""    # 資料分析：每日研究摘要（完成檔數、沿用檔數、模型用量）
     discord_channel_system: str = ""      # 系統狀態：系統異常、看門狗
     discord_channel_dev: str = ""         # 開發紀錄：開發與測試結果（python -m bot.discord_notify --category dev）
+    # Discord 聊天室互動（bot.discord_chat）：AI 提問會用到付費模型，預設只有擁有者（DISCORD_USER_ID 第一個人）能用
+    discord_ask_user_ids: str = ""        # 另外開放提問的使用者 ID，可用逗號分隔填多個
+    discord_ask_daily_limit: int = Field(default=0, ge=0)  # 全部人合計每天最多幾次；0＝不限
+    # 提問用的 Claude 模型（只在 LLM_PROVIDER=claude 時有效；空白＝用 CLAUDE_API_MODEL）
+    discord_ask_claude_model: str = "claude-haiku-5-5"
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---
     local_notify_enabled: bool = True
 
@@ -558,6 +564,8 @@ class Settings(BaseSettings):
     scheduler_smile_watch_enabled: bool = True
     # 永豐串流行情（只訂閱行情與存 tick、不下單）；設定在 config/quote_stream.json，檔案不存在就不排
     scheduler_quote_stream_enabled: bool = True
+    # Discord 聊天室互動（斜線指令、@機器人、私訊；bot.discord_chat）；沒有 DISCORD_BOT_TOKEN 就不排
+    scheduler_discord_chat_enabled: bool = True
     # 當沖模擬盤（#105，只在內部記帳、不送委託）；讀串流寫的 tick 存檔。預設關閉，
     # 另外要有 config/daytrade_paper.json 才排
     scheduler_daytrade_paper_enabled: bool = False
@@ -581,6 +589,9 @@ class Settings(BaseSettings):
     # 間隔 <=0 停用；1～4 分鐘當成 5 分鐘。
     scheduler_health_notify_enabled: bool = True
     scheduler_health_notify_interval_min: int = 15
+    # 每日工作總表（bot.notify_audit）：每天這個時間之後送一則到 Discord 系統狀態頻道，由上面的檢查順便送。
+    # 預設 21:30：晚間的指數（18:00 起）與 FinMind 核對（21:00 起）這時通常都跑完了。
+    notify_daily_report_time: datetime.time = datetime.time(21, 30)
     # log/ 底下超過這麼多天沒修改的檔案由 bot.log_cleanup 每天刪除一次；<=0 不清理。
     # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
     # 刪除既有檔案要使用者自己開。

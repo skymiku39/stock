@@ -87,7 +87,8 @@ RESEARCH_TABLES = (
         "營業收入", "營業毛利（毛損）", "營業利益（損失）", "營業外收入及支出", "稅前淨利（淨損）",
         # 金融、保險
         "利息淨收益", "利息以外淨收益", "利息以外淨損益", "淨收益",
-        "呆帳費用、承諾及保證責任準備提存", "保險負債準備淨變動",
+        "呆帳費用、承諾及保證責任準備提存", "保險負債準備淨變動", "保險其他營業成本",
+        "保險服務結果", "財務結果", "其他營業結果",
         "繼續營業單位稅前損益", "繼續營業單位稅前淨利（淨損）", "本期稅後淨利（淨損）",
         # 證券、其他業別的損益表
         "收入", "收益", "支出", "支出及費用", "營業利益", "營業外損益",
@@ -96,7 +97,7 @@ RESEARCH_TABLES = (
         "營業費用", "本期淨利（淨損）", "淨利（淨損）歸屬於母公司業主", "淨利（損）歸屬於母公司業主",
         "基本每股盈餘（元）"), 5, 2),
     ResearchTable("valuation", ("PEratio", "PriceEarningRatio", "PBratio", "PriceBookRatio"), ("Date",), (
-        "PEratio", "PriceEarningRatio", "PBratio", "PriceBookRatio", "DividendYield", "YieldRatio",
+        "Date", "PEratio", "PriceEarningRatio", "PBratio", "PriceBookRatio", "DividendYield", "YieldRatio",
         "DividendPerShare"), 1, 1),
     ResearchTable("dividend", ("股利年度",), ("股利年度",), (
         "股利年度", "股利所屬年(季)度", "決議（擬議）進度",
@@ -108,10 +109,18 @@ SEC_COLUMNS = ("start", "end", "val", "form")
 _COMPARISON_COLUMNS = ("metric", "comparison", "end", "previous_end", "period", "change_pct", "premium_pct", "refs")
 _NAME_FIELDS = ("公司名稱", "CompanyName", "Name")
 _DECIMAL = re.compile(r"-?\d+\.\d+")
+_GROUPED = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 
 
 def shown_value(field: str, value: Any) -> Any:
-    """模型看到的寫法：百分比取兩位、去掉小數尾端的 0（``"204009681.00"`` → ``"204009681"``）。"""
+    """模型看到的寫法：百分比取兩位、去掉千分位與小數尾端的 0（``"204,009,681.00"`` → ``"204009681"``）。
+
+    歷史檔的數字帶千分位、每日檔沒有；同一張表混用時，模型常統一成沒有逗號而被當成抄錯。
+    """
+    if field == "資料年月" and re.fullmatch(r"\d{5}", str(value)):
+        return f"{str(value)[:3]}/{int(str(value)[3:])}"        # 每日檔寫 11511、歷史檔寫 115/11，統一成後者
+    if isinstance(value, str) and _GROUPED.fullmatch(value.strip()):
+        value = value.strip().replace(",", "")
     if not isinstance(value, str) or not _DECIMAL.fullmatch(value):
         return value
     if field.endswith("(%)"):
@@ -227,6 +236,14 @@ def sent_evidence_ids(item: Mapping[str, Any]) -> List[str]:
     return [s["evidence_id"] for s in item["sources"] if s["evidence_id"] in kept]
 
 
+def research_key_points(item: Mapping[str, Any]) -> list:
+    """這一檔摘要一定要寫到的重點（``bot.research_key_points``），用的就是送給模型的那幾期。"""
+    from bot.research_key_points import key_points
+
+    grouped, _, _ = _split_sources(item)
+    return key_points({name: [s["row"] for s in rows] for name, rows in grouped.items()})
+
+
 def research_view(item: Mapping[str, Any]) -> dict:
     """一檔標的送給模型的內容。相同結構的列合成表格，第一欄 ``id`` 是引用時用的短代號。"""
     ids = _row_ids(item)
@@ -265,7 +282,20 @@ def research_view(item: Mapping[str, Any]) -> dict:
     comparisons = _comparisons(item, ids, set(sent_evidence_ids(item)))
     if comparisons:
         view["comparisons"] = table(comparisons, _COMPARISON_COLUMNS)
+    points = research_key_points(item)
+    if points:
+        view["must_cover"] = [p.text for p in points]
     return view
+
+
+def complete_summary(report: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
+    """摘要漏寫的重點由程式補在後面；數字本來就是程式算的，不必為此重送模型。"""
+    from bot.research_key_points import missing_points
+
+    missing = missing_points(report["summary"], research_key_points(item))
+    if not missing:
+        return dict(report)
+    return {**report, "summary": report["summary"].rstrip() + "\n\n程式補充：" + "；".join(p.text for p in missing) + "。"}
 
 
 def restore_observations(report: Any, item: Mapping[str, Any]) -> Any:
@@ -290,7 +320,7 @@ def restore_observations(report: Any, item: Mapping[str, Any]) -> Any:
             row = rows.get(eid, {}) if isinstance(eid, str) and eid in allowed else {}
             if isinstance(field, str) and field in row:
                 original, value = row[field], entry.get("value")
-                if type(value) is type(original) and value == shown_value(field, original):
+                if type(value) is type(original) and shown_value(field, value) == shown_value(field, original):
                     entry["value"] = original
         restored.append(entry)
     return {**report, "observations": restored}
@@ -347,7 +377,10 @@ def macro_view(macro: Optional[Mapping[str, Any]], short: Optional[Mapping[str, 
     if macro.get("adr_premiums"):
         out["adr_premiums"] = rows_table(macro["adr_premiums"], ADR_FIELDS)
     if macro.get("futures_basis"):
-        out["futures_basis"] = pick(macro["futures_basis"], FUTURES_FIELDS)
+        basis = macro["futures_basis"]
+        # 算不出價差時欄位是 0；只送期貨價，避免模型把 0 讀成平水
+        known = str(basis.get("state") or "unknown") != "unknown"
+        out["futures_basis"] = pick(basis, FUTURES_FIELDS if known else ("contract_month", "futures_price", "asof_date"))
     out.update(pick(macro, ("usdtwd",)))
     if short:
         cited = [short[e] for e in (macro.get("evidence_id"), (macro.get("futures_basis") or {}).get("evidence_id"))

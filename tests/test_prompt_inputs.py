@@ -47,7 +47,7 @@ def test_domestic_rows_become_tables_with_only_the_needed_columns():
     months = view["tables"]["monthly_revenue"]
     assert months["columns"] == ["id", "資料年月", "營業收入-當月營收",
                                  "營業收入-上月比較增減(%)", "營業收入-去年同月增減(%)"]   # 備註整欄是 "-"，不列
-    assert months["rows"][0] == ["r1", "11511", "100", "-0.98", "17.5"]
+    assert months["rows"][0] == ["r1", "115/11", "100", "-0.98", "17.5"]
     quarter = view["tables"]["quarterly_report"]
     assert quarter == {"columns": ["id", "年度", "季別", "營業收入", "基本每股盈餘（元）"],
                        "rows": [["r3", "115", "3", "204009681", "6"]]}
@@ -114,7 +114,7 @@ def test_blank_values_stay_blank_and_zero_stays_zero():
     item = _item(_quarter("a", "115", "3", eps="0.00"), _quarter("b", "115", "2", eps=""))
     rows = research_view(item)["tables"]["quarterly_report"]["rows"]
     assert [r[-1] for r in rows] == ["0", ""]
-    assert shown_value("x", "-0.00") == "0" and shown_value("x", "1,234.50") == "1,234.50"
+    assert shown_value("x", "-0.00") == "0" and shown_value("x", "1,234.50") == "1234.5"
     assert shown_value("x", "100") == "100"          # 沒有小數點的整數不能去尾端的 0
 
 

@@ -24,7 +24,7 @@ from typing import Callable, Dict, Iterable, Optional, Sequence
 
 from bot.backtest_universe import TPEX_URL, TWSE_URL, fetch_json
 from bot.runtime_state import atomic_json
-from bot.utils import now_tw
+from bot.utils import TW_TZ, now_tw
 
 CACHE_REL = "data/cache/market_daily"
 OUTPUT_REL = "data/price_crosscheck"
@@ -72,6 +72,17 @@ def is_final(day: dt.date, now: Optional[dt.datetime] = None) -> bool:
     return day < now.date() or (day == now.date() and now.time() >= FINAL_AFTER)
 
 
+def saved_on_its_own_day(path: Path, day: dt.date, now: Optional[dt.datetime] = None) -> bool:
+    """這份上市日報是不是收盤當天就存的、而那一天已經過去。
+
+    鉅額交易在 15:00 之後才併進上市成交量（2026-12-23 有 20 檔因此偏低），所以當天存的版本
+    只當天有效，隔天起要重抓一次。上櫃日報不含鉅額交易，不受影響。
+    """
+    now = now or now_tw()
+    saved = dt.datetime.fromtimestamp(path.stat().st_mtime, tz=TW_TZ).date()
+    return saved <= day < now.date()
+
+
 def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict] = fetch_json,
                        now: Optional[dt.datetime] = None) -> Dict[str, dict]:
     """兩個市場的單日行情；原始回應只有在內容完整、而且已是最終值時才存檔
@@ -85,7 +96,7 @@ def load_market_quotes(root: Path, day: dt.date, *, fetcher: Callable[..., dict]
     ):
         path = cache / f"{market}-{day.isoformat()}.json"
         payload = None
-        if path.exists():
+        if path.exists() and not (market == "twse" and saved_on_its_own_day(path, day, now)):
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):

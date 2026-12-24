@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 from pathlib import Path
 
@@ -95,7 +96,42 @@ def _llm_usage(root, date):
         return {"date": date, "error": f"{type(exc).__name__}: {exc}"}
 
 
+PAUSE_REL = "data/research_paused.json"
+
+
+def research_pause(root, now=None):
+    """暫停送模型的說明文字；沒有暫停時回傳空字串。
+
+    建立 ``data/research_paused.json``（``{"reason": "...", "until": "2026-12-28T00:00:00+08:00"}``，
+    兩欄都可省略）就會暫停，下一輪生效，不用重啟排程器；刪掉檔案或過了 until 就恢復。
+    檔案在但讀不出來時照樣暫停：放這個檔案的人就是不想花錢，不能因為格式錯而照跑。
+    """
+    path = Path(root) / PAUSE_REL
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        until = str(data.get("until") or "")
+        reason = str(data.get("reason") or "manual")
+    except (OSError, ValueError, AttributeError):
+        return "manual (pause file unreadable)"
+    if until:
+        try:
+            end = dt.datetime.fromisoformat(until)
+        except ValueError:
+            return f"{reason} (invalid until: {until})"
+        now = now or now_tw()
+        if now >= (end if end.tzinfo else end.replace(tzinfo=now.tzinfo)):
+            return ""
+        return f"{reason} (until {until})"
+    return reason
+
+
 def run_daily(root, collect_only=False):
+    paused = "" if collect_only else research_pause(root)
+    if paused:
+        print(f"Daily research paused: {paused}; collecting only, no model calls", flush=True)
+        collect_only = True
     from bot.data_pipeline import PipelineConfig, blocking_warnings, run_full_pipeline
     from bot.verified_research_batch import main as verified
     settings = Settings(_env_file=str(root / ".env"))
@@ -259,16 +295,24 @@ def run_daily(root, collect_only=False):
     return 0 if state["complete"] else (result or 3)
 
 
-def _notify(root):
+def _notify(root, collect_only=False):
     """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。
 
     等待 Message Batch（phase=waiting_batch）時不送：那時還沒有任何結果，會送出一則「完成 0 檔」。
     """
-    from bot.research_notify import notify
+    from bot.research_notify import notify, notify_collection, notify_paused
     from bot.runtime_state import read_json
     date = now_tw().date().isoformat()
     state = read_json(root / "data/daily_research" / date / "status.json")
-    if state.get("date") == date and state.get("phase") in {"complete", "partial", "failed"}:
+    if state.get("date") != date:
+        return
+    settings = Settings(_env_file=str(root / ".env"))
+    # 收集結果自己送，不等研究摘要：研究暫停或模型被擋的日子也要看得到（2026-12-24 使用者回報沒收到）
+    notify_collection(root, state, settings)
+    paused = research_pause(root)
+    if paused:
+        notify_paused(root, state, paused, settings)
+    if not collect_only and state.get("phase") in {"complete", "partial", "failed"}:
         notify(root, state)
 
 
@@ -286,8 +330,8 @@ def main(argv=None):
         return 4
     try:
         code = run_daily(args.root.resolve(), collect_only=args.collect_only)
-        if not args.collect_only and not args.no_notify:
-            _notify(args.root.resolve())
+        if not args.no_notify:
+            _notify(args.root.resolve(), collect_only=args.collect_only)
         return code
     finally:
         lock.release()

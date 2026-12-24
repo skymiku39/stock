@@ -57,6 +57,11 @@ from bot.utils import get_logger, now_tw
 UNCERTAIN_ANSWER = "我不確定，目前沒有足夠的可驗證資料。"
 
 
+def _ratio(value):
+    """來源沒給的本益比、淨值比存成 0（資料表不收空值），不是真的 0 倍。"""
+    return f"{value:g}" if value else "無"
+
+
 def _financial_value(label, value, unit):
     return f'{label} {value:.15g}{unit}' if value is not None else f'{label}未提供／不適用'
 
@@ -951,8 +956,8 @@ class AskEngine:
                     as_of=valuation.as_of,
                     retrieved_at=valuation.retrieved_at,
                     excerpt=(
-                        f"{valuation.symbol} {valuation.as_of} PER {valuation.pe_ratio:g}、"
-                        f"PBR {valuation.pb_ratio:g}、殖利率 {valuation.dividend_yield:g}%"
+                        f"{valuation.symbol} {valuation.as_of} PER {_ratio(valuation.pe_ratio)}、"
+                        f"PBR {_ratio(valuation.pb_ratio)}、殖利率 {valuation.dividend_yield:g}%"
                     ),
                     quality_status=valuation.quality_status,
                     source_document_id=valuation_source_id,

@@ -36,6 +36,18 @@ def _published_iso(value: str) -> str:
     return dt.datetime.fromtimestamp(epoch, now_tw().tzinfo).isoformat(timespec="seconds")
 
 
+# 英文簡稱就是常見單字的公司：「Supreme Court」曾讓 25 則新聞標成 8112 至上。這些只認代號。
+COMMON_ENGLISH_NAMES = frozenset({
+    "supreme", "global", "universal", "general", "standard", "national", "international", "premier", "prime",
+    "pioneer", "champion", "advance", "advanced", "unity", "union", "united", "first", "great", "power", "apex",
+    "star", "summit", "trade", "target", "focus", "vision", "system", "systems", "energy", "phoenix", "ability",
+})
+
+
+# 簡稱會出現在常見詞裡：「擁兩大成長動能」曾被標成 1210 大成。
+_ZH_NAME_PATTERNS = {"大成": r"大成(?![長功就立本])"}
+
+
 def build_tagger(root: Path, symbols: Iterable[str]):
     """回傳 tag(lang, text) → 提到的追蹤標的代號。只讀本機的公司名冊，不連網。
 
@@ -48,6 +60,8 @@ def build_tagger(root: Path, symbols: Iterable[str]):
     from bot.company_info import english_name_for
     from bot.web_search import _en_matcher
 
+    # 代號剛好是年份（2002 中鋼、2027 大成鋼）時，「(2027)」多半是年份，要寫明 2027-TW 才算；公司名稱照常比對
+    year_like = re.compile(r"(?:19|20)\d\d")
     symbols = sorted({str(s).strip() for s in symbols if str(s).strip()})
     names: Dict[str, str] = {}
     db_path = Path(root) / "data" / "stock.db"
@@ -63,16 +77,17 @@ def build_tagger(root: Path, symbols: Iterable[str]):
             con.close()
     zh, en = [], []
     for symbol in symbols:
-        code = re.compile(rf"[（(\[]\s*{re.escape(symbol)}(?:[-.](?:TW|TWO))?\s*[)）\]]|(?<![0-9A-Za-z]){re.escape(symbol)}\.TWO?\b")
+        suffix = r"[-.](?:TW|TWO)" if year_like.fullmatch(symbol) else r"(?:[-.](?:TW|TWO))?"
+        code = re.compile(rf"[（(\[]\s*{re.escape(symbol)}{suffix}\s*[)）\]]|(?<![0-9A-Za-z]){re.escape(symbol)}\.TWO?\b")
         name = names.get(symbol, "")
         zh.append((symbol, name if len(name) >= 2 else "", code))
         english = english_name_for(symbol, Path(root))
-        en.append((symbol, _en_matcher(english) if len(english) >= 3 else None, code))
+        en.append((symbol, _en_matcher(english) if len(english) >= 3 and english.lower() not in COMMON_ENGLISH_NAMES else None, code))
 
     def tag(lang: str, text: str) -> List[str]:
         if lang == "en":
             return [s for s, matcher, code in en if (matcher and matcher.search(text)) or code.search(text)]
-        return [s for s, name, code in zh if (name and name in text) or code.search(text)]
+        return [s for s, name, code in zh if (name and re.search(_ZH_NAME_PATTERNS.get(name, re.escape(name)), text)) or code.search(text)]
 
     return tag
 
@@ -137,7 +152,7 @@ def collect_rss_archive(
         if content is None:
             continue
         try:
-            parsed = web_search.parse_feed_items(content)
+            parsed = web_search.parse_feed_items(content, feed.name)
         except Exception as exc:  # 內容不是合法 XML
             feed_status[feed.name] = f"unparseable: {type(exc).__name__}"
             continue

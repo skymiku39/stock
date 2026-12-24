@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -20,6 +21,8 @@ RANK = {"blocked": 0, "partial": 1, "complete": 2}
 CHANNELS = ("telegram", "discord")
 MAX_PER_DAY = 3   # 一天最多幾則（不含對失敗頻道的補送）
 PROGRESS_SHARE = 0.10  # 同一級要多完成名單的幾成才補送進度
+COLLECTION_FILE = "collection_notify.json"  # 資料抓取頻道今天送過哪幾種狀態
+PAUSED_FILE = "paused_notify.json"          # 資料分析頻道今天有沒有說過暫停
 MAX_RETRIES = 3  # 單一頻道失敗後最多補送幾次（每日研究一天會跑很多輪）
 _LABEL = {"blocked": "模型無法使用，今天還沒有研究產出", "partial": "部分完成", "complete": "全部完成"}
 
@@ -78,32 +81,135 @@ def summary_text(state: dict) -> str:
     return "\n".join(lines)
 
 
-def collection_text(state: dict) -> str:
-    """資料抓取頻道用的一則：當天資料收集與官方財務有沒有完成、錯誤與警告各幾則。"""
+_ADR = re.compile(r"ADR (\S+) 來源日期未對齊")
+_ADR_DATES = re.compile(r":(adr|tw)=(\d{4}-\d{2}-\d{2})")
+
+
+def reminder_text(messages: list) -> list:
+    """把「資料可用、只需註明」的提醒改成白話；ADR 日期不同的併成一行。"""
+    symbols, dates, out, mixed = [], {}, [], False
+    for message in (str(m) for m in messages):
+        adr = _ADR.search(message)
+        if adr:
+            symbols.append(adr[1])
+            dates.update({kind: value[5:] for kind, value in _ADR_DATES.findall(message)})
+        elif "source_date_status" in message or "來源日期混合" in message:
+            mixed = True
+        else:
+            out.append(message[:150])
+    if symbols:
+        when = f"：ADR {dates['adr']}、台股 {dates['tw']}" if {"adr", "tw"} <= set(dates) else ""
+        out.insert(0, f"{'、'.join(symbols)} 的 ADR 與台股收盤日不同天{when}，折溢價只供參考")
+    elif mixed:
+        out.insert(0, "總經資料各來源的日期不同天，不能直接互相比較")
+    return out
+
+
+def source_problems(state: dict, inputs: dict) -> list:
+    """目前仍抓不到的來源，一項一行（哪個來源、從哪天起、原因）。"""
+    out = [str(e)[:150] for key in ("collection_errors", "official_errors") for e in state.get(key) or []]
+    out += [str(e)[:150] for e in inputs.get("errors") or []]
+    rss = inputs.get("rss") if isinstance(inputs.get("rss"), dict) else {}
+    since = rss.get("failing_since") if isinstance(rss.get("failing_since"), dict) else {}
+    feeds = [f"{name}（{since[name][5:]} 起）" if since.get(name) else str(name) for name in rss.get("feeds_failed") or []]
+    if feeds:
+        out.append(f"新聞來源 {len(feeds)} 個：" + "、".join(feeds[:8]) + ("…" if len(feeds) > 8 else ""))
+    extended = inputs.get("extended") if isinstance(inputs.get("extended"), dict) else {}
+    failed = extended.get("failed") or {}
+    if failed:
+        out.append(f"股價 {len(failed)} 檔：" + "、".join(str(t) for t in list(failed)[:8]) + ("…" if len(failed) > 8 else ""))
+    for key, name in (("news", "新聞"), ("rss", "RSS"), ("ex_rights", "除權息"), ("shareholding", "集保股權"),
+                      ("trading_alerts", "注意與處置股"), ("odd_lot", "盤中零股"), ("balance_sheet", "資產負債表"),
+                      ("revenue_refresh", "月營收更正")):
+        part = inputs.get(key)
+        if isinstance(part, dict) and part.get("status") == "failed":
+            out.append(f"{name}：{str(part.get('error') or '抓取失敗')[:100]}")
+    return list(dict.fromkeys(out))
+
+
+def collection_text(state: dict, inputs: Optional[dict] = None) -> str:
+    """資料抓取頻道用的一則：有沒有完成、哪些來源抓不到、哪些只是提醒。inputs 是當天的 daily-inputs.json。"""
     def mark(value):
         return "完成" if value else ("未完成" if value is False else "尚未執行")
-    errors = [str(e) for e in (state.get("collection_errors") or [])]
-    warnings = [str(w) for w in (state.get("collection_warnings") or [])]
+    inputs = inputs or state.get("daily_inputs") or {}
+    problems = source_problems(state, inputs)
+    advisory = set(state.get("collection_advisory_warnings") or [])
+    warnings = [str(w) for w in (state.get("collection_warnings") or []) if w not in advisory]
+    reminders = reminder_text(state.get("collection_advisory_warnings") or [])
     lines = [f"資料抓取｜{state.get('date', '')}",
              f"資料收集：{mark(state.get('collection_complete'))}；官方財務：{mark(state.get('official_complete'))}；"
-             f"當日輸入：{mark((state.get('daily_inputs') or {}).get('complete'))}。",
-             f"錯誤 {len(errors)} 則、警告 {len(warnings)} 則。"]
-    lines += ["錯誤：" + e[:150] for e in errors[:5]]
-    lines += ["警告：" + w[:150] for w in warnings[:5]]
+             f"當日輸入：{mark(inputs.get('complete'))}。"]
+    if problems:
+        lines += ["抓不到（會再重試）："] + [f"- {p}" for p in problems[:8]]
+        if len(problems) > 8:
+            lines.append(f"- 另有 {len(problems) - 8} 項")
+    else:
+        lines.append("沒有抓取失敗的來源。")
+    if warnings:
+        lines += ["要留意："] + [f"- {w[:150]}" for w in warnings[:5]]
+        if len(warnings) > 5:
+            lines.append(f"- 另有 {len(warnings) - 5} 項")
+    if reminders:
+        lines += ["提醒（不是抓錯，資料可用）："] + [f"- {r}" for r in reminders[:3]]
     return "\n".join(lines)
 
 
-def _notify_collection(root: Path, state: dict, settings: Any) -> None:
-    """每日研究摘要送出時，順便把資料收集結果送到資料抓取頻道（只送頻道；沒設定就不送）。失敗只記日誌。"""
+def _send_once(root: Path, date: str, filename: str, status: str, channel: Any, text: str) -> bool:
+    """同一天同一種狀態只送一次；送出成功才記錄，失敗時下一輪再試。"""
+    path = Path(root) / "data/daily_research" / date / filename
+    sent = read_json(path, {})
+    sent = sent if isinstance(sent, dict) else {}
+    if status in sent or not channel.enabled:
+        return False
+    if not channel.send_plain(text):
+        get_logger("research_notify", log_dir=Path(root) / "log").warning("%s 沒送出，下一輪再試", filename)
+        return False
+    write_json(path, {**sent, status: now_tw().isoformat()})
+    return True
+
+
+def notify_collection(root: Path, state: dict, settings: Any) -> bool:
+    """資料收集結果送到資料抓取頻道（只送頻道；沒設定就不送）。不拋例外。
+
+    和研究摘要分開：研究暫停、模型被擋或整天沒有研究產出時，資料收集的結果一樣要看得到。
+    一天最多兩則：第一次沒收完整時一則、收完整時一則；收完整之後不再送「未完成」。
+    """
     try:
-        if settings is None:
-            return
+        if not state.get("date") or "collection_complete" not in state:  # 這一天還沒收集過
+            return False
         from bot.discord_notify import category_notifier
-        channel = category_notifier(settings, "collection", owner=False)
-        if channel.enabled and not channel.send_plain(collection_text(state)):
-            get_logger("research_notify", log_dir=Path(root) / "log").warning("資料抓取頻道沒送出")
-    except Exception:  # noqa: BLE001 - 附帶的通知不能影響主要摘要
+        done = bool(state.get("collection_complete") and state.get("official_complete"))
+        path = Path(root) / "data/daily_research" / str(state["date"]) / COLLECTION_FILE
+        if not done and "complete" in (read_json(path, {}) or {}):
+            return False
+        return _send_once(root, str(state["date"]), COLLECTION_FILE, "complete" if done else "incomplete",
+                          category_notifier(settings, "collection", owner=False, root=root),
+                          collection_text(state, read_json(path.with_name("daily-inputs.json"), {})))
+    except Exception:  # noqa: BLE001 - 通知失敗不能讓收集工作失敗
         get_logger("research_notify", log_dir=Path(root) / "log").exception("資料抓取頻道通知失敗")
+        return False
+
+
+def paused_text(state: dict, reason: str) -> str:
+    lines = [f"每日研究｜{state.get('date', '')}｜暫停中", f"原因：{reason[:200]}"]
+    completed = int(state.get("completed") or 0)
+    if completed:
+        lines.append(f"暫停前今天已完成 {completed} / {int(state.get('requested') or 0)} 檔。")
+    lines.append("暫停期間不呼叫模型、沒有新的分析；資料收集照常進行，結果在資料抓取頻道。")
+    return "\n".join(lines)
+
+
+def notify_paused(root: Path, state: dict, reason: str, settings: Any) -> bool:
+    """研究暫停時，每天在資料分析頻道說明一次（只送頻道），才分得出是暫停還是壞掉。不拋例外。"""
+    try:
+        if not state.get("date"):
+            return False
+        from bot.discord_notify import category_notifier
+        return _send_once(root, str(state["date"]), PAUSED_FILE, "paused",
+                          category_notifier(settings, "analysis", owner=False, root=root), paused_text(state, reason))
+    except Exception:  # noqa: BLE001
+        get_logger("research_notify", log_dir=Path(root) / "log").exception("研究暫停通知失敗")
+        return False
 
 
 def should_send(previous: dict, state: dict) -> bool:
@@ -145,7 +251,7 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
             if discord is None:
                 from bot.discord_notify import category_notifier
-                discord = category_notifier(settings, "analysis")
+                discord = category_notifier(settings, "analysis", root=Path(root))
         text = summary_text(state)
         results = {}
         for name, channel in zip(CHANNELS, (telegram, discord)):
@@ -173,8 +279,6 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 "每日研究摘要沒送出的頻道：%s", "、".join(failed))
         if "ok" in results.values():
             write_json(path, record)
-            if not retry:
-                _notify_collection(root, state, settings)
         return record
     except Exception:  # noqa: BLE001 - 通知失敗不能讓研究工作失敗
         get_logger("research_notify", log_dir=Path(root) / "log").exception("每日研究摘要通知失敗")

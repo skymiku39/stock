@@ -229,3 +229,20 @@ def test_same_day_twse_bar_is_dropped_before_final_time(tmp_path, monkeypatch, h
     monkeypatch.setattr("bot.technicals.now_tw", lambda: _dt.datetime(2026, 8, 3, *hhmm, tzinfo=TW_TZ))
     result = fetch_monthly_kline_with_meta("2330", 2026, 8, session=Sess(), root=tmp_path)
     assert [row["date"] for row in result.rows] == dates
+
+
+def test_days_without_trades_have_no_price(tmp_path: Path, monkeypatch):
+    """當天沒有成交時來源的價格是「--」：不存成 0 元，既有的 0 元列也不讀出來。"""
+    empty = ["115/08/02", "0", "0", "--", "--", "--", "--"]
+    monkeypatch.setitem(PAYLOAD, "data", [*PAYLOAD["data"], empty])
+    result = fetch_monthly_kline_with_meta("2330", 2026, 8, session=FakeSession(), root=tmp_path)
+    assert [row["date"] for row in result.rows] == ["2026-08-01"]
+
+    db = StockDB.open(path=default_db_path(tmp_path))
+    try:
+        db.upsert_stock_info(StockInfo(symbol="2330", name="台積電"))
+        db.bulk_upsert_price_bars([PriceBar(symbol="2330", date=day, open=p, high=p, low=p, close=p, volume=1)
+                                   for day, p in (("2026-08-03", 0.0), ("2026-08-04", 10.0))])
+        assert [bar.date for bar in db.get_price_history("2330")] == ["2026-08-04"]
+    finally:
+        db.close()

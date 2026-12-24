@@ -276,10 +276,12 @@ def _format_fundamentals_quant(fund: Any) -> List[str]:
     lines.append("【基本面】")
     val = getattr(fund, "valuation", None)
     if val is not None:
+        def ratio(value, digits):   # 來源沒給（例如虧損沒有本益比）存成 0，不是真的 0 倍
+            return f"{value:.{digits}f}" if value else "無"
         lines.append(
             f"- 估值 ({getattr(val, 'date', '') or '最新'}): "
-            f"PER={getattr(val, 'pe_ratio', 0):.1f} "
-            f"PBR={getattr(val, 'pb_ratio', 0):.2f} "
+            f"PER={ratio(getattr(val, 'pe_ratio', None), 1)} "
+            f"PBR={ratio(getattr(val, 'pb_ratio', None), 2)} "
             f"殖利率={getattr(val, 'dividend_yield', 0):.2f}%"
         )
     latest_rev = None
@@ -312,6 +314,7 @@ def _format_fundamentals_quant(fund: Any) -> List[str]:
             f"毛利率={metric(latest_q.gross_margin, 1, '%')} "
             f"營益率={metric(latest_q.operating_margin, 1, '%')} "
             f"淨利率={metric(latest_q.net_margin, 1, '%')}"
+            + ("（年初至該季累計，不是單季）" if "累計" in str(getattr(latest_q, "note", "") or "") else "")
         )
     divs = list(getattr(fund, "dividends", None) or [])
     if divs:
@@ -358,7 +361,7 @@ def _format_chips_quant(
         f"- {label}: 外資淨買超={foreign:,.0f} "
         f"投信={trust:,.0f} 自營商={dealer:,.0f}",
         f"- 融資餘額變動={margin:+.1f}% 借券賣出變動={borrow:+.1f}% "
-        f"鉅額淨額={block:,.0f}",
+        f"鉅額成交量={block:,.0f}（無買賣方向）",
     ]
 
 

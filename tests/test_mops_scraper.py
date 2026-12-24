@@ -1,6 +1,7 @@
 """Tests for MOPS scraper link parsing and detail helpers."""
 from __future__ import annotations
 
+import pytest
 import logging
 
 import datetime as dt
@@ -200,3 +201,20 @@ def test_html_to_plain_text_strips_tags():
     )
     assert "重大訊息" in text
     assert "A" in text and "B" in text
+
+
+def test_conference_schedule_covers_listed_and_otc_companies():
+    import bot.mops_scraper as mops
+
+    row = "<table><tr><td>{}</td><td>{}</td><td>115/12/{}</td><td>14:00</td></tr></table>"
+    pages = {"sii": row.format("2330", "台積電", "28"), "otc": row.format("6488", "環球晶", "29")}
+
+    class Session:
+        def post(self, url, data, timeout):
+            return type("Resp", (), {"text": pages[data["TYPEK"]], "content": b"", "status_code": 200, "encoding": ""})()
+
+    entries = mops.fetch_conference_schedule(115, 12, session=Session(), strict=True)
+    assert [(e.ticker, e.date.day) for e in entries] == [("2330", 28), ("6488", 29)]
+    pages["otc"] = "<html>系統忙碌</html>"
+    with pytest.raises(mops.ConferenceFetchError):          # 只抓到一半不能當成完整
+        mops.fetch_conference_schedule(115, 12, session=Session(), strict=True)

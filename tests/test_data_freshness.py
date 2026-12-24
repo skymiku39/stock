@@ -327,3 +327,36 @@ def test_disk_space_check_grades_by_free_space(tmp_path, monkeypatch):
     monkeypatch.setattr(fresh, "disk_free_bytes", lambda root: 10 ** 9)
     report = fresh.check_data_freshness(tmp_path, settings=SimpleNamespace(symbols=["2330"]))
     assert report["status"] == "fail" and report["checks"][-1]["name"] == "磁碟空間"
+
+
+def test_extended_prices_are_not_late_before_the_close_deadline(tmp_path, monkeypatch):
+    """2026-12-24 15:23：主要標的已有當天日 K，擴充名單還在分批更新，不是異常；過了期限才是。"""
+    from bot import daily_collection
+    root = _project(tmp_path, [("2330", "2026-11-17"), ("A", "2026-11-17"), ("B", "2026-11-16"), ("C", "2026-11-16"),
+                               ("GONE", "2020-12-23")], heartbeat="2026-11-17T15:20:00+08:00")
+    monkeypatch.setattr(daily_collection, "extended_price_symbols", lambda r: ["A", "B", "C", "GONE"])
+    settings = SimpleNamespace(symbols=["2330"])
+
+    def check(hour, minute):
+        report = fresh.check_data_freshness(root, settings=settings, now=dt.datetime(2026, 11, 17, hour, minute, tzinfo=TZ))
+        return _by_name(report)["日 K（ETF、ETF 持股、回測名單）"]
+
+    during = check(15, 23)
+    assert during["status"] == "ok" and during["extra"]["behind"] == []
+    assert "3/3 檔" in during["detail"] and "不計入：GONE" in during["detail"]
+    late = check(18, 0)
+    assert late["status"] == "fail" and late["extra"]["behind"] == ["B", "C"]
+    assert late["extra"]["retired"] == ["GONE"]
+
+    def collected(finished_at, fetched=("A",)):
+        path = root / "data/daily_research/2026-11-17/daily-inputs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"finished_at": finished_at, "extended": {
+            "target_date": "2026-11-17", "fetched": list(fetched), "pending": ["B", "C"]}}), encoding="utf-8")
+
+    collected("2026-11-17T16:00:00+08:00")      # 12-23 到 16:1x 才補齊：過了期限但還在進行，不算異常
+    running = check(16, 5)
+    assert running["status"] == "ok" and "剩 2 檔" in running["detail"]
+    assert check(16, 45)["status"] == "fail"    # 收集停住
+    collected("2026-11-17T16:00:00+08:00", fetched=())
+    assert check(16, 5)["status"] == "fail"     # 最近一輪一檔都沒抓到

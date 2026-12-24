@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from bot.daytrade_paper import context as context_module
-from bot.daytrade_paper import feed, report, rules
+from bot.daytrade_paper import feed, quality, report, rules
 from bot.daytrade_paper.engine import Engine
 from bot.daytrade_paper.reasons import LocalNews, ReasonSummarizer, material_news_lookup
 from bot.daytrade_paper.store import BASE_REL, DayStore
@@ -84,6 +84,7 @@ class Session:
         for trigger in records["triggers"]:
             trigger["reason"]["model"] = self.summarizer.get(trigger) or (
                 {"status": "disabled"} if not self.summarizer.enabled else {"status": "not_queried"})
+        quality.mark(self.root, self.date, records["triggers"])
         records["model_calls"] = self.summarizer.calls
         records["smile_exits"] = [e for e in self.events if e["kind"] == "smile_exit"]
         records["ticks"] = self.ticks

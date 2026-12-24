@@ -265,7 +265,7 @@ def verify_against_price_history(db, symbol: str) -> List[dict]:
     results = []
     for ev in load_events(db, symbol):
         cur = db.conn.execute(
-            "SELECT date, close FROM price_history WHERE symbol = ? AND date < ? "
+            "SELECT date, close FROM price_history WHERE symbol = ? AND date < ? AND close > 0 "
             "ORDER BY date DESC LIMIT 1",
             (symbol, ev["ex_date"]),
         )

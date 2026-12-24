@@ -5,6 +5,7 @@
 送一則恢復。通知紀錄寫在 data/watchdog_notify.json；沒有任何頻道送出時保留舊紀錄，下一輪再送。
 看門狗被工作排程器限制 1 分鐘，所以任一頻道送到就先寫紀錄；超過 SEND_BUDGET_SECONDS 就不再送其餘頻道，
 下一次通知由沒輪到的頻道先送。
+排程器正常、但系統異常檢查（health_notify）超過一小時沒有完成時也通知：它自己壞掉時不會有任何其他通知。
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from bot.health_notify import _deliver
+from bot.health_notify import STATE_REL as HEALTH_STATE_REL, _deliver, _queue
 from bot.runtime_state import FileLock, atomic_json, read_json
 from bot.scheduler_watchdog import _OK_STATUSES, epoch
 from bot.utils import get_logger, now_tw
@@ -22,7 +23,8 @@ STATE_REL = "data/watchdog_notify.json"
 LOCK_REL = "data/.watchdog_notify.lock"
 REMIND_SECONDS = 24 * 3600
 SEND_BUDGET_SECONDS = 20.0  # 只在送每個頻道之前檢查；頻道自己的請求逾時（10 秒、會重試）這裡改不了
-SERVICE_LABELS = {"scheduler": "排程器", "model": "模型服務"}
+SERVICE_LABELS = {"scheduler": "排程器", "model": "模型服務", "health": "系統異常檢查"}
+HEALTH_STALE_SECONDS = 3600
 # 過渡狀態：還看不出好壞，不發異常、也不當成恢復，紀錄維持原樣。
 # starting 是啟動寬限期、suspect 是等第二次觀察、waiting_for_job 是研究還在期限內。
 # 不排除的話一次重啟會連發 suspect、recovering、starting、恢復四則，開機後也會多一則。
@@ -77,6 +79,30 @@ def plan(services: Dict[str, dict], previous: Dict[str, dict],
     return "\n".join([f"看門狗｜{now:%H:%M}", *lines]), records
 
 
+def health_service(root: Path, services: Dict[str, dict], now: dt.datetime, settings: Any = None) -> Optional[dict]:
+    """系統異常檢查還有沒有在跑；排程器不正常、剛啟動，或這個檢查沒有啟用時回 None（不判斷）。"""
+    if (services.get("scheduler") or {}).get("status") != "healthy":
+        return None
+    checked = epoch(read_json(root / HEALTH_STATE_REL).get("checked_at"))
+    if not checked:
+        return None
+    if now.timestamp() - checked <= HEALTH_STALE_SECONDS:
+        return {"status": "healthy"}
+    config = read_json(root / "data/scheduler_status.json").get("config") or {}
+    if now.timestamp() - epoch(config.get("started_at")) <= HEALTH_STALE_SECONDS:
+        return None
+    if settings is None:  # 只有看起來停掉時才讀設定
+        from bot.config import Settings
+        settings = Settings(_env_file=str(root / ".env"))  # type: ignore[call-arg]
+    interval = getattr(settings, "scheduler_health_notify_interval_min", 15)
+    if not getattr(settings, "scheduler_health_notify_enabled", True) or interval <= 0:
+        return None
+    if now.timestamp() - checked <= 3 * interval * 60:
+        return {"status": "healthy"}
+    return {"status": "stopped", "reason": f"最後完成 {dt.datetime.fromtimestamp(checked, now.tzinfo):%m-%d %H:%M}，"
+                                           "期間的異常不會有通知", "action": "none"}
+
+
 def run(root: Path, services: Dict[str, dict], *, settings: Any = None, telegram: Any = None,
         discord: Any = None, now: Optional[dt.datetime] = None,
         clock: Callable[[], float] = time.monotonic) -> str:
@@ -84,6 +110,9 @@ def run(root: Path, services: Dict[str, dict], *, settings: Any = None, telegram
     root = Path(root)
     now = now or now_tw()
     started = clock()
+    health = health_service(root, services, now, settings)
+    if health:
+        services = {**services, "health": health}
     with FileLock(root / LOCK_REL):
         saved = read_json(root / STATE_REL)
         stored = saved.get("services") if isinstance(saved, dict) else None
@@ -107,21 +136,26 @@ def run(root: Path, services: Dict[str, dict], *, settings: Any = None, telegram
             telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id, logger=logger)
         if discord is None:
             from bot.discord_notify import category_notifier
-            discord = category_notifier(settings, "system", logger)
+            discord = category_notifier(settings, "system", logger, root=root)
         channels = [(name, channel) for name, channel in (("telegram", telegram), ("discord", discord))
                     if getattr(channel, "enabled", False)]
         channels.sort(key=lambda item: item[0] != send_first)
-        delivered, skipped = False, None
+        delivered, skipped, failed = False, None, []
         for index, (name, channel) in enumerate(channels):
             if index and clock() - started >= SEND_BUDGET_SECONDS:
                 skipped = name
                 logger.warning("看門狗通知已超過 %.0f 秒，這一輪不再送 %s", SEND_BUDGET_SECONDS, name)
                 break
-            if _deliver(text, [channel], logger) and not delivered:
+            sent = _deliver(text, [channel], logger)
+            if not sent:
+                failed.append(channel)
+            if sent and not delivered:
                 delivered = True
                 save(records, None)  # 先寫再送下一個：行程中途被結束時，下一輪不會重送已送到的
         if skipped:
             save(records if delivered else previous, skipped)
-        if not delivered:
+        if delivered:
+            _queue(failed, text)  # 不會再試的頻道：排程器的系統異常檢查會補送
+        else:
             logger.warning("沒有任何頻道送出看門狗通知，下一輪再送")
         return text

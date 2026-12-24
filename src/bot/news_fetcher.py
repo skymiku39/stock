@@ -74,7 +74,7 @@ class NewsItem:
 # ----------------------------------------------------------------------
 
 
-_TICKER_RE = re.compile(r"\(([0-9]{4,6}[A-Z]?)-?T?W?\)")
+_TICKER_RE = re.compile(r"\(([0-9]{4,6}[A-Z]?)(-?T?W?)\)")
 _PURE_TICKER_RE = re.compile(r"\b([0-9]{4,6})\b")
 
 
@@ -94,6 +94,8 @@ def _extract_tickers(text: str) -> List[str]:
     out: List[str] = []
     for m in _TICKER_RE.finditer(text or ""):
         t = m.group(1)
+        if not m.group(2) and re.fullmatch(r"(?:19|20)\d\d", t):
+            continue                    # 「(2027)」是年份，不是 2027 大成鋼；代號會寫成 (2027-TW)
         if t not in out:
             out.append(t)
     if not out:
