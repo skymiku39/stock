@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import requests
 
-from bot import discord_channels, discord_conversation, discord_ops, discord_panel, watch_control
+from bot import discord_channels, discord_conversation, discord_ops, discord_panel, notify_audit, watch_control
 from bot.discord_notify import API_BASE, parse_ids
 from bot.process_lock import ProcessLock, busy_message
 from bot.runtime_state import atomic_json, read_json
@@ -72,6 +72,9 @@ NO_THREAD = ("\n（我在這個頻道沒有開討論串的權限，所以直接�
 SYMBOL = re.compile(r"^\d{4,6}[A-Za-z]?$")
 RESEARCH_LOOKBACK_DAYS = 45        # 研究報告最多往回找幾天
 DISCLAIMER = "資料整理，不是買賣建議。"
+RESOURCES = {"fundamental": "基本面", "technical": "技術面", "chips": "籌碼", "etf": "ETF 持股", "taifex": "期貨與選擇權",
+             "macro": "總經", "news": "新聞", "mops": "重大訊息", "web_search": "網路搜尋", "memory": "過去的研究"}
+JOB_STATES = {"failed": "失敗", "timed_out": "逾時", "blocked": "被擋下", "partial": "部分完成"}
 FINANCIAL_NOTE = "金融保險業的季報欄位正在修正（官方欄位錯位），修好之前不顯示研究內容，以免給錯數字。"
 
 
@@ -527,8 +530,8 @@ class Desk:
             head.append(f"（接續前面的問題，我理解成：{question}）")
         lines = [result.answer]
         if result.status != "answered":
-            reasons = "；".join(str(e) for e in result.verification.errors)[:300]
-            lines.append(f"（沒有通過資料核對，所以不給答案{('：' + reasons) if reasons else ''}）")
+            self.logger.info("AI 提問沒有答案：%s", "；".join(str(e) for e in result.verification.errors)[:500])
+            lines.append(f"（{self._why_no_answer(result)}）")
         ticker = str(getattr(result.plan, "ticker", "") or "")
         if ticker:
             known = self.rows("SELECT industry FROM stock_info WHERE symbol = ?", (ticker,))
@@ -546,6 +549,20 @@ class Desk:
         body = "\n".join(lines)
         return Reply("\n".join(head), [{"description": body if len(body) <= MAX_EMBED else body[:MAX_EMBED - 1] + "…"}],
                      buttons)
+
+    @staticmethod
+    def _why_no_answer(result: Any) -> str:
+        """把核對程式的內部訊息換成看得懂的一句話；原文記在日誌。"""
+        errors = " ".join(str(e) for e in result.verification.errors)
+        runs = getattr(result, "llm_info", None) or {}
+        if "尚未取得必要資源" in errors:
+            missing = [RESOURCES.get(r, r) for r in getattr(result, "pending_resources", None) or [] if r in RESOURCES]
+            return "本機還沒有這題需要的資料" + (f"：{'、'.join(missing)}" if missing else "") + "，所以沒有問模型"
+        if "沒有可用" in errors:
+            return "本機沒有這題用得上的資料，所以沒有問模型"
+        if (runs.get("answer") or {}).get("error"):
+            return "模型這次沒有回應，稍後再問一次"
+        return "模型寫的內容有地方對不上本機資料，所以不給答案；換個說法或問得更具體再試一次"
 
     @staticmethod
     def _ask_buttons(where: Where, ticker: str) -> List[dict]:
@@ -596,10 +613,11 @@ class Desk:
         lines = [f"**系統狀態**\n排程器：{'正常' if age <= 600 else '⚠️ 可能停了'}（最後心跳 {beat}）"]
         jobs = {k: v for k, v in (status.get("jobs") or {}).items() if isinstance(v, dict)}
         running = [k for k, v in jobs.items() if v.get("state") == "running" and k != "discord_chat"]
-        lines.append("執行中：" + ("、".join(running) or "沒有"))
+        lines.append("執行中：" + ("、".join(map(notify_audit.label, running)) or "沒有"))
         recent = (self.now() - dt.timedelta(days=14)).isoformat()
-        bad = [f"・{k}：{v['state']}（{_when(v.get('finished_at'))}）{str(v.get('error') or '')[:100]}"
-               for k, v in jobs.items() if v.get("state") in {"failed", "timed_out", "blocked", "partial"}
+        bad = [f"・{notify_audit.label(k)}：{JOB_STATES[v['state']]}（{_when(v.get('finished_at'))}）"
+               f"{str(v.get('error') or '')[:100]}"
+               for k, v in jobs.items() if v.get("state") in JOB_STATES
                and str(v.get("finished_at") or "") >= recent]
         lines += (["有問題的工作："] + bad[:8]) if bad else ["沒有失敗的工作。"]
         daily = read_json(self.root / "data" / "daily_research" / self.now().date().isoformat() / "status.json", {})

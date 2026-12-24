@@ -98,6 +98,14 @@ def test_price_check_states(root, check, expected):
     assert expected in ops.collection(root, NOW)
 
 
+def test_pipeline_says_when_the_market_is_closed(root):
+    write(root, "config/market_holidays.json", {"closed": [DAY]})
+    write(root, f"data/daily_research/{DAY}/status.json", {**STATE, "completed": 0})
+    write(root, "data/research_paused.json", {"reason": "省費用"})
+    text = ops.pipeline(root, SETTINGS, NOW)
+    assert "今天休市" in text.splitlines()[0] and "暫停前完成" not in text
+
+
 def test_sent_log_lists_titles_misses_and_what_is_waiting(root):
     assert "今天還沒有送出任何通知" in ops.sent_log(root, NOW)
     rows = [{"at": f"{DAY}T{h:02d}:00:00+08:00", "missed": [], "text": f"通知{h}\n內文"} for h in range(17)]

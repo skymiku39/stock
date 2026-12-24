@@ -154,8 +154,36 @@ def test_research_reports_date_and_hides_broken_financials(desk):
                                 "generated_at": "2026-12-22T01:00:00+08:00"}), encoding="utf-8")
     embed = run(desk, "研究 2330", GUEST).embeds[0]
     assert embed["description"] == "摘要" and "2026-12-22 01:00" in embed["footer"]["text"]
-    assert run(desk, "研究 國泰金").text == chat.FINANCIAL_NOTE
-    assert "沒有" in run(desk, "研究 1101").text
+    financial, none = run(desk, "研究 國泰金"), run(desk, "研究 1101")
+    assert financial.text == chat.FINANCIAL_NOTE and "沒有" in none.text
+    assert names_on(financial.components) and names_on(none.components)      # 沒有報告也能接著看報價、公告
+
+
+@pytest.mark.parametrize("errors, extra, expected", [
+    (["尚未取得必要資源: fundamental, chips"], {"pending_resources": ["fundamental", "chips", "ticker_snapshot"]},
+     "本機還沒有這題需要的資料：基本面、籌碼"),
+    (["沒有可用且品質合格的 evidence"], {}, "本機沒有這題用得上的資料"),
+    (["answer 缺少 claims"], {"llm_info": {"answer": {"error": "Timeout: x"}}}, "模型這次沒有回應"),
+    (["claim[0] citation 不存在"], {"llm_info": {"answer": {}}}, "對不上本機資料")])
+def test_a_refused_answer_explains_itself_without_internal_words(desk, monkeypatch, errors, extra, expected):
+    monkeypatch.setattr(Engine, "ask", lambda self, q, **_: SimpleNamespace(
+        answer="目前無法確定。", status="insufficient_evidence", verification=SimpleNamespace(errors=errors), plan=None,
+        citations=[], **extra))
+    text = run(desk, "問 台積電最近月營收成長多少").text
+    assert expected in text and not any(word in text for word in ("evidence", "claim", "fundamental", "Timeout"))
+
+
+def test_status_uses_readable_names_and_says_when_research_is_paused(desk):
+    data = desk.root / "data"
+    day = data / "daily_research" / NOW.date().isoformat()
+    day.mkdir(parents=True)
+    (data / "scheduler_status.json").write_text(json.dumps({"heartbeat_at": NOW.isoformat(), "jobs": {
+        "fundamentals": {"state": "timed_out", "finished_at": NOW.isoformat()}, "macro": {"state": "running"}}}))
+    (day / "status.json").write_text(json.dumps({"requested": 451, "completed": 440, "collection_complete": True}))
+    text = run(desk, "狀態").text
+    assert "執行中：總經資料" in text and "・基本面：逾時" in text and "完成 440／451 檔" in text
+    (data / "research_paused.json").write_text(json.dumps({"reason": "省費用"}), encoding="utf-8")
+    assert "今天的研究：暫停中；資料收集完成" in run(desk, "狀態").text
 
 
 def test_internal_errors_do_not_leak_details(desk):
