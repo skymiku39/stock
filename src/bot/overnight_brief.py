@@ -643,7 +643,7 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                         from bot.discord_notify import DiscordNotifier
                         s = Settings()
                         discord_notifier = DiscordNotifier(s.discord_bot_token, s.discord_user_id,
-                                                           channel_ids=s.discord_channel_ids)
+                                                           channel_ids=s.discord_channel_ids, root=root)
                     if discord_notifier is not None and discord_notifier.enabled:
                         ok = _send_discord(discord_notifier, brief, long_text, out_dir,
                                            followup=only_summary)
@@ -673,7 +673,7 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
             s = Settings()
             senders = {"telegram": TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id),
                        "discord": DiscordNotifier(s.discord_bot_token, s.discord_user_id,
-                                                  channel_ids=s.discord_channel_ids)}
+                                                  channel_ids=s.discord_channel_ids, root=root)}
         for channel, sender in senders.items():
             received = (existing.get("notify_results") or {}).get(channel) == "ok"
             if not received or results.get(channel) == "ok" or sender is None or not sender.enabled:
@@ -693,9 +693,11 @@ def _send_discord(notifier, brief: dict, long_text: str, out_dir: Path, *, follo
     from bot import overnight_brief_rich as rich
 
     if hasattr(notifier, "send_embed"):
+        # 有待補送匣的通知器：卡片只送到一部分目的地時，其餘的之後補送純文字
+        extra = {"fallback_text": long_text} if getattr(notifier, "root", None) else {}
         try:
             if followup:
-                if notifier.send_embed(rich.summary_followup_embed(brief)):
+                if notifier.send_embed(rich.summary_followup_embed(brief), **extra):
                     return True
             else:
                 image = None
@@ -708,7 +710,7 @@ def _send_discord(notifier, brief: dict, long_text: str, out_dir: Path, *, follo
                     image = None
                 name = "overnight.png" if image else ""
                 if notifier.send_embed(rich.build_embed(brief, image_name=name), image=image,
-                                       image_name=name or "overnight.png"):
+                                       image_name=name or "overnight.png", **extra):
                     return True
         except Exception:  # noqa: BLE001
             pass
