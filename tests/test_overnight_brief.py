@@ -820,3 +820,42 @@ def test_candidate_times_from_every_source_are_shown_in_taipei_time():
     from bot.overnight_brief import build_candidates
     [candidate] = build_candidates([(ts, {"title": "Tesla delivers", "url": "u", "published_at": "2026-12-23T18:05:21Z"})])
     assert candidate["published_at"] == "2026-12-24T02:05:21+08:00"
+
+
+def _wrong_snap(**changes):
+    snap = _snap()
+    for symbol, value in changes.items():
+        snap.stocks[symbol].pct_change = value
+    return snap
+
+
+def test_wrong_morning_numbers_are_corrected_once_and_the_summary_is_rewritten(tmp_path):
+    tg, dc, calls = FakeTelegram(), FakeTelegram(), []
+
+    def summarize(brief):
+        tsm = next(r for r in brief["market"]["stocks"] if r["symbol"] == "TSM")["pct_change"]
+        calls.append(tsm)
+        return {"status": "ok", "headline": f"台積電 ADR {tsm:+.1f}%", "points": [{"text": "x"}]}
+
+    kw = dict(notifier=FakeNotifier(), telegram_notifier=tg, discord_notifier=dc, summarize=summarize)
+    _brief(tmp_path, _t(24, 8), snap=_wrong_snap(TSM=-2.29), **kw)
+    dc.ok = False
+    fixed = _brief(tmp_path, _t(24, 8, 50), slot="preopen", **kw)
+    assert calls == [-2.29, 3.2] and fixed["summary"]["headline"] == "台積電 ADR +3.2%"
+    assert "台積電 ADR：-2.29% → +3.20%" in tg.sent[-1] and tg.sent[-1].startswith("更正")
+    assert fixed["correction"]["results"] == {"telegram": "ok", "discord": "failed"}
+    dc.ok = True
+    again = _brief(tmp_path, _t(24, 9), slot="preopen", **kw)      # 只補送失敗的頻道
+    assert again["correction"]["results"] == {"telegram": "ok", "discord": "ok"}
+    _brief(tmp_path, _t(24, 9, 30), slot="preopen", **kw)
+    assert [sum(t.startswith("更正") for t in n.sent) for n in (tg, dc)] == [1, 2] and len(calls) == 2
+
+
+def test_new_session_prices_are_not_reported_as_a_correction(tmp_path):
+    tg = FakeTelegram()
+    _brief(tmp_path, _t(24, 8), notifier=FakeNotifier(), telegram_notifier=tg)
+    snap = _wrong_snap(TSM=-5.0)
+    for quote in [*snap.indices.values(), *snap.stocks.values()]:
+        quote.source_date = "2026-11-24"
+    _brief(tmp_path, _t(24, 23), slot="preopen", snap=snap, notifier=FakeNotifier(), telegram_notifier=tg)
+    assert not [t for t in tg.sent if t.startswith("更正")]

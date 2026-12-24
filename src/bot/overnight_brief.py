@@ -394,6 +394,37 @@ def notification_text(brief: dict) -> str:
     return "\n".join(lines)
 
 
+CORRECTION_PCT = 0.5  # 漲跌幅和已送出的差到幾個百分點就算送錯
+
+
+def quote_corrections(sent: Any, market: dict, expected_date: str) -> list:
+    """比對先前那次與這次的漲跌幅，回傳 [{name, old, new}]。
+
+    同一天重抓後數字變了（來源補上漏掉的日線，或上次還是前一天的行情），表示先前送出的是錯的。
+    日期晚於 expected_date 的是新一天的盤中價，不是更正。
+    """
+    if not isinstance(sent, dict) or sent.get("status") != "ok" or market["status"] != "ok":
+        return []
+    before = {r.get("symbol"): r for r in (sent.get("indices") or []) + (sent.get("stocks") or [])}
+    out = []
+    for row in market["indices"] + market["stocks"]:
+        old = (before.get(row["symbol"]) or {}).get("pct_change")
+        if old is not None and row["source_date"] <= expected_date and abs(old - row["pct_change"]) >= CORRECTION_PCT:
+            out.append({"name": row["name"], "old": round(old, 2), "new": round(row["pct_change"], 2)})
+    return out
+
+
+def correction_text(brief: dict) -> str:
+    lines = [f"更正｜美股隔夜重點（{brief['date'][5:]}）", "先前那則的漲跌幅有誤，請以這則為準："]
+    lines += [f"- {c['name']}：{c['old']:+.2f}% → {c['new']:+.2f}%" for c in brief["correction"]["quotes"]]
+    summary = brief["summary"]
+    if summary.get("status") == "ok" and summary.get("headline"):
+        lines.append(f"重寫後的摘要：{summary['headline']}")
+    else:
+        lines.append("先前的文字摘要是照錯的數字寫的，請忽略。")
+    return "\n".join(lines)
+
+
 US_SENTIMENT_NO_DATA = "無資料"
 US_SENTIMENT_NOTE = "Marketaux 個股隔夜情緒，分數由 Marketaux 計算、方法不透明，僅供參考，不進交易規則"
 
@@ -534,7 +565,11 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
         "summary_notify_results": dict(existing.get("summary_notify_results") or {}),
     }
     previous = existing.get("summary")
-    if isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points"):
+    corrections = quote_corrections(existing.get("market"), market, expected_date)
+    earlier_correction = existing.get("correction") if isinstance(existing.get("correction"), dict) else {}
+    brief["correction"] = {"quotes": corrections, "results": {}} if corrections else earlier_correction
+    if (isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points")
+            and not corrections):
         brief["summary"] = previous  # 當天已有成功的摘要就沿用，不再花一次模型額度
     elif summarize is not None:
         try:
@@ -626,6 +661,27 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                 brief["notified_at"] = at
             if has_summary and not brief["summary_notified_at"]:
                 brief["summary_notified_at"] = at
+
+    if notify and brief["correction"].get("quotes"):
+        # 已經收到錯誤數字的頻道才需要更正；這次才收到完整一則的頻道，內容已經是對的
+        results = brief["correction"]["results"]
+        senders = {"telegram": telegram_notifier, "discord": discord_notifier}
+        if default_telegram:
+            from bot.config import Settings
+            from bot.discord_notify import DiscordNotifier
+            from bot.notifier import TelegramNotifier
+            s = Settings()
+            senders = {"telegram": TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id),
+                       "discord": DiscordNotifier(s.discord_bot_token, s.discord_user_id,
+                                                  channel_ids=s.discord_channel_ids)}
+        for channel, sender in senders.items():
+            received = (existing.get("notify_results") or {}).get(channel) == "ok"
+            if not received or results.get(channel) == "ok" or sender is None or not sender.enabled:
+                continue
+            try:
+                results[channel] = "ok" if sender.send_plain(correction_text(brief)) else "failed"
+            except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗；下一次執行會再試
+                results[channel] = "failed"
 
     atomic_json(out_dir / f"{day}.json", brief)
     atomic_json(out_dir / "latest.json", brief)
