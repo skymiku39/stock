@@ -224,8 +224,8 @@ def run(root: Path, *, settings: Any = None, telegram: Any = None, discord: Any 
             from bot.notifier import TelegramNotifier
             telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
         if discord is None:
-            from bot.discord_notify import owner_notifier
-            discord = owner_notifier(settings.discord_bot_token, settings.discord_user_id)
+            from bot.discord_notify import category_notifier
+            discord = category_notifier(settings, "system")
         if not _deliver(text, [telegram, discord], logger):
             logger.warning("沒有任何頻道送出系統異常通知，下一輪再送")
             for key in to_announce + to_remind:

@@ -265,6 +265,12 @@ class Settings(BaseSettings):
     discord_channel_ids: str = ""  # 伺服器頻道 ID，可用逗號分隔填多個；頻道裡的人都看得到（只收美股隔夜重點）
     # 模擬盤交易事件另外送的頻道（可多個；留空＝只私訊擁有者）。只在 SIMULATION=true 時使用
     discord_trade_channel_ids: str = ""
+    # 依工作類別加送的頻道（各自可多個、用逗號分隔；留空＝那一類只私訊擁有者）。見 bot/discord_notify.py 的 CATEGORIES
+    discord_channel_intraday: str = ""    # 盤中提醒：模擬盤交易事件（只在 SIMULATION=true；券商實際庫存的盯盤提醒不送頻道）
+    discord_channel_collection: str = ""  # 資料抓取：每日資料收集的結果
+    discord_channel_analysis: str = ""    # 資料分析：每日研究摘要（完成檔數、沿用檔數、模型用量）
+    discord_channel_system: str = ""      # 系統狀態：系統異常、看門狗
+    discord_channel_dev: str = ""         # 開發紀錄：開發與測試結果（python -m bot.discord_notify --category dev）
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---
     local_notify_enabled: bool = True
 

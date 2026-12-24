@@ -16,6 +16,10 @@
   每日研究摘要、系統異常、看門狗通知。
 - 私訊擁有者，另外加送 `DISCORD_TRADE_CHANNEL_IDS`：模擬盤的交易事件（`SIMULATION=true` 時；
   真實委託只私訊擁有者）。
+- 依工作類別加送的頻道（`category_notifier`；設定留空就只私訊擁有者）：`DISCORD_CHANNEL_INTRADAY`
+  模擬盤交易事件、`DISCORD_CHANNEL_COLLECTION` 每日資料收集結果（只送頻道）、`DISCORD_CHANNEL_ANALYSIS`
+  每日研究摘要、`DISCORD_CHANNEL_SYSTEM` 系統異常與看門狗、`DISCORD_CHANNEL_DEV` 開發與測試結果。
+  盯盤提醒（券商實際庫存）不屬於任何類別，一律只私訊。
 - 送所有目的地（直接用 `DiscordNotifier` 帶 `channel_ids`）：美股隔夜重點，以及測試訊息
   （`--test`、儀表板）。`DISCORD_CHANNEL_IDS` 的頻道只會收到這兩類。
 
@@ -269,6 +273,26 @@ def owner_notifier(bot_token: str = "", user_id="", logger=None, **kwargs) -> Di
     return DiscordNotifier(bot_token, (parse_ids(user_id) or [""])[0], logger, **kwargs)
 
 
+# 工作類別 -> Settings 欄位（頻道 ID，可多個）。頻道由使用者自己填，沒填的類別只私訊擁有者。
+CATEGORIES = {"intraday": "discord_channel_intraday", "collection": "discord_channel_collection",
+              "analysis": "discord_channel_analysis", "system": "discord_channel_system",
+              "dev": "discord_channel_dev"}
+
+
+def category_channels(settings, category: str) -> str:
+    value = getattr(settings, CATEGORIES[category], "")
+    return value if isinstance(value, str) else ""
+
+
+def category_notifier(settings, category: str, logger=None, *, owner: bool = True, **kwargs) -> DiscordNotifier:
+    """私訊擁有者，另外加送這個類別的頻道；owner=False 時只送頻道（頻道沒設定就是停用）。"""
+    channels = category_channels(settings, category)
+    if not owner:
+        return DiscordNotifier(settings.discord_bot_token, "", logger, channel_ids=channels, **kwargs)
+    return owner_notifier(settings.discord_bot_token, settings.discord_user_id, logger,
+                          channel_ids=channels, **kwargs)
+
+
 def _retry_after(resp) -> Optional[float]:
     try:
         return float(resp.json().get("retry_after"))
@@ -300,10 +324,15 @@ def main(argv=None) -> int:
     configure_utf8_stdio()
     p = argparse.ArgumentParser(description="Discord 通知測試（私訊與頻道每個目的地都送一則）")
     p.add_argument("--test", metavar="訊息", required=True, help="送出的測試訊息")
+    p.add_argument("--category", choices=sorted(CATEGORIES), default=None,
+                   help="只私訊擁有者並加送這個類別的頻道（例如 dev＝開發紀錄）；不給就送所有私訊對象與 DISCORD_CHANNEL_IDS")
     args = p.parse_args(argv)
     s = Settings()
-    n = DiscordNotifier(s.discord_bot_token, s.discord_user_id,
-                        channel_ids=s.discord_channel_ids)
+    if args.category:
+        n = category_notifier(s, args.category)
+    else:
+        n = DiscordNotifier(s.discord_bot_token, s.discord_user_id,
+                            channel_ids=s.discord_channel_ids)
     if not n.enabled:
         print("Discord 未設定（DISCORD_BOT_TOKEN 為空，或 DISCORD_USER_ID、DISCORD_CHANNEL_IDS 都沒填），未送出")
         return 1

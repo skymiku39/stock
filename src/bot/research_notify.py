@@ -74,6 +74,34 @@ def summary_text(state: dict) -> str:
     return "\n".join(lines)
 
 
+def collection_text(state: dict) -> str:
+    """資料抓取頻道用的一則：當天資料收集與官方財務有沒有完成、錯誤與警告各幾則。"""
+    def mark(value):
+        return "完成" if value else ("未完成" if value is False else "尚未執行")
+    errors = [str(e) for e in (state.get("collection_errors") or [])]
+    warnings = [str(w) for w in (state.get("collection_warnings") or [])]
+    lines = [f"資料抓取｜{state.get('date', '')}",
+             f"資料收集：{mark(state.get('collection_complete'))}；官方財務：{mark(state.get('official_complete'))}；"
+             f"當日輸入：{mark((state.get('daily_inputs') or {}).get('complete'))}。",
+             f"錯誤 {len(errors)} 則、警告 {len(warnings)} 則。"]
+    lines += ["錯誤：" + e[:150] for e in errors[:5]]
+    lines += ["警告：" + w[:150] for w in warnings[:5]]
+    return "\n".join(lines)
+
+
+def _notify_collection(root: Path, state: dict, settings: Any) -> None:
+    """每日研究摘要送出時，順便把資料收集結果送到資料抓取頻道（只送頻道；沒設定就不送）。失敗只記日誌。"""
+    try:
+        if settings is None:
+            return
+        from bot.discord_notify import category_notifier
+        channel = category_notifier(settings, "collection", owner=False)
+        if channel.enabled and not channel.send_plain(collection_text(state)):
+            get_logger("research_notify", log_dir=Path(root) / "log").warning("資料抓取頻道沒送出")
+    except Exception:  # noqa: BLE001 - 附帶的通知不能影響主要摘要
+        get_logger("research_notify", log_dir=Path(root) / "log").exception("資料抓取頻道通知失敗")
+
+
 def should_send(previous: dict, state: dict) -> bool:
     if previous.get("date") != state.get("date") or previous.get("kind") not in RANK:
         return True
@@ -112,8 +140,8 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 from bot.notifier import TelegramNotifier
                 telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
             if discord is None:
-                from bot.discord_notify import owner_notifier
-                discord = owner_notifier(settings.discord_bot_token, settings.discord_user_id)
+                from bot.discord_notify import category_notifier
+                discord = category_notifier(settings, "analysis")
         text = summary_text(state)
         results = {}
         for name, channel in zip(CHANNELS, (telegram, discord)):
@@ -141,6 +169,8 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 "每日研究摘要沒送出的頻道：%s", "、".join(failed))
         if "ok" in results.values():
             write_json(path, record)
+            if not retry:
+                _notify_collection(root, state, settings)
         return record
     except Exception:  # noqa: BLE001 - 通知失敗不能讓研究工作失敗
         get_logger("research_notify", log_dir=Path(root) / "log").exception("每日研究摘要通知失敗")
