@@ -88,10 +88,19 @@ def capped_ticker_result(counts, ticker):
             'reason': f"{reason}；當天不同輸入合計已拒收 {total} 次，停到隔天"}
 
 
-def record_rejection(out, today, counts, ticker, fingerprint, reason):
-    """記一次拒收並立刻寫檔（行程中斷也不會少算）；回傳這份輸入當天累計的次數。"""
+class ModelOutputFailure(ValueError):
+    """模型這一次的輸出本身不能用（拒答、在 max_tokens 截斷）：換模型重送有機會改善。"""
+
+
+def record_rejection(out, today, counts, ticker, fingerprint, reason, model_fault=False):
+    """記一次拒收並立刻寫檔（行程中斷也不會少算）；回傳這份輸入當天累計的次數。
+
+    model_fault：這次是模型寫的內容不合格（不是本機的來源稽核對不上）；重送時據此升級模型。
+    """
     entry = counts.setdefault(ticker, {}).setdefault(fingerprint, {'count': 0})
     entry.update(count=entry['count'] + 1, last_reason=reason, last_rejected_at=now_tw().isoformat())
+    if model_fault:
+        entry['model_fault'] = True
     try:
         write_json(Path(out) / REJECTED_COUNTS_FILE,
                    {'date': today, 'limit': REJECTED_OUTPUT_DAILY_LIMIT, 'counts': counts})
@@ -100,11 +109,16 @@ def record_rejection(out, today, counts, ticker, fingerprint, reason):
     return entry['count']
 
 
-def record_failure(out, today, counts, ticker, fingerprint, reason):
-    """記一次失敗（拒答、截斷、執行例外）並立刻寫檔；回傳這份輸入當天累計的失敗次數。"""
+def record_failure(out, today, counts, ticker, fingerprint, reason, model_fault=False):
+    """記一次失敗（拒答、截斷、執行例外）並立刻寫檔；回傳這份輸入當天累計的失敗次數。
+
+    model_fault：拒答或截斷（模型的輸出不能用）；本機的執行例外不算。重送時據此升級模型。
+    """
     entry = counts.setdefault(ticker, {}).setdefault(fingerprint, {'count': 0})
     entry.update(failed_count=entry.get('failed_count', 0) + 1, last_failed_reason=reason,
                  last_failed_at=now_tw().isoformat())
+    if model_fault:
+        entry['model_fault'] = True
     try:
         write_json(Path(out) / REJECTED_COUNTS_FILE,
                    {'date': today, 'limit': REJECTED_OUTPUT_DAILY_LIMIT, 'counts': counts})
@@ -365,8 +379,14 @@ def revalidate(root, items):
 # ----------------------------------------------------------------------
 # 為什麼：這個工作是「照抄來源數字加寫摘要」，寫完由 validate_report 逐字驗證。2026-12-24 抽 50 檔試跑，
 # Haiku 5.5 50/50 通過驗證、摘要數字對得回來源的比例和 Opus 相當，價格是四十分之一。
-# 做法：第一次送出用 RESEARCH_CLAUDE_MODEL；同一檔當天被驗證拒收過或失敗過（拒答、截斷、執行例外），
-# 之後的重送改用 CLAUDE_API_MODEL（原本的模型）。驗證把關品質，便宜模型寫不好的才花貴的錢。
+# 做法：第一次送出用 RESEARCH_CLAUDE_MODEL；同一檔當天因為「模型的輸出不合格」被擋過
+# （validate_report 拒收、拒答、截斷），之後的重送改用 CLAUDE_API_MODEL（原本的模型）。
+# 驗證把關品質，便宜模型寫不好的才花貴的錢。
+# 不升級的情況：送出前來源變動、本機執行例外、來源稽核（verify_saved）對不上、資料庫被鎖。
+# 為什麼：這些換模型也不會好，而失敗是整批 8 檔一起記，照舊規則一次本機問題就把 8 檔送去貴四十倍的模型。
+# RESEARCH_CLAUDE_EFFORT：研究專用模型另外的 effort（空白＝沿用 CLAUDE_API_EFFORT）。
+# 為什麼：2026-12-24 實測 Haiku 在 effort high 下 2 檔輸出 27,423 tokens，8 檔一批有機會撞 max_tokens 被截斷。
+RESEARCH_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
 def research_client(settings, client, root):
@@ -376,15 +396,21 @@ def research_client(settings, client, root):
             or not hasattr(settings, 'model_copy')):
         return client
     from bot.llm_analyzer import GeminiClient
+    update = {'claude_api_model': model}
+    effort = str(getattr(settings, 'research_claude_effort', '') or '').strip().lower()
+    if effort in RESEARCH_EFFORTS:
+        update['claude_api_effort'] = effort
+    elif effort:
+        print(f'WARNING: RESEARCH_CLAUDE_EFFORT={effort!r} is not one of {RESEARCH_EFFORTS}; '
+              'using CLAUDE_API_EFFORT', flush=True)
     cheap = GeminiClient(api_key=settings.gemini_api_key, model=settings.gemini_model,
-                         settings=settings.model_copy(update={'claude_api_model': model}), root=root)
+                         settings=settings.model_copy(update=update), root=root)
     return cheap if cheap.enabled else client
 
 
 def needs_escalation(counts, item):
-    """這一檔今天已經被拒收或失敗過（不分輸入指紋）：重送改用原本的模型。"""
-    entries = counts.get(item['ticker'], {}).values()
-    return any(e.get('count', 0) or e.get('failed_count', 0) for e in entries)
+    """這一檔今天因為模型的輸出不合格被擋過（不分輸入指紋）：重送改用原本的模型。"""
+    return any(e.get('model_fault') for e in counts.get(item['ticker'], {}).values())
 
 
 # ----------------------------------------------------------------------
@@ -1202,18 +1228,20 @@ def _main(argv=None):
         """驗證一批的回覆並寫報告；拒答與截斷整批丟出例外（由 fail_batch 計次）。"""
         # 拒答與截斷只影響這一批：標成失敗（下一輪重試），其餘批次照常進行。
         if info.get('error_kind') == 'content':
-            raise ValueError(str(info.get('error') or 'model refused this batch'))
+            raise ModelOutputFailure(str(info.get('error') or 'model refused this batch'))
         if info.get('truncated'):
-            raise ValueError('model output truncated at max_tokens; batch not parsed')
+            raise ModelOutputFailure('model output truncated at max_tokens; batch not parsed')
         parsed = extract_json(raw or '')
         reports = parsed.get('reports', []) if isinstance(parsed, dict) else []
         revalidate(root, batch)
         for item in batch:
             matches = [r for r in reports if isinstance(r, dict) and r.get('ticker') == item['ticker']]
+            model_fault = True      # validate_report 通過以前的拒收都是模型寫的內容不合格
             try:
                 if len(matches) != 1:
                     raise ValueError('missing or duplicate ticker output')
                 validate_report(matches[0], item)
+                model_fault = False  # 之後是本機的來源稽核與寫檔
                 report = {**matches[0], 'input': item, 'input_receipt': receipt_id,
                           'analysis': item['analysis'], 'conclusions_verified': False,
                           'scope': state['scope'], 'generated_at': now_tw().isoformat()}
@@ -1223,7 +1251,8 @@ def _main(argv=None):
                 state['results'][item['ticker']] = {'status': 'completed', 'evidence_count': len(item['sources'])}
             except (ValueError, TypeError, AttributeError, KeyError, OSError) as exc:
                 fingerprint = item['analysis']['input_fingerprint']
-                count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+                count = record_rejection(out, today, rejected_counts, item['ticker'], fingerprint, str(exc),
+                                         model_fault=model_fault)
                 if rejected_total(rejected_counts, item['ticker']) >= TICKER_REJECTED_DAILY_LIMIT:
                     state['results'][item['ticker']] = capped_ticker_result(rejected_counts, item['ticker'])
                     print(f"{item['ticker']}: output rejected {rejected_total(rejected_counts, item['ticker'])} "
@@ -1244,7 +1273,8 @@ def _main(argv=None):
         # 拒答、截斷、執行例外：這一批每一檔各計一次；滿 FAILED_OUTPUT_DAILY_LIMIT 次就停到隔天。
         for item in batch:
             fingerprint = item['analysis']['input_fingerprint']
-            count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc))
+            count = record_failure(out, today, rejected_counts, item['ticker'], fingerprint, str(exc),
+                                   model_fault=isinstance(exc, ModelOutputFailure))
             if count >= FAILED_OUTPUT_DAILY_LIMIT:
                 state['results'][item['ticker']] = capped_failure(
                     rejected_entry(rejected_counts, item['ticker'], fingerprint))
@@ -1286,12 +1316,12 @@ def _main(argv=None):
             summarize(root, out, state)
             return 3
         todo = step['items']
-    # 今天已經被拒收或失敗過的標的改用原本的模型；其餘用研究專用模型。兩個模型相同（不分級）時 escalated 是空的。
+    # 今天因為模型輸出不合格被擋過的標的改用原本的模型；其餘用研究專用模型。兩個模型相同（不分級）時 escalated 是空的。
     # 在批次階段之後才分：批次晚到的結果仍然可以先收下（那些標的就不在 todo 裡了）。
     escalated = [item for item in todo if first_client is not client and needs_escalation(rejected_counts, item)]
     todo = [item for item in todo if not any(item is e for e in escalated)]
     if escalated:
-        print(f"Escalating {len(escalated)} previously rejected or failed tickers to {client.model}: "
+        print(f"Escalating {len(escalated)} tickers whose model output was rejected or unusable to {client.model}: "
               + ', '.join(i['ticker'] for i in escalated), flush=True)
     number, stop = 0, None
     for group_client, group in ((first_client, todo), (client, escalated)):

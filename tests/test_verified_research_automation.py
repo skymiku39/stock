@@ -845,7 +845,7 @@ def test_first_attempt_uses_the_research_model_and_a_rejected_ticker_is_retried_
     assert seen() == [('cheap', ['1101', '2330', '2454']), ('strong', ['2330'])]
     results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
     assert {r['status'] for r in results.values()} == {'completed'}
-    assert 'Escalating 1 previously rejected or failed tickers to strong: 2330' in capsys.readouterr().out
+    assert 'Escalating 1 tickers whose model output was rejected or unusable to strong: 2330' in capsys.readouterr().out
 
 
 def test_blank_or_identical_research_model_keeps_everything_on_the_main_model(tmp_path, monkeypatch):
@@ -872,3 +872,76 @@ def test_a_failed_batch_is_retried_on_the_main_model(tmp_path, monkeypatch):
     assert seen() == [('strong', ['1101', '2330', '2454'])]     # 便宜模型那次沒有進到內層替身
     results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
     assert {r['status'] for r in results.values()} == {'completed'}
+
+
+def test_a_truncated_batch_is_retried_on_the_main_model(tmp_path, monkeypatch):
+    from bot import llm_analyzer
+    seen, args, out = _tier_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    inner = llm_analyzer.gemini_call
+
+    def generate(prompt, *, client, **kwargs):
+        if client.model == 'cheap':
+            return '{"reports": [', {'truncated': True}
+        return inner(prompt, client=client, **kwargs)
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    main(args)
+    assert seen() == [('strong', ['1101', '2330', '2454'])]
+
+
+def test_a_local_failure_does_not_escalate_the_batch(tmp_path, monkeypatch, capsys):
+    # 模型回覆之後本機出錯（不是模型的輸出不合格）：照樣計失敗、立即重試，但重試留在研究專用模型
+    from bot import llm_analyzer, verified_research_batch as batch
+    seen, args, out = _tier_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    inner, state = llm_analyzer.gemini_call, {'n': 0}
+
+    def generate(prompt, *, client, **kwargs):
+        state['n'] += 1
+        if state['n'] == 1:
+            raise RuntimeError('disk hiccup after the call')
+        return inner(prompt, client=client, **kwargs)
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    main(args)
+    assert seen() == [('cheap', ['1101', '2330', '2454'])]
+    assert 'Escalating' not in capsys.readouterr().out
+    counts = batch.load_rejected_counts(out, batch.now_tw().date().isoformat())
+    assert all(e['failed_count'] == 1 and 'model_fault' not in e for t in counts.values() for e in t.values())
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'completed'}
+
+
+def test_a_source_audit_rejection_does_not_escalate(tmp_path, monkeypatch, capsys):
+    # validate_report 通過、之後的來源稽核（verify_saved）對不上：換模型也不會好，重送留在研究專用模型
+    from bot import verified_research_audit as audit
+    seen, args, out = _tier_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    real, state = audit.verify_saved, {'n': 0}
+
+    def verify(root, report, item):
+        if report['ticker'] == '2330':
+            state['n'] += 1
+            if state['n'] == 1:
+                raise ValueError('evidence links missing')
+        return real(root, report, item)
+    monkeypatch.setattr(audit, 'verify_saved', verify)
+    monkeypatch.setattr('bot.verified_research_batch.verify_saved', verify, raising=False)
+    main(args)
+    assert seen() == [('cheap', ['1101', '2330', '2454']), ('cheap', ['2330'])]
+    assert 'Escalating' not in capsys.readouterr().out
+
+
+def test_research_effort_applies_only_to_the_research_model(monkeypatch, capsys):
+    from bot import llm_analyzer, verified_research_batch as batch
+    built = []
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: built.append(kw['settings']) or SimpleNamespace(
+        enabled=True, _mode='claude', model=kw['settings'].claude_api_model))
+    main_client = SimpleNamespace(_mode='claude', model='strong')
+
+    def settings(effort):
+        return _TierSettings(gemini_api_key='', gemini_model='test', claude_api_model='strong',
+                             claude_api_effort='high', research_claude_model='cheap', research_claude_effort=effort)
+    assert batch.research_client(settings('Medium'), main_client, '.').model == 'cheap'
+    assert built[-1].claude_api_effort == 'medium'
+    batch.research_client(settings(''), main_client, '.')
+    assert built[-1].claude_api_effort == 'high'
+    batch.research_client(settings('turbo'), main_client, '.')     # 不認得的值：警告並沿用主設定
+    assert built[-1].claude_api_effort == 'high'
+    assert 'RESEARCH_CLAUDE_EFFORT' in capsys.readouterr().out

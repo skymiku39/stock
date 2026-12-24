@@ -1054,9 +1054,11 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 檢查時本機資料庫讀不到（被別的工作鎖住）：那一檔這一輪不送模型、不計入每日失敗上限，結果是 `failed`、`local_busy: true`，下一輪再檢查。
 - 已知限制：櫃買估值列裡的每股股利（`DividendPerShare`）跟著估值列一起不比對，股利改變要靠股利表那一列反映；每月營收更正重抓那天國內標的仍會重送一次；當天所有標的都沿用、沒有任何一檔要送時，不會去收尾前一天還沒結束的 Message Batch（要有至少一檔要送才會執行那段）。
 
-**研究專用模型與自動升級（`RESEARCH_CLAUDE_MODEL`，預設 `claude-haiku-5-5`；空白＝不分級）**：`verified_research_batch`（每日研究、`auto_research`、手動執行都算）第一次送出用這個模型；同一檔當天被驗證拒收過、或失敗過（拒答、截斷、執行例外）之後的重送改用 `CLAUDE_API_MODEL`。只在 `LLM_PROVIDER=claude` 時有效；簡報、問答、隔夜重點等其他任務不受影響，仍用 `CLAUDE_API_MODEL`。
+**研究專用模型與自動升級（`RESEARCH_CLAUDE_MODEL`，預設 `claude-haiku-5-5`；空白＝不分級）**：`verified_research_batch`（每日研究、`auto_research`、手動執行都算）第一次送出用這個模型；同一檔當天因為模型的輸出不合格（`validate_report` 拒收、拒答、截斷）被擋過之後的重送改用 `CLAUDE_API_MODEL`。只在 `LLM_PROVIDER=claude` 時有效；簡報、問答、隔夜重點等其他任務不受影響，仍用 `CLAUDE_API_MODEL`。
 - 原因：這個工作是照抄來源數字加寫摘要，寫完由程式逐字驗證。2026-12-24 抽 50 檔試跑，Haiku 5.5 全數通過驗證，摘要裡的數字對得回來源的比例（99.4%）和 Opus（98.7%）相當，價格是四十分之一。
-- 升級看的是當天的拒收／失敗計數檔（`rejected-counts.json`），所以隔天又從便宜的模型開始。日誌會印 `Escalating N previously rejected or failed tickers to <模型>`。
+- 升級看的是當天的拒收／失敗計數檔（`rejected-output-counts.json`）裡各筆的 `model_fault`，所以隔天又從便宜的模型開始。日誌會印 `Escalating N tickers whose model output was rejected or unusable to <模型>`。
+- 不升級的情況：送出前來源變動、本機執行例外、來源稽核（`verify_saved`）對不上、資料庫被鎖。這些換模型也不會好；失敗是整批一起記，2026-12-24 以前的規則會因為一次本機問題把整批 8 檔送去貴四十倍的模型。它們仍照原本的每日上限計次與重試，只是重試留在研究專用模型。
+- `RESEARCH_CLAUDE_EFFORT`（預設空白＝沿用 `CLAUDE_API_EFFORT`）：研究專用模型另外的 effort。2026-12-24 實測 Haiku 在 `high` 下 2 檔輸出 27,423 tokens，8 檔一批有機會撞 `CLAUDE_API_MAX_TOKENS` 被截斷（截斷會升級）。要調低之前先抽樣確認驗證通過率與摘要數字對得回來源的比例沒有變差；目前沒有量過 `medium`／`low`。
 - 實際用的模型記在各筆呼叫紀錄的 `model`；兩個模型的熔斷狀態共用 `data/llm_availability.json` 一筆（設定鍵含模型名稱），其中一個被限流或餘額不足時，同一輪另一個也不再試。
 - 開了 Message Batches 時，批次用研究專用模型；升級的重送一律同步。
 - 要回到全部用 Opus：`.env` 設 `RESEARCH_CLAUDE_MODEL=`（空白）。
