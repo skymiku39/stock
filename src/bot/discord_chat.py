@@ -1,4 +1,4 @@
-"""Discord 聊天室互動：斜線指令、@機器人提問、私訊提問。通知（單向）在 `bot.discord_notify`。
+"""Discord 聊天室互動：按鈕面板（`bot.discord_panel`）、斜線指令、@機器人提問、私訊提問。通知（單向）在 `bot.discord_notify`。
 
 常駐行程，由排程器的 `discord_chat` 工作托管（有 `DISCORD_BOT_TOKEN` 才排）：
 
@@ -12,7 +12,7 @@
 - 私人內容（庫存、系統狀態、暫停通知）：只有擁有者，而且在頻道裡只能用斜線指令，回覆只有本人看得到。
 
 只讀資料與控制檔，不登入券商、不下單。不需要 Discord 的 Message Content 特權：
-斜線指令、私訊與有 @機器人的訊息，Discord 本來就會把內容給機器人。
+按鈕、斜線指令、私訊與有 @機器人的訊息，Discord 本來就會把內容給機器人。
 
 行程自己會在程式檔或 `.env` 改變後（閒置時）正常結束，排程器一分鐘內用新的重新啟動。
 """
@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import requests
 
-from bot import watch_control
+from bot import discord_panel, watch_control
 from bot.discord_notify import API_BASE, parse_ids
 from bot.process_lock import ProcessLock, busy_message
 from bot.runtime_state import atomic_json, read_json
@@ -55,7 +55,11 @@ FINANCIAL_NOTE = "金融保險業的季報欄位正在修正（官方欄位錯�
 
 
 class ChatError(Exception):
-    """要直接講給使用者聽的錯誤。"""
+    """要直接講給使用者聽的錯誤。choices 是可以改選的股票 [(代號, 名稱)]。"""
+
+    def __init__(self, message: str, choices: Sequence[tuple] = ()):
+        super().__init__(message)
+        self.choices = list(choices)
 
 
 # ---------------------------------------------------------------- 指令定義
@@ -71,23 +75,32 @@ class Command:
     owner_only: bool = False
     asks_model: bool = False
     integer: bool = False
+    title: str = ""                 # 輸入框的標題
+    example: str = ""               # 說明裡的例子
 
 
 COMMANDS = (
-    Command("報價", "查現價（代號或名稱，可一次多檔）", "quote", "股票", "例如 2330，或 2330 2317"),
-    Command("個股", "一檔的現價、近五日、月營收、估值與公告", "stock", "股票", "代號或名稱，例如 2330"),
-    Command("公告", "重大訊息；不填股票就列全市場最新的", "news", "股票", "代號或名稱，可不填", required=False),
-    Command("研究", "最近一份每日研究報告", "research", "股票", "代號或名稱，例如 2330"),
+    Command("報價", "查現價（代號或名稱，可一次多檔）", "quote", "股票", "例如 2330，或 2330 2317",
+            title="查報價", example="2330 2317"),
+    Command("個股", "一檔的現價、近五日、月營收、估值與公告", "stock", "股票", "代號或名稱，例如 2330",
+            title="查個股", example="台積電"),
+    Command("公告", "重大訊息；不填股票就列全市場最新的", "news", "股票", "代號或名稱，可不填", required=False,
+            title="查一檔的公告", example="2330"),
+    Command("研究", "最近一份每日研究報告", "research", "股票", "代號或名稱，例如 2330",
+            title="看研究報告", example="2330"),
     Command("隔夜重點", "最近一份美股隔夜重點", "overnight"),
     Command("問", "用本機資料回答問題（會用到付費模型）", "ask", "問題", "例如 台積電最近月營收成長多少",
-            asks_model=True),
+            asks_model=True, title="問 AI", example="台積電最近月營收成長多少"),
     Command("庫存", "券商庫存快照（只有你看得到）", "holdings", owner_only=True),
     Command("狀態", "排程與資料狀態（只有你看得到）", "status", owner_only=True),
-    Command("暫停通知", "暫停盯盤提醒（只有你能用）", "pause", "分鐘", "1 到 1440", owner_only=True, integer=True),
+    Command("暫停通知", "暫停盯盤提醒（只有你能用）", "pause", "分鐘", "1 到 1440", owner_only=True, integer=True,
+            title="暫停盯盤提醒", example="60"),
     Command("恢復通知", "恢復盯盤提醒（只有你能用）", "resume", owner_only=True),
-    Command("說明", "列出可以用的指令", "help"),
+    Command("面板", "把按鈕面板放到這個頻道並釘選（只有你能用）", "panel", owner_only=True),
+    Command("說明", "可以做什麼、怎麼用，附按鈕", "help"),
 )
 BY_NAME = {c.name: c for c in COMMANDS}
+HELP_WORDS = {"help", "?", "？", "幫助", "選單", "功能", "指令", "menu"}
 
 
 def command_payload() -> List[dict]:
@@ -108,11 +121,11 @@ def command_payload() -> List[dict]:
 def parse_text(text: str) -> tuple:
     """把聊天文字（@機器人或私訊）解析成（指令, 參數）。不是指令、也不是單純的代號就當成提問。"""
     text = " ".join(str(text or "").replace("\u3000", " ").split())
-    if not text:
+    if text.lstrip("/／").lower() in {"", *HELP_WORDS}:
         return BY_NAME["說明"], ""
     head, _, rest = text.lstrip("/／").partition(" ")
     command = BY_NAME.get(head)
-    if command and (rest or not (command.option and command.required)):
+    if command:  # 只打「報價」沒帶股票時，回覆會附輸入按鈕，不當成付費提問
         return command, rest.strip()
     if all(SYMBOL.match(part) for part in text.split()):
         return (BY_NAME["個股"] if " " not in text else BY_NAME["報價"]), text
@@ -125,10 +138,12 @@ def parse_text(text: str) -> tuple:
 class Reply:
     text: str = ""
     embeds: List[dict] = field(default_factory=list)
+    components: List[dict] = field(default_factory=list)
 
     def body(self) -> dict:
         text = self.text if len(self.text) <= MAX_TEXT else self.text[:MAX_TEXT - 1] + "…"
-        return {"content": text, "embeds": self.embeds, "allowed_mentions": {"parse": []}}
+        return {"content": text, "embeds": self.embeds, "components": self.components,
+                "allowed_mentions": {"parse": []}}
 
 
 def _num(value: Any, digits: int = 2) -> str:
@@ -232,7 +247,8 @@ class Desk:
                 raise ChatError(f"找不到「{text[:40]}」，請改用股票代號。")
             if len(found) > 1:
                 names = "、".join(f"{r['symbol']} {r['short_name'] or r['name']}" for r in found[:8])
-                raise ChatError(f"「{text[:40]}」符合不只一檔，請改用代號：{names}{'…' if len(found) > 8 else ''}")
+                raise ChatError(f"「{text[:40]}」符合不只一檔，請改用代號：{names}{'…' if len(found) > 8 else ''}",
+                                [(r["symbol"], r["short_name"] or r["name"]) for r in found[:8]])
         row = found[0]
         return row["symbol"], row["short_name"] or row["name"], row["industry"]
 
@@ -250,7 +266,8 @@ class Desk:
             raise ChatError("一次最多查 10 檔。")
         found = list(dict.fromkeys(self.resolve(p)[:2] for p in (parts or [""])))
         quotes = self.fetch_quotes([s for s, _ in found])
-        return Reply("\n".join(quote_line(s, name, quotes.get(s, {})) for s, name in found))
+        return Reply("\n".join(quote_line(s, name, quotes.get(s, {})) for s, name in found),
+                     components=discord_panel.follow_ups("報價", found[0][0]) if len(found) == 1 else [])
 
     def stock(self, text: str, user_id: str = "") -> Reply:
         symbol, name, industry = self.resolve(text)
@@ -287,7 +304,7 @@ class Desk:
             lines.append("最近公告：")
             lines += [f"・{_when(n['announced_at'])[5:]} {_line(n['subject'], 80)}" for n in news]
         lines.append(DISCLAIMER)
-        return Reply("\n".join(lines))
+        return Reply("\n".join(lines), components=discord_panel.follow_ups("個股", symbol))
 
     def _news_rows(self, symbol: str, limit: int) -> List[sqlite3.Row]:
         where, args = ("WHERE ticker = ? ", [symbol]) if symbol else ("", [])
@@ -305,7 +322,9 @@ class Desk:
         if not found:
             lines.append("資料庫裡沒有這檔的重大訊息。")
         lines.append(f"最近一次收到新公告：{_when(collected) if collected else '從來沒有'}")
-        return Reply("\n".join(lines))
+        more = (discord_panel.follow_ups("公告", symbol) if symbol else
+                [discord_panel.row(discord_panel.button("查某一檔的公告", "公告", style=discord_panel.BLUE, ask=True))])
+        return Reply("\n".join(lines), components=more)
 
     def research(self, text: str, user_id: str = "") -> Reply:
         symbol, name, industry = self.resolve(text)
@@ -326,7 +345,7 @@ class Desk:
         limits = [str(x) for x in report.get("limitations") or []]
         if limits:
             embed["fields"] = [{"name": "資料限制", "value": "\n".join(f"・{x[:180]}" for x in limits[:5])[:1000]}]
-        return Reply(embeds=[embed])
+        return Reply(embeds=[embed], components=discord_panel.follow_ups("研究", symbol))
 
     def overnight(self, text: str = "", user_id: str = "") -> Reply:
         brief = read_json(self.root / "data" / "overnight_brief" / "latest.json", {})
@@ -338,15 +357,17 @@ class Desk:
 
     def help(self, text: str = "", user_id: str = "") -> Reply:
         owner = user_id == self.owner
-        lines = ["**可以這樣用**"]
-        for c in COMMANDS:
-            if c.owner_only and not owner or c.asks_model and not self.may_ask(user_id):
-                continue
-            lines.append(f"・/{c.name}{f' <{c.option}>' if c.option else ''}：{c.description}")
-        lines.append("也可以 @我 或私訊我：只打代號（例如 2330）就回個股整理。")
+        lines = ["**最快的方法：點下面的按鈕**，需要股票時會跳出輸入框，填代號或名稱都可以。", "",
+                 "**或是私訊我、在頻道 @我**，像聊天一樣打字：",
+                 "・`2330` → 個股整理", "・`報價 2330 2317` → 一次看多檔現價"]
         if self.may_ask(user_id):
-            lines.append(f"直接打問題就是 AI 提問。{self._left_note()}")
-        return Reply("\n".join(lines))
+            lines.append(f"・`{BY_NAME['問'].example}` → AI 用本機資料回答（會用到付費模型）{self._left_note()}")
+        lines += ["", "**也有斜線指令**（打 / 就會列出來）："]
+        for c in COMMANDS:
+            if c.handler == "help" or c.owner_only and not owner or c.asks_model and not self.may_ask(user_id):
+                continue
+            lines.append(f"・/{c.name}{f' {c.example}' if c.example else ''}：{c.description}")
+        return Reply("\n".join(lines), components=discord_panel.panel_rows())
 
     # ---- AI 提問 ----
     @property
@@ -465,6 +486,10 @@ class Desk:
         watch_control.set_notify_pause(self.root, None)
         return Reply("盯盤提醒已恢復。")
 
+    def panel(self, text: str = "", user_id: str = "") -> Reply:
+        """在頻道裡放面板由 Dispatcher 處理（要知道是哪個頻道）；其他地方直接附上同樣的按鈕。"""
+        return Reply("點按鈕就能查：", components=discord_panel.panel_rows())
+
     # ---- 入口 ----
     def run(self, command: Command, text: str, user_id: str, *, private: bool) -> Reply:
         """檢查權限後執行。private＝回覆只有本人看得到（私訊，或只有本人可見的斜線回覆）。不拋例外。"""
@@ -475,9 +500,13 @@ class Desk:
                 raise ChatError(f"這是私人內容，請改用斜線指令 /{command.name} 或私訊我。")
             if command.asks_model and not self.may_ask(user_id):
                 raise ChatError("AI 提問會產生費用，目前只開放給擁有者。查資料可以用 /報價、/個股、/公告、/研究、/隔夜重點。")
+            if command.required and command.option and not str(text).strip():
+                return Reply(f"要{command.title}嗎？點下面的按鈕輸入，或直接打「{command.name} {command.example}」。",
+                             components=[discord_panel.row(discord_panel.button(
+                                 command.title, command.name, style=discord_panel.BLUE, ask=True))])
             return getattr(self, command.handler)(text, user_id=user_id)
         except ChatError as exc:
-            return Reply(str(exc))
+            return Reply(str(exc), components=discord_panel.choose(command.name, exc.choices) if exc.choices else [])
         except Exception as exc:  # noqa: BLE001 - 一則訊息出錯不能讓整個機器人停掉；細節只進日誌
             self.logger.exception("指令 %s 執行失敗", command.name)
             busy = isinstance(exc, sqlite3.OperationalError) and "lock" in str(exc).lower()
@@ -494,15 +523,22 @@ class Rest:
         self.logger = logger
 
     def call(self, method: str, path: str, body: Any = None) -> bool:
-        """不拋例外、日誌不記網址（互動網址裡有一次性 token）。限流與 5xx 重試一次。"""
+        return self.send(method, path, body) is not None
+
+    def send(self, method: str, path: str, body: Any = None) -> Optional[dict]:
+        """成功回傳回應內容（沒有內容是空字典），失敗回 None。不拋例外、日誌不記網址（互動網址裡有一次性 token）。限流與 5xx 重試一次。"""
         for attempt in range(2):
             try:
                 resp = self._session.request(method, API_BASE + path, json=body, headers=self._headers, timeout=10)
             except requests.RequestException as exc:
                 self.logger.warning("Discord 連線失敗：%s", type(exc).__name__)
-                return False
+                return None
             if resp.ok:
-                return True
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {}
+                return data if isinstance(data, dict) else {}
             if attempt == 0 and (resp.status_code == 429 or resp.status_code >= 500):
                 try:
                     wait = float(resp.json().get("retry_after") or 1)
@@ -517,7 +553,7 @@ class Rest:
         except (ValueError, AttributeError):
             code = None
         self.logger.warning("Discord 回應 HTTP %s（代碼 %s）", resp.status_code, code)
-        return False
+        return None
 
 
 # ---------------------------------------------------------------- 收到的事件
@@ -533,6 +569,7 @@ class Dispatcher:
         self._busy = 0
         self._lock = threading.Lock()
         self.app_id = self.bot_id = ""
+        self.panel = discord_panel.PinnedPanel(desk.root, rest, logger)
 
     @property
     def idle(self) -> bool:
@@ -562,22 +599,39 @@ class Dispatcher:
         (self._ask_pool if command.asks_model else self._pool).submit(run)
 
     def _interaction(self, data: dict) -> None:
-        body = data.get("data") or {}
-        command = BY_NAME.get(str(body.get("name")))
-        if data.get("type") != 2 or command is None:
+        body, kind = data.get("data") or {}, data.get("type")  # 2 斜線指令、3 按鈕與選單、5 輸入框送出
+        if kind == 2:
+            action, name = "", str(body.get("name"))
+            text = str(((body.get("options") or [{}])[0]).get("value") or "")
+        elif kind in (3, 5):
+            action, name, text = discord_panel.parse_click(body)
+        else:
+            return
+        command = BY_NAME.get(name)
+        if command is None:
             return
         user = str(((data.get("member") or {}).get("user") or data.get("user") or {}).get("id") or "")
-        text = str(((body.get("options") or [{}])[0]).get("value") or "")
-        hidden = command.owner_only or command.handler == "help" or (
+        allowed = (not command.owner_only or user == self.desk.owner) and (
+            not command.asks_model or self.desk.may_ask(user))
+        if allowed and command.option and (action == "open" or action == "cmd" and command.required and not text):
+            self.rest.call("POST", f"/interactions/{data['id']}/{data['token']}/callback",
+                           {"type": 9, "data": discord_panel.modal(command)})
+            return
+        # 從按鈕來的一律只有點的人看得到，釘選面板的頻道才不會被結果洗掉
+        hidden = bool(action) or command.owner_only or command.handler == "help" or (
             command.asks_model and not self.desk.may_ask(user))
         # Discord 要求 3 秒內回應，所以先說「處理中」（在收訊執行緒直接送，不排隊），內容算好再補上
         if not self.rest.call("POST", f"/interactions/{data['id']}/{data['token']}/callback",
                               {"type": 5, "data": {"flags": EPHEMERAL} if hidden else {}}):
             return
-        self.logger.info("指令 /%s（使用者 %s）", command.name, user)
+        self.logger.info("%s %s（使用者 %s）", "面板" if action else "指令", command.name, user)
 
         def work():
-            reply = self.desk.run(command, text, user, private=hidden)
+            if command.handler == "panel" and allowed and data.get("guild_id"):
+                reply = Reply(self.panel.place(str(data["channel_id"]))
+                              or "放不上去：我在這個頻道沒有傳送訊息的權限。")
+            else:
+                reply = self.desk.run(command, text, user, private=hidden)
             self.rest.call("PATCH", f"/webhooks/{self.app_id}/{data['token']}/messages/@original", reply.body())
         self._submit(command, work)
 
@@ -746,6 +800,7 @@ def serve(root: Path, settings: Any, *, max_hours: float, logger) -> int:
                 logger.info("Discord 已連線（伺服器 %d 個）", len(data.get("guilds") or []))
                 if rest.call("PUT", f"/applications/{dispatcher.app_id}/commands", command_payload()):
                     logger.info("斜線指令已註冊 %d 個", len(COMMANDS))
+                dispatcher.panel.refresh((parse_ids(settings.discord_channel_ids) or [""])[0])
             elif kind == "RESUMED":
                 logger.info("Discord 已續傳")
             else:
@@ -779,6 +834,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command, text = parse_text(args.preview)
             body = desk.run(command, text, desk.owner, private=True).body()
             print(body["content"])
+            labels = [item.get("label") or item.get("placeholder") for r in body["components"] for item in r["components"]]
+            if labels:
+                print("按鈕：" + "、".join(labels))
             if body["embeds"]:
                 print(json.dumps(body["embeds"], ensure_ascii=False, indent=1))
             return 0
