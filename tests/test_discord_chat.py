@@ -604,6 +604,16 @@ def test_typing_in_an_ai_thread_counts_only_there_and_only_for_askers(dispatcher
     assert "台積電" in rest.calls[-1][2]["content"] and Engine.calls == 2      # 只打代號是查個股，不花錢
 
 
+def test_a_paid_answer_still_arrives_when_the_conversation_cannot_be_saved(dispatcher, monkeypatch):
+    from bot import discord_conversation
+
+    def full(*_, **__):
+        raise PermissionError("檔案被占用")
+    monkeypatch.setattr(discord_conversation, "atomic_json", full)
+    dispatcher.handle("INTERACTION_CREATE", asked("台積電最近月營收成長多少"))
+    assert "月營收成長" in dispatcher.rest.calls[-1][2]["content"] and dispatcher.rest.calls[-1][1] == "/channels/m2/messages"
+
+
 def test_message_content_switch_is_read_from_the_application_flags():
     rest = FakeRest()
     for flags, expected in ((0, False), (1 << 19, True), (1 << 18, True), (1 << 23, False)):

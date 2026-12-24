@@ -373,8 +373,9 @@ class Desk:
 
     def research(self, text: str, user_id: str = "") -> Reply:
         symbol, name, industry = self.resolve(text)
+        others = discord_panel.follow_ups("研究", symbol)   # 沒有報告時，也能直接看這檔的其他資料
         if "金融" in industry or "保險" in industry:
-            raise ChatError(FINANCIAL_NOTE)
+            return Reply(FINANCIAL_NOTE, components=others)
         base = self.root / "data" / "daily_research"
         today = self.now().date()
         for back in range(RESEARCH_LOOKBACK_DAYS):
@@ -383,14 +384,14 @@ class Desk:
             if isinstance(report, dict) and report.get("summary"):
                 break
         else:
-            raise ChatError(f"最近 {RESEARCH_LOOKBACK_DAYS} 天沒有 {symbol} {name} 的研究報告。")
+            return Reply(f"最近 {RESEARCH_LOOKBACK_DAYS} 天沒有 {symbol} {name} 的研究報告。", components=others)
         embed = {"title": f"研究報告｜{symbol} {name}".strip(), "description": str(report["summary"])[:3500],
                  "footer": {"text": f"產生於 {_when(report.get('generated_at'))}（台灣時間）｜"
                                     f"數字來自官方資料，文字由模型整理｜{DISCLAIMER}"}}
         limits = [str(x) for x in report.get("limitations") or []]
         if limits:
             embed["fields"] = [{"name": "資料限制", "value": "\n".join(f"・{x[:180]}" for x in limits[:5])[:1000]}]
-        return Reply(embeds=[embed], components=discord_panel.follow_ups("研究", symbol))
+        return Reply(embeds=[embed], components=others)
 
     def overnight(self, text: str = "", user_id: str = "") -> Reply:
         brief = read_json(self.root / "data" / "overnight_brief" / "latest.json", {})
@@ -398,7 +399,8 @@ class Desk:
             raise ChatError("還沒有隔夜重點。")
         from bot.overnight_brief_rich import build_embed
         old = brief["date"] != self.now().date().isoformat()
-        return Reply(f"今天還沒有新的隔夜重點，這是 {brief['date']} 的。" if old else "", [build_embed(brief)])
+        return Reply(f"今天還沒有新的隔夜重點，這是 {brief['date']} 的。" if old else "", [build_embed(brief)],
+                     self._links("報價", "個股", "公告"))
 
     def help(self, text: str = "", user_id: str = "", where: Where = HERE) -> Reply:
         owner, asker = user_id == self.owner, self.may_ask(user_id)
@@ -411,12 +413,12 @@ class Desk:
                       f"**AI 問答可以接著問**：在頻道問，我會開一個討論串回答；在討論串裡{how}就能接著問，"
                       "例如「那聯電呢」。私訊裡直接打字就可以。",
                       "每個討論串、每個頻道各是一段對話，互不相干；數字每次重新查，不沿用上一題的。"]
-        lines += ["", "**也有斜線指令**（打 / 就會列出來）："]
-        for c in COMMANDS:
-            if (c.handler == "help" or c.owner_only and not owner
-                    or (c.asks_model or c.handler == "new_topic") and not asker):
-                continue
-            lines.append(f"・/{c.name}{f' {c.example}' if c.example else ''}：{c.description}")
+        lines += ["", "**也有斜線指令**：打 / 就會列出來，附說明，不用記。"]   # Discord 自己會列說明，這裡只給名稱
+        usable = [c for c in COMMANDS if c.handler != "help" and (
+            asker or not (c.asks_model or c.handler == "new_topic"))]
+        lines.append("・查詢：" + " ".join(f"/{c.name}" for c in usable if not c.owner_only))
+        if owner:
+            lines.append("・只有你能用：" + " ".join(f"/{c.name}" for c in usable if c.owner_only))
         return Reply("\n".join(lines), components=discord_panel.panel_rows(where.room))
 
     # ---- 流程（只讀狀態檔，見 bot.discord_ops）----
@@ -602,7 +604,9 @@ class Desk:
         lines += (["有問題的工作："] + bad[:8]) if bad else ["沒有失敗的工作。"]
         daily = read_json(self.root / "data" / "daily_research" / self.now().date().isoformat() / "status.json", {})
         if isinstance(daily, dict) and daily.get("requested"):
-            lines.append(f"今天的研究：完成 {daily.get('completed') or 0}／{daily['requested']} 檔；資料收集"
+            from bot.daily_research import research_pause
+            done = f"完成 {daily.get('completed') or 0}／{daily['requested']} 檔"
+            lines.append(f"今天的研究：{'暫停中' if research_pause(self.root, self.now()) else done}；資料收集"
                          f"{'完成' if daily.get('collection_complete') else '未完成'}")
         paused = watch_control.notify_paused_until(self.root, self.now())
         lines.append(f"盯盤提醒：{f'暫停到 {_when(paused.isoformat())}' if paused else '開啟'}")

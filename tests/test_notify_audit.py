@@ -321,3 +321,17 @@ def test_a_chat_bot_that_lost_discord_is_reported_until_it_is_back(healthy):
     assert audit.chat_problem(healthy, now) == ""
     job("succeeded", "08:00")                                                    # 沒在跑：別的檢查會說
     assert audit.chat_problem(healthy, now) == ""
+
+
+def test_report_opened_early_in_the_day_does_not_call_waiting_work_a_failure(healthy):
+    """總表按鈕隨時能點：剛跨日時，還沒輪到的工作與還沒到期限的通知不能說成沒有執行、沒有送達。"""
+    now, day = at("02:21", "2026-12-25"), dt.date(2026, 12, 25)
+    patch(healthy, "data/scheduler_status.json", lambda s: [job.update(
+        last_success_at=at("00:40", "2026-12-25").isoformat()) for job in s["jobs"].values()])
+    write(healthy, "config/market_holidays.json", {"closed": ["2026-12-25"]})
+    text = audit.report_text(healthy, cfg(), day, now)
+    assert text.splitlines()[0] == "每日工作總表｜2026-12-25｜全部正常" and "今天台股休市。" in text
+    assert "沒有執行" not in text and "沒有送達" not in text and "美股隔夜重點 還沒送（09:10 前）" in text
+    assert "盤中時段才執行" in text and "當日輸入（上次成功 12-25 00:40）" in text
+    text = audit.report_text(healthy, cfg(), day, at("21:30", "2026-12-25"))
+    assert "沒有執行：" in text and "則通知沒送達" in text.splitlines()[0]

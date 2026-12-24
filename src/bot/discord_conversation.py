@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
 
 from bot.runtime_state import atomic_json, read_json
-from bot.utils import now_tw
+from bot.utils import get_logger, now_tw
 
 FOLDER_REL = "data/discord_chat/conversations"
 MAX_TURNS = 3          # 接續時最多帶前幾題的問題
@@ -120,7 +120,7 @@ class Conversations:
             record = self._load(key)
             record["turns"] = [*record["turns"], {"at": self.now().isoformat(timespec="seconds"), "asked": asked,
                                                   "question": question, "status": status}][-KEEP_TURNS:]
-            atomic_json(self._path(key), record)
+            self._save(key, record)
 
     def reset(self, key: str) -> bool:
         """忘掉這段對話問過的問題；原本就沒有回 False。"""
@@ -128,16 +128,23 @@ class Conversations:
             record = self._load(key) if key else {"turns": []}
             if not record["turns"]:
                 return False
-            atomic_json(self._path(key), {**record, "turns": []})
+            self._save(key, {**record, "turns": []})
             return True
 
     def open_thread(self, thread: str, user: str, parent: str) -> None:
         """記下機器人開的討論串，之後在裡面的提問都算同一段對話。"""
         with self._lock:
-            atomic_json(self._path(thread_key(thread)), {
+            self._save(thread_key(thread), {
                 "thread": {"user": user, "parent": parent, "opened_at": self.now().isoformat(timespec="seconds")},
                 "turns": []})
             self._known().add(str(thread))
+
+    def _save(self, key: str, record: dict) -> None:
+        """寫不進去（磁碟滿、檔案被占用）只記日誌：最多是下一題接不上，不能讓已經付費的回答送不出去。"""
+        try:
+            atomic_json(self._path(key), record)
+        except OSError:
+            get_logger("discord_chat").warning("對話紀錄寫不進去", exc_info=True)
 
     def _known(self) -> set:
         if self._threads is None:

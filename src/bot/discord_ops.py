@@ -202,7 +202,7 @@ def _research_line(root: Path, state: dict, now: dt.datetime) -> str:
     paused = research_pause(root, now)
     if paused:
         text = f"暫停中（{' '.join(paused.split())[:60]}），不呼叫模型" + (
-            f"；暫停前完成 {done}／{asked} 檔" if asked else "")
+            f"；暫停前完成 {done}／{asked} 檔" if done else "")
     elif not asked:
         text = "還沒有研究紀錄"
     else:
@@ -259,8 +259,9 @@ def _trouble_lines(root: Path, now: dt.datetime) -> List[str]:
 def pipeline(root: Path, settings: Any, now: dt.datetime, *, asked: int = 0) -> str:
     """今日流程：蒐集、檢核、AI 分析、通知四段各自的狀況，加上目前的系統異常。asked 是今天的 AI 提問次數。"""
     from bot import research_notify
+    from bot.trading_calendar import is_market_closed
     day, state, inputs = _day(root, now)
-    lines = [f"**今日流程｜{now:%Y-%m-%d}**（{now:%H:%M} 的狀況）"]
+    lines = [f"**今日流程｜{now:%Y-%m-%d}**（{now:%H:%M} 的狀況{'，今天休市' if is_market_closed(root, now.date()) else ''}）"]
     if day is None:
         lines += [f"① 蒐集：最近 {LOOKBACK_DAYS} 天都沒有紀錄", "② 檢核：沒有可以核對的資料", "③ AI 分析：沒有紀錄"]
     else:
