@@ -417,6 +417,18 @@ def _fetch_fx_usdtwd_with_meta(
     return None, ""
 
 
+def _fx_close_on(yf_module: Any, day: str, logger: logging.Logger) -> Optional[float]:
+    """day 當天的 USD/TWD；日線沒有那一天時回 None。"""
+    try:
+        hist = yf_module.Ticker("TWD=X").history(period="5d", auto_adjust=False)
+        for index, close in zip(hist.index, hist["Close"]):
+            if _index_date(index) == day and _finite_number(close) and close > 0:
+                return float(close)
+    except Exception:
+        logger.exception("yfinance 抓 TWD=X 的 %s 收盤失敗", day)
+    return None
+
+
 # ----------------------------------------------------------------------
 # 取台股收盤 (用於 ADR 溢價計算)
 # ----------------------------------------------------------------------
@@ -1066,7 +1078,9 @@ def fetch_macro_snapshot(
 
     # ---- ADR 溢價 ----
     # 台股收盤以交易所日報為準：Yahoo 的台股日線常晚一天，2026-12-22～12-24 三檔 ADR 都因此算不出溢價。
+    # 匯率也用 ADR 那一天的；最新匯率常已是隔天的報價，抓不到當天的才用它。
     official_closes: Dict[str, Dict[str, float]] = {}
+    fx_closes: Dict[str, Optional[float]] = {fx_source_date: snap.usdtwd}
     for adr_sym, ratio in ADR_RATIOS.items():
         sq = snap.stocks.get(adr_sym)
         if sq is None or not sq.parent_tw_ticker:
@@ -1082,14 +1096,18 @@ def fetch_macro_snapshot(
             )
         if not tw_price or tw_price <= 0:
             continue
-        fair_tw = sq.price * snap.usdtwd / ratio if ratio and snap.usdtwd else 0
+        if adr_source_date and adr_source_date not in fx_closes:
+            fx_closes[adr_source_date] = _fx_close_on(yf, adr_source_date, log)
+        fx_date = adr_source_date if fx_closes.get(adr_source_date) else fx_source_date
+        fx = fx_closes.get(fx_date)
+        fair_tw = sq.price * fx / ratio if ratio and fx else 0
         if fair_tw <= 0:
             continue
         prem_pct = (fair_tw - tw_price) / tw_price * 100.0
         source_date_map = {
             f"{adr_sym}:adr": adr_source_date,
             f"{adr_sym}:tw": tw_source_date,
-            f"{adr_sym}:fx": fx_source_date,
+            f"{adr_sym}:fx": fx_date,
         }
         temporal_status = classify_source_dates(source_date_map)
         snap.source_dates.update(source_date_map)
@@ -1115,14 +1133,14 @@ def fetch_macro_snapshot(
             adr_symbol=adr_sym,
             adr_price_usd=sq.price,
             tw_price_twd=tw_price,
-            fx_usdtwd=snap.usdtwd,
+            fx_usdtwd=fx,
             adr_ratio=ratio,
             fair_tw_price=round(fair_tw, 2),
             premium_pct=round(prem_pct, 2),
             adr_source_date=adr_source_date,
             tw_source=tw_source,
             tw_source_date=tw_source_date,
-            fx_source_date=fx_source_date,
+            fx_source_date=fx_date,
             temporal_status=temporal_status,
         ))
 
