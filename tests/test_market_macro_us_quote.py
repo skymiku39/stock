@@ -93,3 +93,57 @@ def test_event_news_day_is_taipei_and_never_guessed():
     cutoff = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
     assert _news_published_date("2026-12-23T18:05:21Z", cutoff) == dt.date(2026, 12, 24)
     assert _news_published_date("", cutoff) is None and _news_published_date("昨天", cutoff) is None
+
+
+def _official_taiex(root, rows):
+    from bot.stock_db import StockDB
+
+    db = StockDB.open(root=root)
+    try:
+        db.conn.executemany("INSERT INTO taiex_daily(trade_date, open, high, low, close) VALUES (?, ?, ?, ?, ?)",
+                            [(day, close, close, close, close) for day, close in rows.items()])
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("yahoo, date, prev_date", [
+    ({"2026-12-21": 100.0, "2026-12-22": 90.0}, "2026-12-23", "2026-12-22"),   # Yahoo 晚一天：用官方
+    ({"2026-12-22": 90.0, "2026-12-24": 120.0}, "2026-12-24", "2026-12-23"),   # Yahoo 較新但漏一天：基準用官方
+    ({"2026-12-23": 110.0, "2026-12-24": 120.0}, "2026-12-24", "2026-12-23"),
+    ({}, "2026-12-23", "2026-12-22"),
+])
+def test_taiex_prefers_the_official_close(tmp_path, monkeypatch, yahoo, date, prev_date):
+    monkeypatch.setattr(mm, "now_tw", lambda: dt.datetime(2026, 12, 24, 8, 50))
+    _official_taiex(tmp_path, {"2026-12-22": 90.0, "2026-12-23": 110.0})
+    quote = mm._tw_index_quote(_YF(yahoo), LOG, tmp_path)
+    assert (quote["source_date"], quote["prev_date"]) == (date, prev_date)
+    assert quote["pct_change"] == pytest.approx((quote["price"] / quote["prev_close"] - 1) * 100)
+
+
+def test_taiex_without_official_rows_keeps_yahoo(tmp_path):
+    assert mm._tw_index_quote(_YF({"2026-12-22": 90.0, "2026-12-23": 99.0}), LOG, tmp_path)["price"] == 99.0
+
+
+@pytest.mark.parametrize("spot_date, state", [("2026-12-22", "unknown"), ("2026-12-23", "逆價差")])
+def test_cached_basis_from_different_days_is_cleared_on_load(tmp_path, spot_date, state):
+    day = dt.date(2026, 12, 24)
+    path = mm._cache_path(day, tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    index = {"symbol": "^TWII", "name": "加權", "group": "tw_index", "price": 38667.0, "prev_close": 1.0,
+             "pct_change": 0.0, "volume": 0.0, "fetched_at": "", "source_date": spot_date}
+    path.write_text(json.dumps({"fetched_at": "2026-12-24T08:50:00+08:00", "source_document_id": "x",
+                                "indices": {"^TWII": index},
+                                "futures_basis": {"futures_price": 37391.0, "spot_price": 38667.0, "basis": -1276.0,
+                                                  "basis_pct": -3.3, "state": "逆價差", "asof_date": "20261223"}}),
+                    encoding="utf-8")
+    basis = mm._load_cache(day, tmp_path).futures_basis
+    assert basis.state == state and (basis.basis == 0.0) == (state == "unknown")
+
+
+def test_unknown_basis_is_not_sent_as_zero():
+    from bot.prompt_inputs import macro_view
+
+    basis = {"futures_price": 37391.0, "spot_price": 0.0, "basis": 0.0, "basis_pct": 0.0, "state": "unknown",
+             "asof_date": "20261223", "contract_month": "202701"}
+    assert set(macro_view({"futures_basis": basis})["futures_basis"]) == {"contract_month", "futures_price", "asof_date"}

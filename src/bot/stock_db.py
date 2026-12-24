@@ -2836,7 +2836,8 @@ class StockDB:
         - `limit`：最多回傳筆數 (取最新 N 筆時用)。
         - `ascending=True`：依日期由舊至新；繪圖時較直觀。
         """
-        sql = "SELECT * FROM price_history WHERE symbol = ?"
+        # 沒有成交的日子曾存成收盤價 0（2026-12-24 前的資料），讀出來會拉低均線，一律略過
+        sql = "SELECT * FROM price_history WHERE symbol = ? AND close > 0"
         args: List[Any] = [symbol]
         if start:
             sql += " AND date >= ?"
@@ -2855,7 +2856,7 @@ class StockDB:
         if limit and ascending and not (start or end):
             # 先用 DESC + LIMIT 抓最新 N 筆，再翻轉回 ASC
             sql2 = (
-                "SELECT * FROM price_history WHERE symbol = ? "
+                "SELECT * FROM price_history WHERE symbol = ? AND close > 0 "
                 "ORDER BY date DESC LIMIT ?"
             )
             rows = self.conn.execute(sql2, (symbol, int(limit))).fetchall()

@@ -34,6 +34,7 @@ from bot.cloud_file_cache import (
     write_json_cache as _write_cloud_json_cache,
 )
 from bot.data_quality import persist_source_result, response_to_rows
+from bot.income_statement_check import checked_rows
 from bot.utils import get_logger, mk_folder, now_tw
 
 
@@ -1368,7 +1369,7 @@ def fetch_quarterly_financials_all(
                     market, sector, result.status, result.error,
                 )
                 continue
-            for raw in result.rows:
+            for raw in checked_rows(result.rows, f"quarterly_financials_{market}_{sector}"):
                 # OpenAPI 回應尾端可能帶空白 footer/sentinel rows；
                 # 它們不是公司季報，不應進入品質稽核或快取資料集。
                 identity = (

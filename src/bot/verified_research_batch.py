@@ -282,6 +282,24 @@ def company_rows(source, content):
     return json.loads(content)
 
 
+def ticker_rows(source, raw, ticker):
+    """這家公司在原始檔裡的列；季報先校正錯位的欄名，加減對不起來的不送進模型。"""
+    from bot.income_statement_check import SOURCE_PREFIX, checked_rows
+    rows = matching_rows(raw, ticker)
+    return checked_rows(rows, source.source) if source.source.startswith(SOURCE_PREFIX) else rows
+
+
+def _past_periods_of(source_name, fresh_source_names):
+    """這是歷史回補檔，而且同一種資料今天有收到最新一期。
+
+    過去幾期的月營收、季報不會每天重抓（來源名稱也和每日檔不同），只看「今天有沒有收到」會把它們
+    全部丟掉：2026-12-24 的 243 檔有 241 檔因此最多只剩 4 個月營收、2 季財報，看不出趨勢。
+    """
+    kind = next((k for k in ('monthly_revenue_', 'quarterly_financials_')
+                 if source_name.startswith(k + 'history_') or source_name == k + 'comparative'), None)
+    return kind is not None and any(name.startswith(kind) for name in fresh_source_names)
+
+
 def _financial_period(row):
     if row.get('資料年月'):
         return str(row['資料年月'])
@@ -320,7 +338,7 @@ def collect(root, tickers):
                 for ticker in tickers:
                     prior_periods = periods.setdefault((source.source, ticker), set())
                     current_periods = set()
-                    for record in matching_rows(raw, ticker):
+                    for record in ticker_rows(source, raw, ticker):
                         period = _financial_period(record)
                         if period in prior_periods or (historical and not period):
                             continue
@@ -387,7 +405,7 @@ def revalidate(root, items):
                 raw = resolve_source_document_path(root, source).read_bytes()
                 if hashlib.sha256(raw).hexdigest() != entry['sha256'] or source.content_hash != entry['sha256']:
                     raise ValueError('source changed before model call')
-                if entry['row'] not in matching_rows(company_rows(source, raw), item['ticker']):
+                if entry['row'] not in ticker_rows(source, company_rows(source, raw), item['ticker']):
                     raise ValueError('company row changed before model call')
 
 
@@ -1119,7 +1137,8 @@ def _main(argv=None):
                         if retrieved.tzinfo is None:
                             raise ValueError('retrieval timezone missing')
                         if (retrieved.astimezone(now_tw().tzinfo).date() != now_tw().date()
-                                and not (entry.get('historical') and source.source in fresh_source_names)):
+                                and not (entry.get('historical') and source.source in fresh_source_names)
+                                and not _past_periods_of(source.source, fresh_source_names)):
                             raise ValueError('not collected today')
                         fresh.append(entry)
                     except (ValueError, AttributeError, TypeError) as exc:

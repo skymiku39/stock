@@ -69,7 +69,7 @@ def load_dashboard_inputs(root: Path, source: str):
         histories = {}
         for symbol in symbols:
             rows = connection.execute(
-                "SELECT symbol,date,open,high,low,close,volume FROM price_history WHERE symbol=? ORDER BY date",
+                "SELECT symbol,date,open,high,low,close,volume FROM price_history WHERE symbol=? AND close>0 ORDER BY date",
                 (symbol,)).fetchall()
             if rows:
                 histories[symbol] = [PriceBar(*row) for row in rows]

@@ -131,3 +131,16 @@ def test_no_data_reply_is_not_cached_and_not_a_warning(tmp_path, caplog):
         assert chips._fetch_endpoint("margin_balance", day, root=tmp_path, logger=log,
                                      session=reply({"stat": "OK"})) is None
     assert [r.levelname for r in caplog.records] == ["WARNING"] and "拒絕快取" in caplog.text
+
+
+def test_twse_dealer_total_is_not_the_foreign_dealer_column():
+    """2026-12-23 官方 T86 的 2330：「外資自營商」整欄是 0，自營商合計是 437,845 股。"""
+    fields = ["證券代號", "證券名稱", "外陸資買進股數(不含外資自營商)", "外陸資賣出股數(不含外資自營商)",
+              "外陸資買賣超股數(不含外資自營商)", "外資自營商買進股數", "外資自營商賣出股數", "外資自營商買賣超股數",
+              "投信買進股數", "投信賣出股數", "投信買賣超股數", "自營商買賣超股數", "自營商買進股數(自行買賣)",
+              "自營商賣出股數(自行買賣)", "自營商買賣超股數(自行買賣)", "自營商買進股數(避險)", "自營商賣出股數(避險)",
+              "自營商買賣超股數(避險)", "三大法人買賣超股數"]
+    data = ["2330", "台積電          ", "12,051,404", "15,462,247", "-3,410,843", "0", "0", "0", "383,272", "450,000",
+            "-66,728", "437,845", "126,788", "425,025", "-298,237", "962,150", "226,068", "736,082", "-3,039,726"]
+    row = chips._parse_t86({"fields": fields, "data": [data]})["2330"]
+    assert (row.foreign_net, row.investment_trust_net, row.dealer_net) == (-3410.843, -66.728, 437.845)

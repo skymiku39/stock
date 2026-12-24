@@ -125,7 +125,7 @@ def load(db_path: Path, symbols: Sequence[str], *, start: str = DATA_START, end:
         series = {}
         for sym in wanted + [MARKET_SYMBOL]:
             rows = db.conn.execute(
-                "SELECT date, open, high, low, close, volume FROM price_history WHERE symbol = ? "
+                "SELECT date, open, high, low, close, volume FROM price_history WHERE symbol = ? AND close > 0 "
                 "AND date >= ? AND date <= ? ORDER BY date", (sym, start, end)).fetchall()
             bars = [Bar(str(r[0])[:10], *(float(v) if v is not None else 0.0 for v in r[1:])) for r in rows]
             if not bars:

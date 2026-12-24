@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup
 import requests
 
 from bot.fundamentals_fetcher import _parse_one_revenue, _parse_quarterly_raw, _decumulate_quarterlies
+from bot.income_statement_check import checked_rows
 from bot.runtime_state import atomic_json
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.stock_db import QuarterlyReport
@@ -256,7 +257,7 @@ def backfill_history(root: Path, symbols: list[str], start: str, end: str, *,
                         url, {'year': year, 'quarter': quarter, 'market': market, 'request_method': 'POST'},
                         lambda raw: quarterly_rows(raw, year, quarter, market), refresh=refresh, data=data,
                         delay_seconds=delay_seconds, retries=retries, sleep=sleep or time.sleep)
-                    for raw in rows:
+                    for raw in checked_rows(rows, document.source):
                         symbol = raw['公司代號']
                         if symbol not in targets:
                             continue
