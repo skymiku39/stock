@@ -526,7 +526,7 @@ class AskEngine:
                 "live": False,
             })
         outcomes.extend(local_outcomes)
-        search_terms = [plan.normalized_query, *plan.keywords]
+        search_terms = list(dict.fromkeys([plan.normalized_query, *plan.keywords]))   # 整句常常也在關鍵詞裡，不搜兩次
         search_failures: Dict[str, str] = {}
         search_index = not self._local_data_suffices(plan, local_items)
         for term in search_terms:

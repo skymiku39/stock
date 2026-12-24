@@ -175,6 +175,7 @@ def build_snapshot(
     auto_llm: bool = True,
     macro_cache_only: bool = False,
     allow_live_sources: Optional[bool] = None,
+    past_runs: str = "all",
 ) -> TickerSnapshot:
     """整合所有資料源，組出單一個股快照。
 
@@ -185,6 +186,8 @@ def build_snapshot(
         macro_cache_only: True 時 macro 只讀本地快取，避免快速頁面卡在外部 API。
         allow_live_sources: 預設跟隨 auto_fill_missing；False 時不從 MOPS／
             行事曆組合即時素材。可明確設為 True 單獨允許補抓素材。
+        past_runs: 過去的 pipeline 執行紀錄讀多少。"all" 全部讀（完整的歷史）、"latest" 讀到最近一次有這檔的為止
+            （目前的分析與籌碼相同，只是沒有更早的歷史）、"none" 不讀。紀錄有上千份，全讀要十幾秒。
     """
     log = get_logger("ticker-view")
     if allow_live_sources is None:
@@ -250,7 +253,7 @@ def build_snapshot(
 
     # ---- 2. Pipeline 歷史 ----
     pipeline_dir = project_root / "data" / "pipeline_runs"
-    runs = _list_runs(pipeline_dir)
+    runs = [] if past_runs == "none" else _list_runs(pipeline_dir)
     history: List[HistoryItem] = []
     for run_path in runs:
         run_data = _load_run(run_path)
@@ -295,6 +298,8 @@ def build_snapshot(
             note=(match_analysis.get("label") if match_analysis else "")
                  or (str(match_chip.get("days")) + " 日籌碼" if match_chip else ""),
         ))
+        if past_runs == "latest":
+            break
 
     snap.history = history
 

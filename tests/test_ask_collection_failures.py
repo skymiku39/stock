@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,3 +116,27 @@ def test_the_evidence_index_is_not_searched_when_the_tables_already_answer(engin
     assert searched("2330 月營收") == 0
     assert searched("2330 月營收與籌碼") > 0          # 籌碼沒有：照樣搜尋
     assert searched("2330 月營收與最新公告") > 0
+
+
+def test_questions_read_past_runs_only_for_chips_and_stop_at_the_newest(tmp_path: Path) -> None:
+    """過去的執行紀錄有上千份，每問一題就全部重讀要十幾秒；問答只用得到最近一次的籌碼。"""
+    from bot import ticker_view
+    for day in ("20261222", "20261223", "20261224"):
+        folder = tmp_path / "data" / "pipeline_runs" / day
+        folder.mkdir(parents=True)
+        (folder / "run.json").write_text(json.dumps({"run_id": day, "chip_summaries": [
+            {"ticker": "2330", "days": 5, "foreign_net": int(day)}]}), encoding="utf-8")
+    offline = dict(auto_fill_missing=False, auto_llm=False, macro_cache_only=True, allow_live_sources=False)
+    with patch.object(ticker_view, "_load_run", side_effect=ticker_view._load_run) as load:
+        reads, chips = {}, {}
+        for how in ("all", "latest", "none"):
+            before = load.call_count
+            snap = ticker_view.build_snapshot("2330", tmp_path, past_runs=how, **offline)
+            reads[how], chips[how] = load.call_count - before, (snap.chip_summary or {}).get("foreign_net")
+    assert reads == {"all": 3, "latest": 1, "none": 0}
+    assert chips["latest"] == chips["all"] == 20261224 and chips["none"] is None
+    with patch("bot.ticker_view.build_snapshot", return_value=None) as build:
+        from bot.ask_adapters import collect_snapshot_resource_evidence
+        for needs, how in ((["fundamental"], "none"), (["chips"], "latest")):
+            collect_snapshot_resource_evidence("2330", root=tmp_path, resource_needs=needs)
+            assert build.call_args.kwargs["past_runs"] == how
