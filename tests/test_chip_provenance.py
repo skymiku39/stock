@@ -144,3 +144,24 @@ def test_twse_dealer_total_is_not_the_foreign_dealer_column():
             "-66,728", "437,845", "126,788", "425,025", "-298,237", "962,150", "226,068", "736,082", "-3,039,726"]
     row = chips._parse_t86({"fields": fields, "data": [data]})["2330"]
     assert (row.foreign_net, row.investment_trust_net, row.dealer_net) == (-3410.843, -66.728, 437.845)
+
+
+def test_absent_ticker_needs_every_source_file_of_the_past_days(tmp_path, monkeypatch):
+    """2026-12-25：4192、8084 不在官方檔案裡；但上櫃檔案沒抓到時，仍要當成缺資料重試。"""
+    now = dt.datetime(2026, 12, 25, 0, 35)
+    monkeypatch.setattr(chips, "now_tw", lambda: now)
+    monkeypatch.setattr(chips, "_fetch_endpoint", lambda *a, **kw: None)
+    monkeypatch.setattr(chips, "fetch_daily_chips",
+                        lambda d, **kw: {"2330": chips.ChipDailyRow(ticker="2330")} if d.day < 25 else {})
+    for day in (23, 24):
+        for name in ("qfii_daily", "margin_balance", "tpex_insti", "tpex_margin"):
+            path = chips._cache_path(name, dt.date(2026, 12, day), tmp_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8")
+
+    def absent(ticker):
+        return chips.build_chip_summary(ticker, end_date=now.date(), days=3, root=tmp_path).absent_from_sources
+
+    assert absent("8084") and not absent("2330")
+    chips._cache_path("tpex_insti", dt.date(2026, 12, 24), tmp_path).unlink()
+    assert not absent("8084")

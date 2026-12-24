@@ -141,7 +141,8 @@ def crosscheck(root: Path, date: str, *, expected: Iterable[str] = (),
         if quote["volume"] is not None and volume is not None:
             allowed = max(0.001, abs(quote["volume"]) * (TPEX_VOLUME_TOLERANCE if quote["market"] == "tpex" else 0))
             if abs(float(volume) - quote["volume"]) > allowed + 1e-6:
-                volume_notes.append(dict(symbol=symbol, source=source, db=volume, market=quote["volume"]))
+                volume_notes.append(dict(symbol=symbol, source=source, db=volume, market=quote["volume"],
+                                         exchange=quote["market"]))
     have = {row[0] for row in rows}
     missing = sorted(s for s in expected if s in quotes and s not in have)
     return dict(

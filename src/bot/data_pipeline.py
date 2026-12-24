@@ -520,6 +520,7 @@ def run_full_pipeline(
     # ---- 4. 籌碼面 ----
     chip_map: Dict[str, ChipSummary] = {}
     chip_no_data: List[str] = []
+    chip_absent: List[str] = []
     chip_partial: List[str] = []
     # 籌碼只有 TWSE／TPEx 的資料；海外持股（如 "NVDA US"）一定查不到，
     # 不該每天被當成缺資料而讓收集永遠不完整。
@@ -549,7 +550,7 @@ def run_full_pipeline(
                 )
                 if observed_rows == 0:
                     if expected_rows > 0:
-                        chip_no_data.append(t)
+                        (chip_absent if summary.absent_from_sources else chip_no_data).append(t)
                 elif observed_rows < expected_rows:
                     chip_partial.append(t)
             except Exception as e:
@@ -564,6 +565,14 @@ def run_full_pipeline(
             f"chips: {len(chip_no_data)} 個焦點標的沒有可用交易日資料"
             f"（{sample}{suffix}）；不等於籌碼為 0"
         )
+    if chip_absent:
+        # 官方檔案都抓到了，只是沒有這幾檔：重跑也不會有，不能讓收集整天重跑（2026-12-25 的 4192、8084）
+        sample = ", ".join(chip_absent[:12])
+        suffix = "…" if len(chip_absent) > 12 else ""
+        message = (f"chips: {len(chip_absent)} 個焦點標的不在官方籌碼檔案裡"
+                   f"（{sample}{suffix}）；可能停止交易或沒有法人與信用交易，不等於籌碼為 0")
+        run.warnings.append(message)
+        run.advisory_warnings.append(message)
     # 全市場都沒有籌碼的日子若是「已經過去的交易日」，代表來源中斷（403、逾時），
     # 不是假日也不是盤後尚未公布；這時個股不會被列為缺資料，必須另外擋下。
     market_missing = sorted({

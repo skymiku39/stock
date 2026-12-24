@@ -247,6 +247,33 @@ def collect_extended_prices(root, symbols, target, previous, *, budget=None, del
     return out
 
 
+def refresh_late_volumes(root, crosscheck, previous, *, delay=None):
+    """隔天起重抓成交量與官方日報不同的上市股，每檔每個目標日只試一次；回傳試過的紀錄。
+
+    鉅額交易在 15:00 之後才併進上市成交量，而收盤後抓過的股票不會再抓，要等下一個交易日重抓當月
+    才補正（2026-12-24 有 15 檔偏低，又遇連假，會錯到 12-28 收盤後）。上櫃的差異是統計範圍不同，不用重抓。
+    """
+    target = str(crosscheck.get("date") or "")
+    delay = EXTENDED_DELAY_SECONDS if delay is None else delay
+    out = {"target_date": target,
+           "tried": dict(previous.get("tried", {})) if previous.get("target_date") == target else {}}
+    today = now_tw().date()
+    if not target or target >= today.isoformat():
+        return out
+    for note in crosscheck.get("volume_notes") or []:
+        ticker = note.get("symbol")
+        if note.get("exchange") != "twse" or ticker in out["tried"]:
+            continue
+        try:
+            collect_price(root, ticker, _months_to_fetch(target, today))
+            out["tried"][ticker] = "ok"
+        except Exception as exc:
+            out["tried"][ticker] = str(exc)[:200]
+        if delay > 0:
+            time.sleep(delay)
+    return out
+
+
 def collect_ex_rights(root):
     """更新今年的除權息事件（只存回測名單與低價股名單內的標的）。
 
@@ -366,8 +393,14 @@ def _collect_daily_inputs(root, settings, *, force=False):
         result["extended"] = {"complete": False, "error": str(exc)}
     # 用全市場單日行情核對目標日的日 K（另一個端點）；原始回應有快取，一天只連線一次。
     if target:
+        expected = sorted(set(symbols) | set(extended))
         try:
-            result["crosscheck"] = crosscheck_prices(root, target, expected=sorted(set(symbols) | set(extended)))
+            result["crosscheck"] = crosscheck_prices(root, target, expected=expected)
+            before = previous.get("volume_refresh") or {}
+            result["volume_refresh"] = refresh_late_volumes(root, result["crosscheck"], before)
+            if len(result["volume_refresh"]["tried"]) > (
+                    len(before.get("tried") or {}) if before.get("target_date") == target else 0):
+                result["crosscheck"] = crosscheck_prices(root, target, expected=expected)
         except Exception as exc:
             result["crosscheck"] = {"status": "pending", "date": target, "error": str(exc)}
     # RSS 存檔同樣另外記錄：九十幾個外部來源總有幾個暫時失敗，不該擋住 complete。

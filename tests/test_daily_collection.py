@@ -412,3 +412,23 @@ def test_collect_ex_rights_includes_lowprice_universe(tmp_path, monkeypatch):
         assert sorted(r[0] for r in db.conn.execute("SELECT symbol FROM ex_rights_events")) == ["1101", "2303"]
     finally:
         db.close()
+
+
+def test_late_block_trades_are_refetched_once_the_next_day(tmp_path, monkeypatch):
+    """2026-12-24 的 15 檔上市股：鉅額交易晚併入，隔天休市也要補正；上櫃差異不重抓。"""
+    now = [dt.datetime(2026, 12, 24, 16)]
+    monkeypatch.setattr(collection, "now_tw", lambda: now[0])
+    calls = []
+    monkeypatch.setattr(collection, "collect_price", lambda root, t, months=1: calls.append((t, months)))
+    check = {"date": "2026-12-24", "volume_notes": [
+        {"symbol": "2015", "exchange": "twse"}, {"symbol": "5274", "exchange": "tpex"}]}
+    first = collection.refresh_late_volumes(tmp_path, check, {}, delay=0)
+    assert first["tried"] == {} and calls == []             # 當天官方也還沒併入
+    now[0] = dt.datetime(2026, 12, 25, 0, 30)
+    second = collection.refresh_late_volumes(tmp_path, check, first, delay=0)
+    assert second["tried"] == {"2015": "ok"} and calls == [("2015", 1)]
+    collection.refresh_late_volumes(tmp_path, check, second, delay=0)
+    assert len(calls) == 1
+    now[0] = dt.datetime(2027, 1, 1, 0, 30)                 # 跨月要連上個月一起抓
+    collection.refresh_late_volumes(tmp_path, {**check, "date": "2026-12-31"}, second, delay=0)
+    assert calls[-1] == ("2015", 2)
