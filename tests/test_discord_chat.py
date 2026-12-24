@@ -4,6 +4,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -668,6 +670,40 @@ def test_a_usage_file_that_cannot_be_written_only_blocks_when_there_is_a_cap(des
     desk.settings.discord_ask_daily_limit = limit
     assert ("月營收成長" in run(desk, "問 台積電最近月營收成長多少").text) is answered
     assert Engine.calls == int(answered)
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("月營收 561906541 新台幣千元，營收年增率 63.528513%，月增率 -4.256976%",
+     "月營收 5,619.07 億元，營收年增率 63.53%，月增率 -4.26%"),
+    ("營收 85000 千元", "營收 8,500 萬元"), ("淨損 -300000000 元", "淨損 -3 億元"),
+    ("2330 收 2120 元，EPS 78.75 元，2026-11 年增 5.1%", "2330 收 2120 元，EPS 78.75 元，2026-11 年增 5.1%")])
+def test_answers_show_amounts_people_can_read(raw, shown):
+    assert chat.readable_numbers(raw) == shown
+
+
+def test_the_answer_keeps_the_unit_the_question_asked_for(desk):
+    Engine.answer = "月營收 561906541 新台幣千元"
+    assert "5,619.07 億元" in run(desk, "問 台積電最近月營收是多少").text
+    assert "561906541 新台幣千元" in run(desk, "問 台積電最近月營收是多少千元").text
+
+
+def test_typing_keeps_showing_until_the_answer_is_ready(dispatcher, monkeypatch):
+    monkeypatch.setattr(chat, "TYPING_SECONDS", 0.01)
+    rest, before = dispatcher.rest, threading.active_count()
+
+    def typed():
+        return [c for c in rest.calls if c[1].endswith("/typing")]
+    with dispatcher._typing("c"):
+        deadline = time.monotonic() + 5
+        while len(typed()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert len(typed()) >= 3
+    deadline = time.monotonic() + 5
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    count = len(typed())
+    time.sleep(0.05)
+    assert len(typed()) == count
 
 
 def test_a_question_that_crashed_is_still_remembered(desk, monkeypatch):

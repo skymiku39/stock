@@ -36,6 +36,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -74,6 +75,7 @@ RESEARCH_LOOKBACK_DAYS = 45        # 研究報告最多往回找幾天
 DISCLAIMER = "資料整理，不是買賣建議。"
 RESOURCES = {"fundamental": "基本面", "technical": "技術面", "chips": "籌碼", "etf": "ETF 持股", "taifex": "期貨與選擇權",
              "macro": "總經", "news": "新聞", "mops": "重大訊息", "web_search": "網路搜尋", "memory": "過去的研究"}
+TYPING_SECONDS = 8   # 「正在輸入」多久補送一次（Discord 顯示十秒）
 JOB_STATES = {"failed": "失敗", "timed_out": "逾時", "blocked": "被擋下", "partial": "部分完成"}
 FINANCIAL_NOTE = "金融保險業的季報欄位正在修正（官方欄位錯位），修好之前不顯示研究內容，以免給錯數字。"
 
@@ -534,7 +536,8 @@ class Desk:
         head = [f"> {asked}"]
         if question != asked:
             head.append(f"（接續前面的問題，我理解成：{question}）")
-        lines = [result.answer]
+        # 問題自己指定了單位（千元、完整金額）就照原文
+        lines = [result.answer if any(w in question for w in ("千元", "完整")) else readable_numbers(result.answer)]
         if result.status != "answered":
             self.logger.info("AI 提問沒有答案：%s", "；".join(str(e) for e in result.verification.errors)[:500])
             lines.append(f"（{self._why_no_answer(result)}）")
@@ -731,6 +734,24 @@ class Rest:
         return None, resp.status_code
 
 
+_THOUSANDS = re.compile(r"(?<![\d.,])(-?\d{5,}(?:\.\d+)?)\s*(?:新台幣)?(千元|元)")
+_LONG_PERCENT = re.compile(r"(?<![\d.,])(-?\d+\.\d{3,})\s*%")
+
+
+def readable_numbers(text: str) -> str:
+    """回答裡的大金額換成億元（不到一億用萬元）、百分比留兩位小數。
+
+    模型必須照抄資料原文才通得過核對，所以在核對之後、顯示之前才由程式換算，數字不會經過模型。
+    """
+    def money(match: "re.Match") -> str:
+        yuan = float(match[1]) * (1000 if match[2] == "千元" else 1)
+        if abs(yuan) < 10_000:
+            return match[0]
+        size, unit = (1e8, "億元") if abs(yuan) >= 1e8 else (1e4, "萬元")
+        return f"{yuan / size:,.2f}".rstrip("0").rstrip(".") + f" {unit}"
+    return _LONG_PERCENT.sub(lambda m: f"{float(m[1]):.2f}%", _THOUSANDS.sub(money, str(text)))
+
+
 def reads_content(rest: Any) -> Optional[bool]:
     """開發者後台有沒有開 Message Content Intent（開了，討論串裡直接打字機器人才收得到內容）；問不到回 None。"""
     app = rest.send("GET", "/applications/@me")
@@ -899,6 +920,21 @@ class Dispatcher:
             self.rest.call("PATCH", original, reply.body())
         self._submit(command, work)
 
+    @contextmanager
+    def _typing(self, channel: str):
+        """回答算好之前，讓對話一直顯示「正在輸入」：Discord 的這個提示十秒就會消失。"""
+        done = threading.Event()
+
+        def keep() -> None:
+            while not done.wait(TYPING_SECONDS):
+                self.rest.call("POST", f"/channels/{channel}/typing")
+        self.rest.call("POST", f"/channels/{channel}/typing")
+        threading.Thread(target=keep, daemon=True).start()
+        try:
+            yield
+        finally:
+            done.set()
+
     def _ask_in_thread(self, data: dict, command: Command, text: str, user: str, where: Where,
                        original: str) -> Optional[Reply]:
         """在頻道裡提問：開討論串、把回答貼進去，原地只留一行指路。回傳 None＝已經處理完。
@@ -913,9 +949,9 @@ class Dispatcher:
             return reply
         self.rest.call("PATCH", original, {"content": f"已開討論串 <#{thread}>，回答會出現在裡面。",
                                            "allowed_mentions": {"parse": []}})
-        self.rest.call("POST", f"/channels/{thread}/typing")
         inside = Where(talk=discord_conversation.thread_key(thread), room="ask", thread=True)
-        reply = self.desk.run(command, text, user, private=True, where=inside)
+        with self._typing(thread):
+            reply = self.desk.run(command, text, user, private=True, where=inside)
         return None if self.rest.call("POST", f"/channels/{thread}/messages", reply.body()) else reply
 
     def _message(self, data: dict) -> None:
@@ -944,16 +980,16 @@ class Dispatcher:
         def work():
             thread = self._thread_on(data, user, text) if asking and not self.desk.ask_blocked() else ""
             if thread:
-                self.rest.call("POST", f"/channels/{thread}/typing")
                 inside = Where(talk=discord_conversation.thread_key(thread), room="ask", thread=True)
-                answer = self.desk.run(command, text, user, private=False, where=inside).body()
+                with self._typing(thread):
+                    answer = self.desk.run(command, text, user, private=False, where=inside).body()
                 if self.rest.call("POST", f"/channels/{thread}/messages", answer):
                     return
                 answer["message_reference"] = {"message_id": data["id"], "fail_if_not_exists": False}
                 self.rest.call("POST", f"/channels/{channel}/messages", answer)   # 貼不進討論串：不能丟掉已付費的回答
                 return
-            self.rest.call("POST", f"/channels/{channel}/typing")
-            body = self.desk.run(command, text, user, private=direct, where=where).body()
+            with self._typing(channel):
+                body = self.desk.run(command, text, user, private=direct, where=where).body()
             body["message_reference"] = {"message_id": data["id"], "fail_if_not_exists": False}
             self.rest.call("POST", f"/channels/{channel}/messages", body)
         self._submit(command, work)

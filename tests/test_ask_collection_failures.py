@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ import pytest
 
 from bot.ask import AskEngine
 from bot.query_plan import plan_query
+from bot.utils import now_tw
 
 
 @pytest.fixture
@@ -95,3 +97,21 @@ def test_follow_up_with_unknown_trace_exits_2_without_traceback(tmp_path: Path, 
     captured = capsys.readouterr()
     assert "找不到 ask trace" in captured.err
     assert "Traceback" not in captured.err
+
+def test_the_evidence_index_is_not_searched_when_the_tables_already_answer(engine: AskEngine) -> None:
+    """索引有幾十萬筆、逐筆比對要好幾分鐘；正式資料表已經有需要的資料時不必搜尋。"""
+    today = now_tw()
+    month = (today.replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+    with engine.db.transaction() as c:
+        c.execute("INSERT INTO monthly_revenue (symbol, year_month, revenue, yoy_pct, quality_status, source_date, "
+                  "retrieved_at) VALUES ('2330', ?, 561906541, 63.53, 'ok', ?, ?)",
+                  (month, today.date().isoformat(), today.isoformat()))
+
+    def searched(question: str) -> int:
+        with patch.object(engine.db, "search_evidence", return_value=[]) as search:
+            pack = engine._collect_evidence(plan_query(question))
+        assert any("561906541" in str(item.get("excerpt")) for item in pack.items)
+        return search.call_count
+    assert searched("2330 月營收") == 0
+    assert searched("2330 月營收與籌碼") > 0          # 籌碼沒有：照樣搜尋
+    assert searched("2330 月營收與最新公告") > 0
