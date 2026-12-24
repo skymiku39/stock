@@ -106,8 +106,8 @@ def run(root: Path, services: Dict[str, dict], *, settings: Any = None, telegram
             from bot.notifier import TelegramNotifier
             telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id, logger=logger)
         if discord is None:
-            from bot.discord_notify import owner_notifier
-            discord = owner_notifier(settings.discord_bot_token, settings.discord_user_id, logger=logger)
+            from bot.discord_notify import category_notifier
+            discord = category_notifier(settings, "system", logger)
         channels = [(name, channel) for name, channel in (("telegram", telegram), ("discord", discord))
                     if getattr(channel, "enabled", False)]
         channels.sort(key=lambda item: item[0] != send_first)

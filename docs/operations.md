@@ -956,6 +956,18 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 `DISCORD_CHANNEL_IDS` 的頻道只會收到美股隔夜重點（與測試訊息）；盯盤提醒（券商實際庫存）、每日研究摘要、系統異常與看門狗通知只私訊 `DISCORD_USER_ID` 的第一個人
 （其他私訊對象收不到這些；`DISCORD_USER_ID` 沒填時這些內容不經 Discord 送出。之後要加第二個私訊對象，要排在自己的 ID 後面）。
 模擬盤的交易事件私訊同一個人，另外送到 `DISCORD_TRADE_CHANNEL_IDS`（可多個；留空就只私訊；想和隔夜重點同一個頻道就填同一個 ID）。
+
+**依工作類別分頻道（選用）**：下面五個設定各填一個（或多個，逗號分隔）頻道 ID，那一類通知就在私訊擁有者之外加送到該頻道；留空＝那一類只私訊。頻道裡的人都看得到內容。
+
+| 設定 | 內容 |
+| :-- | :-- |
+| `DISCORD_CHANNEL_INTRADAY` | 模擬盤交易事件（只在 `SIMULATION=true`；和 `DISCORD_TRADE_CHANNEL_IDS` 並用）。券商實際庫存的盯盤提醒不送頻道 |
+| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（每日研究摘要送出時一起送，只送頻道、不私訊） |
+| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要 |
+| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗 |
+| `DISCORD_CHANNEL_DEV` | 開發與測試結果：`python -m bot.discord_notify --test "<摘要>" --category dev` |
+
+頻道 ID 可以用機器人自己查（`GET /users/@me/guilds`、`GET /guilds/<id>/channels`），不必開 Discord 的開發者模式。改 `.env` 後，盯盤、排程器這類長時間執行的行程要重啟才會讀到；每日研究、系統異常通知每一輪都是新行程，下一輪就生效。
 `SIMULATION=false`（真實委託）時交易事件一律只私訊，不看這個設定。
 送出成功時記一行 `Discord 已送出：<第一行>（送到：私訊 N 個、頻道 M 個）`（卡片是 `Discord 已送出（卡片…）：<標題>（送到：…）`），
 數量只算實際送到的目的地。
@@ -1041,6 +1053,14 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 只有每日研究會沿用（`daily_research` 傳 `--reuse-unchanged`，而且要有 `--execute`）。`auto_research` 與手動執行 `verified_research_batch` 一律照常送模型。
 - 檢查時本機資料庫讀不到（被別的工作鎖住）：那一檔這一輪不送模型、不計入每日失敗上限，結果是 `failed`、`local_busy: true`，下一輪再檢查。
 - 已知限制：櫃買估值列裡的每股股利（`DividendPerShare`）跟著估值列一起不比對，股利改變要靠股利表那一列反映；每月營收更正重抓那天國內標的仍會重送一次；當天所有標的都沿用、沒有任何一檔要送時，不會去收尾前一天還沒結束的 Message Batch（要有至少一檔要送才會執行那段）。
+
+**研究專用模型與自動升級（`RESEARCH_CLAUDE_MODEL`，預設 `claude-haiku-5-5`；空白＝不分級）**：`verified_research_batch`（每日研究、`auto_research`、手動執行都算）第一次送出用這個模型；同一檔當天被驗證拒收過、或失敗過（拒答、截斷、執行例外）之後的重送改用 `CLAUDE_API_MODEL`。只在 `LLM_PROVIDER=claude` 時有效；簡報、問答、隔夜重點等其他任務不受影響，仍用 `CLAUDE_API_MODEL`。
+- 原因：這個工作是照抄來源數字加寫摘要，寫完由程式逐字驗證。2026-12-24 抽 50 檔試跑，Haiku 5.5 全數通過驗證，摘要裡的數字對得回來源的比例（99.4%）和 Opus（98.7%）相當，價格是四十分之一。
+- 升級看的是當天的拒收／失敗計數檔（`rejected-counts.json`），所以隔天又從便宜的模型開始。日誌會印 `Escalating N previously rejected or failed tickers to <模型>`。
+- 實際用的模型記在各筆呼叫紀錄的 `model`；兩個模型的熔斷狀態共用 `data/llm_availability.json` 一筆（設定鍵含模型名稱），其中一個被限流或餘額不足時，同一輪另一個也不再試。
+- 開了 Message Batches 時，批次用研究專用模型；升級的重送一律同步。
+- 要回到全部用 Opus：`.env` 設 `RESEARCH_CLAUDE_MODEL=`（空白）。
+- 已知限制：驗證只檢查結構與 observations 是否逐字對得上來源，不檢查摘要文字的品質；Haiku 的摘要比較長、照欄位逐項寫。
 
 **每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
 - 只有每日研究（`python -m bot.daily_research`，每日全追蹤模式下排程的 `research` 工作就是它；會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。

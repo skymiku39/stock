@@ -361,6 +361,33 @@ def revalidate(root, items):
 
 
 # ----------------------------------------------------------------------
+# 研究專用模型與自動升級（RESEARCH_CLAUDE_MODEL）
+# ----------------------------------------------------------------------
+# 為什麼：這個工作是「照抄來源數字加寫摘要」，寫完由 validate_report 逐字驗證。2026-12-24 抽 50 檔試跑，
+# Haiku 5.5 50/50 通過驗證、摘要數字對得回來源的比例和 Opus 相當，價格是四十分之一。
+# 做法：第一次送出用 RESEARCH_CLAUDE_MODEL；同一檔當天被驗證拒收過或失敗過（拒答、截斷、執行例外），
+# 之後的重送改用 CLAUDE_API_MODEL（原本的模型）。驗證把關品質，便宜模型寫不好的才花貴的錢。
+
+
+def research_client(settings, client, root):
+    """研究第一次送出用的用戶端；不分級時（沒設定、提供者不是 Claude、兩個模型相同）就是 client 本身。"""
+    model = str(getattr(settings, 'research_claude_model', '') or '').strip()
+    if (not model or getattr(client, '_mode', '') != 'claude' or model == getattr(client, 'model', '')
+            or not hasattr(settings, 'model_copy')):
+        return client
+    from bot.llm_analyzer import GeminiClient
+    cheap = GeminiClient(api_key=settings.gemini_api_key, model=settings.gemini_model,
+                         settings=settings.model_copy(update={'claude_api_model': model}), root=root)
+    return cheap if cheap.enabled else client
+
+
+def needs_escalation(counts, item):
+    """這一檔今天已經被拒收或失敗過（不分輸入指紋）：重送改用原本的模型。"""
+    entries = counts.get(item['ticker'], {}).values()
+    return any(e.get('count', 0) or e.get('failed_count', 0) for e in entries)
+
+
+# ----------------------------------------------------------------------
 # 資料沒變就沿用前一份報告（RESEARCH_REUSE_UNCHANGED_DAYS）
 # ----------------------------------------------------------------------
 # 為什麼：2026-12-23 一天 448 檔全部重送（約 US$25），其中 181 檔的輸入和前一天一字不差，
@@ -1245,50 +1272,65 @@ def _main(argv=None):
                 print(f'progress hook failed: {exc}', flush=True)
         print(f'Batch {batch_id}: ' + str({i['ticker']: state['results'][i['ticker']]['status'] for i in batch}), flush=True)
 
+    first_client = research_client(settings, client, root)
     todo = pending
-    if message_batch_enabled(settings, client, requested=args.message_batch):
+    if message_batch_enabled(settings, first_client, requested=args.message_batch):
         hooks = {'accept_reply': accept_reply, 'fail_batch': fail_batch, 'mark_blocked': mark_blocked,
                  'report_progress': report_progress}
         step = run_message_batch(root=root, out=out, today=today, attempt_id=attempt_id,
                                  source_ref=args.source_run or 'explicit', batch_size=args.batch_size,
-                                 todo=pending, state=state, settings=settings, client=client, hooks=hooks)
+                                 todo=pending, state=state, settings=settings, client=first_client, hooks=hooks)
         if step['action'] == 'wait':
             state['updated_at'] = now_tw().isoformat()
             write_json(out / 'status.json', state)
             summarize(root, out, state)
             return 3
         todo = step['items']
-    for offset in range(0, len(todo), args.batch_size):
-        batch = todo[offset:offset + args.batch_size]
-        batch_id = str(offset // args.batch_size + 1).zfill(3)
-        reached_model = False
-        try:
-            revalidate(root, batch)
-            variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
-            with SourceRegistry(root) as registry:
-                receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
-                    source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
-            evidence_ids = [s['evidence_id'] for item in batch for s in item['sources']]
-            reached_model = True
-            raw, info = gemini_call('verified_research_batch', client=client, root=root,
-                metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
-                    'input_source_document_id': receipt.document_id}, **variables)
-            write_json(out / ('response-' + attempt_id + '-' + batch_id + '.json'), {'raw': raw, 'info': info})
-            if info.get('deferred') or info.get('error_kind') in {'quota', 'billing', 'authentication', 'provider'}:
-                mark_blocked(todo[offset:], info.get('error', 'model paused'), info.get('next_retry_at'))
-                break
-            accept_reply(batch, receipt.document_id, raw, info)
-        except Exception as exc:
-            if not reached_model and local_database_busy(exc):
-                # 還沒送模型就被本機資料庫的寫入鎖擋下（別的工作正在寫）：沒有花費、也不是這份輸入的問題，
-                # 不計入每日失敗上限——否則一天被鎖三次，這一批就整天不再研究。照樣標成 failed，讓這一輪回 2 重試。
-                for item in batch:
-                    state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc), 'local_busy': True}
-                print(f"Batch {batch_id}: local database busy before the model call ({exc}); "
-                      'not counted towards the daily failure limit', flush=True)
-            else:
-                fail_batch(batch, exc)
-        report_progress(batch, batch_id)
+    # 今天已經被拒收或失敗過的標的改用原本的模型；其餘用研究專用模型。兩個模型相同（不分級）時 escalated 是空的。
+    # 在批次階段之後才分：批次晚到的結果仍然可以先收下（那些標的就不在 todo 裡了）。
+    escalated = [item for item in todo if first_client is not client and needs_escalation(rejected_counts, item)]
+    todo = [item for item in todo if not any(item is e for e in escalated)]
+    if escalated:
+        print(f"Escalating {len(escalated)} previously rejected or failed tickers to {client.model}: "
+              + ', '.join(i['ticker'] for i in escalated), flush=True)
+    number, stop = 0, None
+    for group_client, group in ((first_client, todo), (client, escalated)):
+        if stop is not None:
+            mark_blocked(group, *stop)      # 前一組已經被擋（限流、餘額、熔斷）：這一組不再試
+            continue
+        for offset in range(0, len(group), args.batch_size):
+            batch = group[offset:offset + args.batch_size]
+            number += 1
+            batch_id = str(number).zfill(3)
+            reached_model = False
+            try:
+                revalidate(root, batch)
+                variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
+                with SourceRegistry(root) as registry:
+                    receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
+                        source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
+                evidence_ids = [s['evidence_id'] for item in batch for s in item['sources']]
+                reached_model = True
+                raw, info = gemini_call('verified_research_batch', client=group_client, root=root,
+                    metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,
+                        'input_source_document_id': receipt.document_id}, **variables)
+                write_json(out / ('response-' + attempt_id + '-' + batch_id + '.json'), {'raw': raw, 'info': info})
+                if info.get('deferred') or info.get('error_kind') in {'quota', 'billing', 'authentication', 'provider'}:
+                    stop = (info.get('error', 'model paused'), info.get('next_retry_at'))
+                    mark_blocked(group[offset:], *stop)
+                    break
+                accept_reply(batch, receipt.document_id, raw, info)
+            except Exception as exc:
+                if not reached_model and local_database_busy(exc):
+                    # 還沒送模型就被本機資料庫的寫入鎖擋下（別的工作正在寫）：沒有花費、也不是這份輸入的問題，
+                    # 不計入每日失敗上限——否則一天被鎖三次，這一批就整天不再研究。照樣標成 failed，讓這一輪回 2 重試。
+                    for item in batch:
+                        state['results'][item['ticker']] = {'status': 'failed', 'reason': str(exc), 'local_busy': True}
+                    print(f"Batch {batch_id}: local database busy before the model call ({exc}); "
+                          'not counted towards the daily failure limit', flush=True)
+                else:
+                    fail_batch(batch, exc)
+            report_progress(batch, batch_id)
     state['ended_at'] = now_tw().isoformat()
     write_json(out / 'status.json', state)
     summary = summarize(root, out, state)

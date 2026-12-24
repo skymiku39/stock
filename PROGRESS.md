@@ -64,6 +64,22 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
 - 2026-12-15 以前的完成紀錄與過程紀錄已搬到 `docs/archive/progress-2026-11-06_2026-12-15.md`（內容沒有改寫）；要查舊決策的原因與數字時再讀。
 
 ## 進行中 / 下一步
+- **2026-12-24 研究預設模型改成 Haiku 5.5，驗證不過或失敗才升級到 `CLAUDE_API_MODEL`（使用者決定「改成 Haiku」）**：新設定 `RESEARCH_CLAUDE_MODEL`（預設 `claude-haiku-5-5`，空白＝不分級）。`verified_research_batch.research_client` 用 `settings.model_copy` 另建一個用戶端；`needs_escalation` 看當天的拒收／失敗計數，重送的那一檔改用原本的模型。只影響 `verified_research_batch`，其他任務仍是 Opus。依據是下面那次 50 檔試跑。用正式設定確認過：主模型 `claude-opus-5-5`、研究模型 `claude-haiku-5-5`，Haiku 健康檢查可用。**12-25 第一晚要看**：沿用檔數、升級檔數（日誌的 `Escalating`）、`llm_usage` 的花費。
+- **2026-12-24 Discord 依工作類別分頻道（使用者：「合併並做分流」；頻道 ID 使用者自己填進 `.env`）**：`discord_notify.category_notifier(settings, 類別)`＝私訊擁有者＋該類別的頻道；設定 `DISCORD_CHANNEL_INTRADAY`／`COLLECTION`／`ANALYSIS`／`SYSTEM`／`DEV`，留空＝只私訊。對應：模擬盤交易事件 → INTRADAY（與既有的 `DISCORD_TRADE_CHANNEL_IDS` 並用）；每日研究摘要 → ANALYSIS；系統異常、看門狗 → SYSTEM；資料收集結果（新訊息 `research_notify.collection_text`，摘要送出時一起送、只送頻道）→ COLLECTION；`python -m bot.discord_notify --test "…" --category dev` → DEV。
+  - 決策：盯盤提醒（券商實際庫存）不屬於任何類別，仍然只私訊。為什麼：12-23 使用者說「庫存都發我」，頻道裡有其他人。每日研究摘要與系統異常原本也只私訊，現在是使用者建了頻道、自己填 ID 才會加送。
+  - 通知整合（#134～#138）另一個對話已在 12-24 11:30 合併進 master（`2d6358a`），這次沒有重做。
+  - 頻道（伺服器「股票投資討論」的「機器人測試專區」）：`#機器人通知`（原有，`DISCORD_CHANNEL_IDS`）、`#盤中提醒`、`#資料抓取`、`#資料分析`、`#系統狀態`、`#開發紀錄`。
+- **2026-12-24 沿用功能已合併到 master（`9f65e48`），12-25 凌晨那一輪開始生效；模型分級試跑與輸入格式量測（都還沒改正式設定）**：
+  - 合併前等 10:52 那一輪研究結束（11:04）才動 master。注意：合併前第二次全套測試和這一輪研究重疊了幾分鐘（沒先看狀態），該輪日誌沒有 `database is locked`。
+  - **第一晚要看**：`data/daily_research/2026-12-25/summary.txt` 的「沿用前一份報告」檔數，與 `status.json` 的 `llm_usage`。
+  - **模型試跑**（腳本與原始結果在 `work/model-trial-2026-12-24/`；抽 50 檔：上市 22、上櫃 6、美股 18、其他 4；提示詞 v1.6、每批 8 檔、effort high；直接呼叫 `ClaudeClient`，沒有寫呼叫紀錄與資料庫；花費約 US$1.4）：
+    - Haiku 5.5：50/50 通過 `validate_report`；輸入 18.7 萬、輸出 24.4 萬 tokens（思考多），US$0.14；摘要平均 531 字，照欄位逐項寫；摘要裡的數字 99.4% 對得回送出的資料。
+    - Sonnet 5.6：50/50 通過；輸出 8.4 萬 tokens，US$1.21；摘要平均 239 字、最好讀，但自己換算單位（例如「-10.02億美元」）與自己算增減的數字較多，對得回來源 84.5%（21 檔有對不回的數字；提示詞明寫不得自行換算）。
+    - Opus 5.5（當天正式報告，同 50 檔）：摘要平均 428 字，98.7%；同樣 50 檔估計約 US$2.3。
+    - 限制：「對得回來源」是程式粗估（摘要裡三位數以上的數字能否在輸入找到，含四捨五入到兩位），不是人工審閱；只有一天、50 檔；`validate_report` 只驗 observations 與結構，不驗摘要文字。
+    - 我的判斷：若要分級，Haiku 當預設、驗證拒收時升級到 Opus 就夠；Sonnet 在這個工作上比 Haiku 貴 9 倍、又比較會自己換算，沒有位置。待使用者決定。
+  - **輸入格式量測**（`messages.count_tokens`，不計費；12-24 的 48 檔，現況 178,804 tokens）：去掉 JSON 空白 −6.4%；再把 `evidence_id` 改成每檔內的短代號共 −15.9%（輸出的 observations 也會跟著變短）；analysis 去掉 `objectives`（`missing` 已列）與 `change` 共 −20.4%；同欄位的列合成表格（欄位名只寫一次）共 −41.6%；再去掉每列重複的代號、名稱、出表日期共 −43.4%。不合成表格、只去空字串欄位是 −27.8%（空字串本身只占 3%，而且提示詞要模型區分「空字串不是零」，不建議去掉）。提示詞固定文字 966 tokens／批，占 2.6%，其中只對美股或 ETF 有用的規則可以按批次內容決定帶不帶，但省得很少。都還沒實作：會動到 `model_view`、`validate_report`、收據稽核（`MODEL_VIEWS` 要再加一版）。
+  - 使用者 12-24 要求：機器人與專案做了什麼、測試結果都發一份到 Discord（已存成記憶，之後不用再問）；想把 Discord 分成不同頻道管理（抓取資料、分析資料…）。目前 `DiscordNotifier` 是所有訊息送到所有目的地，沒有分類；分流要等 `integration/notify-2026-12-23`（#134–#138，同樣改 `discord_notify.py`）合併後再做。今天的摘要已用 `python -m bot.discord_notify --test` 發到私訊與頻道各一個。
 - **2026-12-24 每日研究：資料沒變就沿用前一份報告（分支 `feat/research-reuse-unchanged`，未合併；`RESEARCH_REUSE_UNCHANGED_DAYS` 預設 90，0＝停用）**：
   - 為什麼：使用者反映 API 一天花 US$24。呼叫紀錄顯示全部是每日研究（Opus 5.5，$4／$20）：12-23 是 59 次呼叫、448 檔、輸入 228 萬、輸出 79 萬 tokens，約 US$25；12-24（#108 輸入瘦身生效後）174 萬／68 萬，約 US$20.5。Batch（#129）已合併但沒有打開（`CLAUDE_API_BATCH`，12-24 的 55 次呼叫都不是批次）。
   - 發現：錢不是花在資料量，而是每天把沒變的資料重送。12-22 → 12-23 逐檔比對：181 檔（全是美股）輸入一字不差；232 檔台股只差出表日期（上市叫「出表日期」、櫃買季報叫 `Date`）、每日估值列的數值、來源檔識別碼。輸出占花費六成多，再壓輸入格式效益有限。

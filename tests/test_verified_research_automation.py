@@ -811,3 +811,64 @@ def test_database_error_during_the_unchanged_check_skips_the_model_call(tmp_path
     assert main(args('day2')) == 3 and len(calls) == 1  # 下一輪：資料庫正常，沿用
     result = json.loads((tmp_path / 'day2/status.json').read_text(encoding='utf-8'))['results']['2362']
     assert result['status'] == 'completed' and result['carried_forward'] is True
+
+
+# ---- 研究專用模型與自動升級（RESEARCH_CLAUDE_MODEL）----
+
+class _TierSettings(SimpleNamespace):
+    def model_copy(self, update):
+        return _TierSettings(**{**self.__dict__, **update})
+
+
+def _tier_fixture(tmp_path, monkeypatch, bad, research_model='cheap'):
+    """_rejection_fixture 加上分級設定；回傳 (每次呼叫的 (模型, 標的清單), 參數, 輸出目錄)。"""
+    from bot import config, llm_analyzer
+    calls, args, out = _rejection_fixture(tmp_path, monkeypatch, bad)
+    monkeypatch.setattr(config, 'Settings', lambda **kw: _TierSettings(
+        gemini_api_key='', gemini_model='test', claude_api_model='strong', research_claude_model=research_model))
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: SimpleNamespace(
+        enabled=True, _mode='claude', model=kw['settings'].claude_api_model))
+    inner, models = llm_analyzer.gemini_call, []
+
+    def generate(prompt, *, client, **kwargs):
+        models.append(client.model)
+        return inner(prompt, **kwargs)
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    return (lambda: list(zip(models, calls))), args, out
+
+
+def test_first_attempt_uses_the_research_model_and_a_rejected_ticker_is_retried_on_the_main_model(
+        tmp_path, monkeypatch, capsys):
+    # 便宜模型把 2330 寫錯（第 1 次呼叫）；重送改用原本的模型就通過，其他兩檔不重送
+    seen, args, out = _tier_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: ticker == '2330' and n == 1)
+    assert main(args) == 3      # 測試資料研究條件不齊備 → 3；報告都完成
+    assert seen() == [('cheap', ['1101', '2330', '2454']), ('strong', ['2330'])]
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'completed'}
+    assert 'Escalating 1 previously rejected or failed tickers to strong: 2330' in capsys.readouterr().out
+
+
+def test_blank_or_identical_research_model_keeps_everything_on_the_main_model(tmp_path, monkeypatch):
+    for index, research_model in enumerate(('', 'strong')):
+        root = tmp_path / str(index)
+        root.mkdir()
+        seen, args, _ = _tier_fixture(root, monkeypatch, bad=lambda ticker, n: ticker == '2330' and n == 1,
+                                      research_model=research_model)
+        main(args)
+        assert seen() == [('strong', ['1101', '2330', '2454']), ('strong', ['2330'])]
+
+
+def test_a_failed_batch_is_retried_on_the_main_model(tmp_path, monkeypatch):
+    from bot import llm_analyzer
+    seen, args, out = _tier_fixture(tmp_path, monkeypatch, bad=lambda ticker, n: False)
+    inner = llm_analyzer.gemini_call
+
+    def generate(prompt, *, client, **kwargs):
+        if client.model == 'cheap':
+            return None, {'error': 'refusal: 模型拒絕回答（unspecified）', 'error_kind': 'content'}
+        return inner(prompt, client=client, **kwargs)
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+    main(args)
+    assert seen() == [('strong', ['1101', '2330', '2454'])]     # 便宜模型那次沒有進到內層替身
+    results = json.loads((out / 'status.json').read_text(encoding='utf-8'))['results']
+    assert {r['status'] for r in results.values()} == {'completed'}

@@ -196,7 +196,9 @@ class BaseStrategy(ABC):
         discord = owner_notifier(
             settings.discord_bot_token,
             settings.discord_user_id,
-            channel_ids=settings.discord_trade_channel_ids if settings.simulation else "",
+            channel_ids=(",".join(filter(None, (settings.discord_trade_channel_ids,
+                                                getattr(settings, "discord_channel_intraday", ""))))
+                         if settings.simulation else ""),
         )
         self.notifier = TelegramNotifier(
             bot_token=settings.telegram_bot_token,

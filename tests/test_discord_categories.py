@@ -1,0 +1,49 @@
+"""Discord 依工作類別加送頻道（DISCORD_CHANNEL_*）。"""
+from types import SimpleNamespace
+
+from bot import discord_notify, research_notify
+from bot.discord_notify import CATEGORIES, category_notifier
+
+
+def settings(**kw):
+    base = {field: "" for field in CATEGORIES.values()}
+    return SimpleNamespace(discord_bot_token="token", discord_user_id="1,2", **{**base, **kw})
+
+
+def test_category_notifier_messages_the_owner_and_only_that_categorys_channels():
+    s = settings(discord_channel_system="10, 11", discord_channel_dev="20")
+    n = category_notifier(s, "system")
+    assert n.user_ids == ["1"] and n.channel_ids == ["10", "11"] and n.enabled
+    assert category_notifier(s, "dev").channel_ids == ["20"]
+    blank = category_notifier(s, "analysis")              # 沒填：只私訊擁有者
+    assert blank.user_ids == ["1"] and blank.channel_ids == [] and blank.enabled
+
+
+def test_channel_only_notifier_is_disabled_without_a_channel():
+    assert not category_notifier(settings(), "collection", owner=False).enabled
+    n = category_notifier(settings(discord_channel_collection="30"), "collection", owner=False)
+    assert n.enabled and n.user_ids == [] and n.channel_ids == ["30"]
+
+
+def test_cli_category_sends_to_the_owner_and_the_dev_channel(monkeypatch, capsys):
+    sent = []
+    monkeypatch.setattr("bot.config.Settings", lambda **kw: settings(discord_channel_dev="20", discord_channel_ids="99"))
+    monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
+                        lambda self, text: sent.append((self.user_ids, self.channel_ids, text)) or True)
+    assert discord_notify.main(["--test", "hello", "--category", "dev"]) == 0
+    assert sent == [(["1"], ["20"], "hello")]
+    assert discord_notify.main(["--test", "all"]) == 0          # 不給類別：照舊送所有私訊對象與 DISCORD_CHANNEL_IDS
+    assert sent[-1] == (["1", "2"], ["99"], "all")
+
+
+def test_collection_text_and_channel_only_delivery(tmp_path, monkeypatch):
+    state = {"date": "2026-12-24", "collection_complete": False, "official_complete": True,
+             "collection_errors": ["twse timeout"], "collection_warnings": []}
+    text = research_notify.collection_text(state)
+    assert "資料收集：未完成；官方財務：完成；當日輸入：尚未執行" in text and "錯誤：twse timeout" in text
+    sent = []
+    monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
+                        lambda self, t: sent.append((self.user_ids, self.channel_ids)) or True)
+    research_notify._notify_collection(tmp_path, state, settings())                      # 沒設定：不送
+    research_notify._notify_collection(tmp_path, state, settings(discord_channel_collection="30"))
+    assert sent == [([], ["30"])]
