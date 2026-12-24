@@ -478,6 +478,7 @@ DISABLED_RSS_FEEDS: Dict[str, str] = {
     "guardian_world": "2026-12-11 停用：長期被對方拒絕（HTTP 403）",
     "euronews_business": "2026-12-11 停用：長期被對方拒絕（HTTP 403）",
     "nasdaq_markets": "2026-12-23 停用：12-17 起每次都連線逾時（讀取 8 秒無回應，換瀏覽器 UA 也一樣）",
+    "politico_eu": "2026-12-24 停用：12-23 17:18 起每次都被對方拒絕（HTTP 403）",
 }
 
 _RSS_FEED_DEFINITIONS: tuple[Feed, ...] = (

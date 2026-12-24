@@ -290,9 +290,32 @@ def run_daily(root, collect_only=False):
                  finished_at=now_tw().isoformat())
     write_json(path, state)
     write_daily_summary(root, state)
+    if not state["complete"]:
+        print(f"Daily {date}: 未完成原因：{'；'.join(_incomplete_reasons(state)) or '沒有記錄'}", flush=True)
     print(f"Daily {date}: requested={len(tickers)} completed={state['completed']} excluded={len(state['excluded'])} pending={len(state['pending'])}"
           + (f" waiting_batch={len(batch_waiting)}" if batch_waiting else ""), flush=True)
     return 0 if state["complete"] else (result or 3)
+
+
+def _incomplete_reasons(state):
+    """這一輪為什麼不算全部完成；寫進執行紀錄，才知道結束碼 3 是等資料、等模型，還是有東西壞了。"""
+    inputs = state["daily_inputs"]
+    reasons = [str(state["error"])] if state.get("error") else []
+    if state["pending"]:
+        reasons.append(f"待分析 {len(state['pending'])} 檔")
+    if not state.get("collection_complete"):
+        advisory = set(state.get("collection_advisory_warnings") or [])
+        details = [*(state.get("collection_errors") or []),
+                   *(w for w in state.get("collection_warnings") or [] if w not in advisory)]
+        reasons.append("資料收集未完成" + (f"（{'；'.join(str(d)[:120] for d in details[:3])}）" if details else ""))
+    if not state.get("official_complete"):
+        reasons.append("官方財務未完成" + "".join(f"（{str(e)[:120]}）" for e in (state.get("official_errors") or [])[:1]))
+    if not inputs.get("complete"):
+        reasons.append("當日輸入未完成" + (f"（{'；'.join(str(e)[:120] for e in inputs['errors'][:3])}）"
+                                       if inputs.get("errors") else ""))
+    if not state.get("completed"):
+        reasons.append("沒有任何完成的股票")
+    return reasons
 
 
 def _notify(root, collect_only=False):

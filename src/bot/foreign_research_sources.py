@@ -378,6 +378,6 @@ def collect(root, tickers, *, refresh=False, cache_dir=None):
         except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, requests.RequestException) as exc:
             result[ticker] = []
             exclusions.append({'ticker': ticker, 'reason': str(exc)})
-            print(f'SEC {ticker}: excluded ({type(exc).__name__})', flush=True)
+            print(f'SEC {ticker}: excluded ({str(exc)[:160] or type(exc).__name__})', flush=True)
     write_json(out / 'sec-collection.json', {'inputs': result, 'excluded': exclusions})
     return result, exclusions

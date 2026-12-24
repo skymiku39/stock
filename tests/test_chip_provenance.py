@@ -127,8 +127,8 @@ def test_no_data_reply_is_not_cached_and_not_a_warning(tmp_path, caplog):
     assert not chips._cache_path("qfii_daily", day, tmp_path).exists()
     assert [r.levelname for r in caplog.records] == ["INFO"] and "沒有資料" in caplog.text
     caplog.clear()
-    with caplog.at_level(logging.INFO, logger="t-chips"):  # stat 是 OK 卻沒有內容：格式異常，照舊警告
-        assert chips._fetch_endpoint("margin_balance", day, root=tmp_path, logger=log,
+    with caplog.at_level(logging.INFO, logger="t-chips"):  # 過去的日期 stat 是 OK 卻沒有內容：格式異常，照舊警告
+        assert chips._fetch_endpoint("margin_balance", dt.date(2026, 12, 22), root=tmp_path, logger=log,
                                      session=reply({"stat": "OK"})) is None
     assert [r.levelname for r in caplog.records] == ["WARNING"] and "拒絕快取" in caplog.text
 
