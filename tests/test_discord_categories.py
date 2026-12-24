@@ -44,6 +44,44 @@ def test_collection_text_and_channel_only_delivery(tmp_path, monkeypatch):
     sent = []
     monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
                         lambda self, t: sent.append((self.user_ids, self.channel_ids)) or True)
-    research_notify._notify_collection(tmp_path, state, settings())                      # 沒設定：不送
-    research_notify._notify_collection(tmp_path, state, settings(discord_channel_collection="30"))
+    research_notify.notify_collection(tmp_path, state, settings())                      # 沒設定：不送
+    research_notify.notify_collection(tmp_path, state, settings(discord_channel_collection="30"))
     assert sent == [([], ["30"])]
+
+
+def test_collection_result_is_sent_once_per_state_and_retried_after_failure(tmp_path, monkeypatch):
+    sent, works = [], [False]
+    monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
+                        lambda self, t: sent.append(t.splitlines()[1]) or works[0])
+    s = settings(discord_channel_collection="30")
+    partial = {"date": "2026-12-24", "collection_complete": False, "official_complete": True}
+    done = {**partial, "collection_complete": True}
+    assert not research_notify.notify_collection(tmp_path, {"date": "2026-12-24"}, s)   # 還沒收集過
+    assert not research_notify.notify_collection(tmp_path, partial, s)                  # 送失敗：不記錄
+    works[0] = True
+    results = [research_notify.notify_collection(tmp_path, state, s) for state in (partial, partial, done, done, partial)]
+    assert results == [True, False, True, False, False] and len(sent) == 3
+
+
+def test_paused_research_still_reports_collection_and_says_it_is_paused(tmp_path, monkeypatch):
+    import json
+
+    from bot import daily_research as daily
+    from bot.utils import now_tw
+    date = now_tw().date().isoformat()
+    day = tmp_path / "data/daily_research" / date
+    day.mkdir(parents=True)
+    (day / "status.json").write_text(json.dumps({
+        "date": date, "phase": "collected", "collection_complete": True, "official_complete": True,
+        "requested": 470, "completed": 436}), encoding="utf-8")
+    (tmp_path / "data/research_paused.json").write_text('{"reason": "省費用"}', encoding="utf-8")
+    monkeypatch.setattr(daily, "run_daily", lambda *a, **k: 0)
+    monkeypatch.setattr(daily, "Settings", lambda **k: settings(
+        discord_channel_collection="30", discord_channel_analysis="40"))
+    sent = []
+    monkeypatch.setattr(discord_notify.DiscordNotifier, "send_plain",
+                        lambda self, t: sent.append((self.user_ids, self.channel_ids, t)) or True)
+    for extra in (["--no-notify"], ["--collect-only"], [], ["--collect-only"]):
+        assert daily.main(["--root", str(tmp_path), *extra]) == 0
+    assert [(users, channels) for users, channels, _ in sent] == [([], ["30"]), ([], ["40"])]
+    assert "暫停中" in sent[1][2] and "省費用" in sent[1][2] and "436 / 470" in sent[1][2]

@@ -1006,8 +1006,8 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 | 設定 | 內容 |
 | :-- | :-- |
 | `DISCORD_CHANNEL_INTRADAY` | 模擬盤交易事件（只在 `SIMULATION=true`；和 `DISCORD_TRADE_CHANNEL_IDS` 並用）。券商實際庫存的盯盤提醒不送頻道 |
-| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（每日研究摘要送出時一起送，只送頻道、不私訊） |
-| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要 |
+| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（收集完成就送，和研究摘要分開；一天最多兩則：沒收完整、收完整各一則；只送頻道、不私訊） |
+| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要；研究暫停時改成每天一則「暫停中」（只送頻道） |
 | `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗 |
 | `DISCORD_CHANNEL_DEV` | 開發與測試結果：`python -m bot.discord_notify --test "<摘要>" --category dev` |
 
