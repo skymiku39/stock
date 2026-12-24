@@ -121,6 +121,22 @@ def test_pipeline_marks_empty_chip_rows_as_warning_not_zero(tmp_path: Path) -> N
     assert any("不等於籌碼為 0" in warning for warning in run.warnings)
 
 
+def test_tickers_absent_from_official_chip_files_do_not_block_collection(tmp_path: Path) -> None:
+    from bot.data_pipeline import blocking_warnings
+
+    config = replace(_config(tmp_path), fetch_etf_holdings=False, fetch_chips=True, focus_tickers=["8084", "1101"])
+
+    def summary(ticker, **kwargs):
+        return ChipSummary(ticker=ticker, days=5, rows=[], market_days=5, absent_from_sources=ticker == "8084")
+
+    with patch("bot.data_pipeline.build_chip_summary", side_effect=summary):
+        run = run_full_pipeline(config)
+
+    absent = [w for w in run.warnings if "8084" in w]
+    assert len(absent) == 1 and "不在官方籌碼檔案裡" in absent[0] and absent[0] not in blocking_warnings(run)
+    assert any("沒有可用交易日資料" in w and "1101" in w for w in blocking_warnings(run))
+
+
 def test_pipeline_skips_foreign_holdings_for_chips(tmp_path: Path) -> None:
     config = replace(
         _config(tmp_path),

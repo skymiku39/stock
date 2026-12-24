@@ -127,6 +127,9 @@ class ChipSummary:
     # 回顧期間內全市場都沒有籌碼資料的平日（ISO 日期）。可能是假日、當天尚未公布，
     # 或來源中斷；由呼叫端對照交易日判斷。
     market_missing_dates: List[str] = field(default_factory=list)
+    # 上市與上櫃的法人、融資券檔案都已抓到，裡面卻沒有這檔（停止交易，或沒有法人與信用交易）。
+    # 重抓也不會有，與「來源沒抓到」不同。
+    absent_from_sources: bool = False
 
 
 # ----------------------------------------------------------------------
@@ -143,6 +146,7 @@ _CACHE_ENDPOINT_NAMES = (
     "qfii_daily", "margin_balance", "borrow_balance", "block_trade",
     "tpex_insti", "tpex_margin",
 )
+_BOTH_MARKET_SOURCES = ("qfii_daily", "margin_balance", "tpex_insti", "tpex_margin")
 
 # 同一個研究執行可能會為多個 ticker 反覆請求同一日期的全市場端點。
 # 這裡只保存 process 內的結果（包含明確失敗的 None），不把失敗回應寫成
@@ -842,6 +846,7 @@ def build_chip_summary(
     observed_dates: List[dt.date] = []
     market_days = 0
     market_missing: List[str] = []
+    complete_days, incomplete_days = 0, 0
     foreign_total = 0.0
     trust_total = 0.0
     dealer_total = 0.0
@@ -860,6 +865,10 @@ def build_chip_summary(
         )
         if daily:
             market_days += 1
+            if all(_cache_path(name, d, root).is_file() for name in _BOTH_MARKET_SOURCES):
+                complete_days += 1
+            elif d < now_tw().date():        # 當天的檔案盤後才陸續公布，不算缺
+                incomplete_days += 1
         else:
             market_missing.append(d.isoformat())
         row = daily.get(ticker)
@@ -922,6 +931,7 @@ def build_chip_summary(
         },
         market_days=market_days,
         market_missing_dates=market_missing,
+        absent_from_sources=not rows and complete_days > 0 and incomplete_days == 0,
     )
 
 
