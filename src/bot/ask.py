@@ -989,6 +989,7 @@ class AskEngine:
                     excerpt=(
                         f"{dividend.symbol} {dividend.year} 現金股利 {dividend.cash_dividend:g} 元、"
                         f"股票股利 {dividend.stock_dividend:g}"
+                        + (f"（{dividend.note}，不是全年合計）" if dividend.note else "")
                     ),
                     quality_status=dividend.quality_status,
                     source_document_id=dividend_source_id,

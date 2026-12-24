@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bot.evidence import make_evidence, persist_evidence_items
+from bot.canonical_reuse import reusable
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.stock_db import (
     ClaimEvidenceRow,
@@ -31,6 +32,9 @@ SOURCE_NAME = "quarterly_financials"
 INGEST_TASK_TYPE = "quarterly_financials_ingest"
 INGEST_RUN_STATUS = "source_ingested"
 _WHITESPACE_RE = re.compile(r"\s+")
+
+
+REUSE_FIELDS = ("eps", "revenue", "gross_margin", "op_margin", "net_margin", "note")
 
 
 @dataclass
@@ -112,6 +116,27 @@ def _claims(payload: Dict[str, Any]) -> List[Dict[str, str]]:
     return [claim for claim in claims if ': null' not in claim['snippet']]
 
 
+def _text(payload: Dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _run_id(report: QuarterlyReport, text: str) -> str:
+    return "quarterly-slice:" + hashlib.sha256(
+        f"{report.source_record_id}|{report.symbol}|{report.period}|{text}".encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def _last_claim_id(report: QuarterlyReport) -> str:
+    payload = _payload(report, str(report.source_record_id or ""))
+    return f"{_run_id(report, _text(payload))}:claim:{len(_claims(payload)) - 1}"
+
+
+def quarterly_already_recorded(root: Path, db: StockDB, report: QuarterlyReport) -> bool:
+    """同一季的季報已入庫且數值沒變；不必因為重抓就再存一套（見 ``bot.canonical_reuse``）。"""
+    existing = db.get_quarterly_report(report.symbol, report.period)
+    return reusable(root, db, existing[0] if existing else None, report, REUSE_FIELDS, _last_claim_id)
+
+
 def _raw_is_replayable(root: Path, db: StockDB, source_document_id: str) -> tuple[bool, str]:
     source = db.get_source_document(source_document_id)
     if source is None:
@@ -160,7 +185,7 @@ def materialize_quarterly_slice(
             )
 
         payload = _payload(report, source_document_id)
-        text = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+        text = _text(payload)
         research_id = "research-doc:" + hashlib.sha256(
             f"{source_document_id}|{report.symbol}|{report.period}|{text}".encode("utf-8")
         ).hexdigest()[:24]
@@ -208,9 +233,7 @@ def materialize_quarterly_slice(
                          "AND evidence_id<>? AND retrieved_at<=?",
                          (SOURCE_NAME, f'{report.symbol}:{report.period}', evidence_id, report.retrieved_at))
 
-        run_id = "quarterly-slice:" + hashlib.sha256(
-            f"{source_document_id}|{report.symbol}|{report.period}|{text}".encode("utf-8")
-        ).hexdigest()[:24]
+        run_id = _run_id(report, text)
         now = now_tw().isoformat(timespec="seconds")
         database.upsert_llm_run(LlmRunRow(
             run_id=run_id,
@@ -284,4 +307,4 @@ def materialize_quarterly_slice(
             database.close()
 
 
-__all__ = ["QuarterlySlice", "materialize_quarterly_slice"]
+__all__ = ["QuarterlySlice", "materialize_quarterly_slice", "quarterly_already_recorded"]

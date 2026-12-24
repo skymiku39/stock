@@ -60,7 +60,7 @@ def test_dividend_refresh_wires_canonical_research_and_claims(tmp_path: Path):
     assert evidence[0].source_document_id == rows[0].source_document_id
     assert db.conn.execute(
         "SELECT COUNT(*) FROM claims WHERE run_id LIKE 'dividend-slice:%'"
-    ).fetchone()[0] == 4
+    ).fetchone()[0] == 2  # 來源沒有除息日與除權日，不能寫成「已核對」的空白事實
 
 
 def test_dividend_published_at_does_not_fallback_to_year(tmp_path: Path) -> None:

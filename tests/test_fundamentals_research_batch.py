@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from bot.fundamentals_research_batch import materialize_all_fundamentals
 from bot.source_registry import SourceRegistry
 from bot.stock_db import StockDB
@@ -222,3 +224,99 @@ def test_materialization_survives_a_transient_lock(tmp_path: Path, monkeypatch) 
 
     assert len(attempts) == 2
     assert result["failed"] == 0 and result["dividend_history"]["ok"] == 1
+
+
+_DAILY = {
+    "monthly_revenue_twse": {"公司代號": "2330", "資料年月": "11508", "營業收入-當月營收": "1000",
+                             "營業收入-去年同月增減(%)": "25", "營業收入-當月累計營收": "7000"},
+    "valuation_twse": {"Code": "2330", "Date": "20260918", "PEratio": "", "PBratio": "5", "DividendYield": "1.2"},
+    "quarterly_financials_twse_ci": {"公司代號": "2330", "年度": "115", "季別": "2", "營業收入": "2000",
+                                     "營業毛利": "1000", "營業利益": "800", "本期淨利": "700", "每股盈餘": "10"},
+    "dividend_twse": {"公司代號": "2330", "股利年度": "115", "股東配發-盈餘分配之現金股利(元/股)": "2"},
+}
+_TABLES = ("research_documents", "research_chunks", "evidence_items", "llm_runs", "claims", "claim_evidence")
+
+
+def _fetch_and_materialize(root, day, *, new_file=False, **changes):
+    """``new_file``：檔案裡別的欄位變了（雜湊不同、來源 id 也不同），但業務數值沒變。"""
+    for source, row in _DAILY.items():
+        _register(root, source, [{**row, **({"出表日期": day} if new_file else {}), **changes.get(source, {})}], retrieved_at=f"2026-09-{day}T08:00:00+08:00")
+    result = materialize_all_fundamentals(root, include_history=True)
+    assert result["failed"] == 0
+    db = StockDB.open(root=root)
+    try:
+        return result, {t: db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in _TABLES}
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("new_file", [False, True])
+def test_refetching_unchanged_values_adds_nothing_to_the_database(tmp_path, new_file):
+    _, before = _fetch_and_materialize(tmp_path, "20")
+    result, after = _fetch_and_materialize(tmp_path, "21", new_file=new_file)
+    assert after == before
+    assert [result[d]["reused"] for d in ("monthly_revenue", "valuation", "quarterly", "dividend_history")] == [1] * 4
+    # 只有真的改了的那一筆會新增，並且記到新的來源
+    _, changed = _fetch_and_materialize(tmp_path, "22", dividend_twse={"股東配發-盈餘分配之現金股利(元/股)": "3"})
+    assert changed["research_documents"] == before["research_documents"] + 1
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert db.get_dividend_history("2330", 2026)[0].retrieved_at.startswith("2026-09-22")
+        assert db.get_quarterly_report("2330", "2026Q2")[0].retrieved_at.startswith("2026-09-20")
+    finally:
+        db.close()
+
+
+def test_unchanged_values_are_recorded_again_when_the_first_copy_is_unusable(tmp_path):
+    _fetch_and_materialize(tmp_path, "20")
+    db = StockDB.open(root=tmp_path)
+    try:  # 上次寫到一半（最後一筆 claim 沒寫進去），以及原始檔不見了
+        run = db.conn.execute("SELECT run_id FROM llm_runs WHERE run_id LIKE 'quarterly-slice:%'").fetchone()[0]
+        with db.transaction() as c:
+            c.execute("DELETE FROM claim_evidence WHERE claim_id LIKE ?", (run + "%",))
+            c.execute("DELETE FROM claims WHERE run_id=?", (run,))
+        source = db.get_source_document(db.get_dividend_history("2330", 2026)[0].source_record_id)
+        (tmp_path / source.content_path).unlink()
+    finally:
+        db.close()
+    for name in ("quarterly_financials_twse_ci", "dividend_twse"):  # 多一家公司，讓原始檔內容與雜湊不同
+        _register(tmp_path, name, [_DAILY[name], {**_DAILY[name], "公司代號": "2317"}],
+                  retrieved_at="2026-09-21T08:00:00+08:00")
+    materialize_all_fundamentals(tmp_path)
+    db = StockDB.open(root=tmp_path)
+    try:
+        assert db.get_dividend_history("2330", 2026)[0].retrieved_at.startswith("2026-09-21")
+        assert db.get_quarterly_report("2330", "2026Q2")[0].retrieved_at.startswith("2026-09-21")
+    finally:
+        db.close()
+
+
+def test_missing_values_are_not_recorded_as_verified_facts(tmp_path):
+    _fetch_and_materialize(tmp_path, "20")
+    db = StockDB.open(root=tmp_path)
+    try:
+        texts = [r[0] for r in db.conn.execute("SELECT text FROM claims")]
+        assert not [t for t in texts if "PER為" in t or "除權日" in t or t.endswith("為 ")]
+        assert any("PBR為 5.0" in t for t in texts)
+    finally:
+        db.close()
+
+
+def test_partial_year_dividends_are_labelled_and_never_replaced_by_a_narrower_snapshot(tmp_path):
+    def rows(*items):
+        return [{"公司代號": "2330", "股利年度": year, "股利所屬年(季)度": period,
+                 "股東配發-盈餘分配之現金股利(元/股)": cash} for year, period, cash in items]
+    _register(tmp_path, "dividend_twse", rows(("115", "第1季", "7"), ("115", "第2季", "7"), ("114", "年度", "4")),
+              retrieved_at="2026-09-20T08:00:00+08:00")
+    _register(tmp_path, "dividend_twse", rows(("115", "第4季", "9"), ("116", "上半年", "1"), ("116", "下半年", "2")),
+              retrieved_at="2026-09-21T08:00:00+08:00")
+    materialize_all_fundamentals(tmp_path, include_history=True)
+    materialize_all_fundamentals(tmp_path)  # 只看最新一份檔案時，也不能把 2026 改回只有第 4 季
+    db = StockDB.open(root=tmp_path)
+    try:
+        got = {y: (r.cash_dividend, r.note) for y in (2025, 2026, 2027) for r in db.get_dividend_history("2330", y)}
+        claims = [r[0] for r in db.conn.execute("SELECT text FROM claims")]
+    finally:
+        db.close()
+    assert got == {2025: (4.0, ""), 2026: (14.0, "僅含第1季、第2季"), 2027: (3.0, "")}
+    assert "2330 2026 現金股利（僅含第1季、第2季）為 14.0" in claims
