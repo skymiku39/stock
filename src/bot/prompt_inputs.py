@@ -228,6 +228,14 @@ def sent_evidence_ids(item: Mapping[str, Any]) -> List[str]:
     return [s["evidence_id"] for s in item["sources"] if s["evidence_id"] in kept]
 
 
+def research_key_points(item: Mapping[str, Any]) -> list:
+    """這一檔摘要一定要寫到的重點（``bot.research_key_points``），用的就是送給模型的那幾期。"""
+    from bot.research_key_points import key_points
+
+    grouped, _, _ = _split_sources(item)
+    return key_points({name: [s["row"] for s in rows] for name, rows in grouped.items()})
+
+
 def research_view(item: Mapping[str, Any]) -> dict:
     """一檔標的送給模型的內容。相同結構的列合成表格，第一欄 ``id`` 是引用時用的短代號。"""
     ids = _row_ids(item)
