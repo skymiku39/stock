@@ -316,7 +316,7 @@ def missing_quotes_warning(names: list) -> str:
         return ""
     shown = "、".join(names[:MISSING_QUOTE_NAMES_SHOWN])
     more = f" 等 {len(names)} 項" if len(names) > MISSING_QUOTE_NAMES_SHOWN else ""
-    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有回應，通知上會少這幾行）"
+    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有給最新收盤，通知上會少這幾行）"
 
 
 def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str):
@@ -336,6 +336,13 @@ def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str
         if not market["indices"]:
             raise RuntimeError("沒有拿到任何美股指數")
         market["missing"] = _missing_quotes(snap)  # 警告由 build_brief 排在其他警告之後
+        # 同一則裡混進前一天的漲跌幅會被當成昨晚的（2026-12-23 的 S&P 500 與道瓊仍是 12-21）：不顯示。
+        # VIX 在部分美股休市日仍有報價，不拿它當最新日期。
+        latest = max((r["source_date"] for r in market["indices"] + market["stocks"]
+                      if r["symbol"] != "^VIX"), default="")
+        for group in ("indices", "stocks"):
+            market["missing"] += [r["name"] for r in market[group] if r["source_date"] < latest]
+            market[group] = [r for r in market[group] if r["source_date"] >= latest]
         gspc = snap.indices.get("^GSPC")
         if gspc is not None and gspc.source_date != expected_date:
             warnings.append(
