@@ -1,5 +1,5 @@
 id: verified_research_batch
-version: "1.7"
+version: "1.8"
 description: 僅依可重放官方原始資料進行批次個股研究
 max_output_tokens: 12000
 temperature: 0.1
@@ -20,6 +20,8 @@ template: |
   - sec_facts 依會計項目（concept）與單位（unit）分組，數值欄位是 val，期間是 start 到 end。
   - sources 是沒有合成表格的原始列：每筆有 id 與 row。
   - comparisons 是程式依同單位與可比期間算好的結果，refs 是引用的列代號；change_pct 是空的時不可自行補成零。
+  - must_cover 是程式由官方列算好的重點，summary 必須逐項寫到，數字與增減方向照抄，不可改寫或省略；
+    這些數字已由程式核對，不必放進 observations，也不必在 limitations 說明來源。
   - missing 是尚未達成的研究條件，須在 limitations 具體指出缺少的資料，不要重複泛用免責文字。
 
   規則：
@@ -32,8 +34,8 @@ template: |
   - 原始財報中的 Forecast、Outlook、預測不可當成已實現結果；不同會計項目或幣別不得加總或自行換算。
 
   每檔輸出：
-  - summary：最多 600 字，優先說明實際數值、比較期間與變化；必須以 observations 支持，
-    不得添加未提供的數值、事件或產業背景。
+  - summary：最多 800 字，先逐項寫完 must_cover，再說明其他重要數值與變化；
+    不得添加未提供的數值、事件或產業背景，也不要推測變化的原因（例如基期、需求、景氣）。
   - limitations：資料限制。
   - observations：1 至 12 個物件，每個包含 evidence_id、field、value。evidence_id 填該列的 id（例如 "r3"），
     field 填欄位名稱，value 逐字複製該列該欄位的值並保留 JSON 型別。

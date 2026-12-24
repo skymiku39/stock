@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from bot.evidence import make_evidence, persist_evidence_items
-from bot.prompt_inputs import dumps, research_view, restore_observations, sent_evidence_ids
+from bot.prompt_inputs import complete_summary, dumps, research_view, restore_observations, sent_evidence_ids
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.utils import now_tw
 from bot.research_symbols import sec_symbol, supported_ticker
@@ -1285,7 +1285,7 @@ def _main(argv=None):
                     raise ValueError('missing or duplicate ticker output')
                 reply = restore_observations(matches[0], item)
                 validate_report(reply, item)
-                report = {**reply, 'input': item, 'input_receipt': receipt_id,
+                report = {**complete_summary(reply, item), 'input': item, 'input_receipt': receipt_id,
                           'analysis': item['analysis'], 'conclusions_verified': False,
                           'scope': state['scope'], 'generated_at': now_tw().isoformat()}
                 verify_saved(root, report, item)
