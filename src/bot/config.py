@@ -549,6 +549,9 @@ class Settings(BaseSettings):
     scheduler_smile_watch_enabled: bool = True
     # 永豐串流行情（只訂閱行情與存 tick、不下單）；設定在 config/quote_stream.json，檔案不存在就不排
     scheduler_quote_stream_enabled: bool = True
+    # 當沖模擬盤（#105，只在內部記帳、不送委託）；讀串流寫的 tick 存檔。預設關閉，
+    # 另外要有 config/daytrade_paper.json 才排
+    scheduler_daytrade_paper_enabled: bool = False
     # 微笑情緒分數每日紀錄（只記錄，不影響交易；情緒賣出本身仍由 SMILE_MOOD_SELL_ENABLED 控制）。
     # 平日兩個時段：開盤後新聞與 0050 漲跌已有樣本，以及收盤前（13:25 前報價仍是盤中）。
     scheduler_smile_mood_log_enabled: bool = True
@@ -573,6 +576,11 @@ class Settings(BaseSettings):
     # 不含 log/llm_calls/（完整的模型呼叫紀錄）。
     # 刪除既有檔案要使用者自己開。
     log_retention_days: int = 0
+    # 加權指數日資料與可現股當沖名單（#140，bot.market_reference；只收資料、不下單）：平日收盤後跑一次。
+    # 沒收齊時結束碼是 1，時段內每 5 分鐘重試；錯過的日子由下一次執行往回補 7 天。
+    scheduler_market_reference_enabled: bool = True
+    scheduler_market_reference_time: datetime.time = datetime.time(18, 0)
+    scheduler_market_reference_end_time: datetime.time = datetime.time(23, 0)
 
     # --- 本地股票資料庫 (SQLite) ---
     # 留空 = 預設 data/stock.db；可指向同步資料夾，例如:

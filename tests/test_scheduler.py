@@ -29,7 +29,7 @@ def test_scheduler_builds_both_jobs_by_default(tmp_path) -> None:
                      "overnight_brief", "overnight_brief_update",
                      "finmind_crosscheck", "fmp_fundamentals",
                      "smile_mood_log", "smile_mood_log_update",
-                     "material_news", "material_news_full", "health_notify"}
+                     "material_news", "material_news_full", "health_notify", "market_reference"}
 
 
 def test_scheduler_skips_disabled_jobs() -> None:
@@ -50,6 +50,7 @@ def test_scheduler_skips_disabled_jobs() -> None:
             scheduler_smile_mood_log_enabled=False,
             scheduler_material_news_interval_min=0,
             scheduler_health_notify_enabled=False,
+            scheduler_market_reference_enabled=False,
         ),
         dry_run=True,
     )
@@ -74,6 +75,40 @@ def test_scheduler_smile_watch_job_needs_config_file(tmp_path) -> None:
     assert found.module == "bot.smile_watch" and not found.run_once_per_day
     assert found.extra_args == ["--config", str(config), "--max-minutes", "50"]
     assert (found.window_start, found.window_end) == (dt.time(9, 0), dt.time(13, 30))
+
+
+def test_scheduler_daytrade_paper_job_is_off_by_default_and_needs_config_file(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from bot.scheduler import QUOTE_STREAM_TIMEOUT_SECONDS, Scheduler
+
+    def job(**kw):
+        sch = Scheduler(_settings(**kw), project_root=tmp_path, dry_run=True)
+        return next((j for j in sch.jobs if j.name == "daytrade_paper"), None)
+
+    config = tmp_path / "config" / "daytrade_paper.json"
+    config.parent.mkdir()
+    assert job(scheduler_daytrade_paper_enabled=True) is None  # 沒有設定檔就不排
+    config.write_text('{"model_summary": false}', encoding="utf-8")
+    assert job() is None  # 預設關閉：有設定檔也不排
+    found = job(scheduler_daytrade_paper_enabled=True)
+    assert found.module == "bot.daytrade_paper" and not found.run_once_per_day and not found.market_hours_only
+    assert found.extra_args == ["live", "--root", str(tmp_path)]
+    assert (found.window_start, found.window_end) == (dt.time(8, 50), dt.time(13, 45))
+    sch = Scheduler(_settings(scheduler_daytrade_paper_enabled=True), project_root=tmp_path, dry_run=True)
+    weekday = dt.datetime(2026, 12, 24, 9, 0)
+    assert sch._job_eligible(found, weekday, once=False)
+    assert not sch._job_eligible(found, weekday.replace(hour=8, minute=40), once=False)
+    assert not sch._job_eligible(found, weekday.replace(hour=13, minute=50), once=False)
+    assert not sch._job_eligible(found, dt.datetime(2026, 12, 26, 9, 0), once=False)  # 週六
+
+    # 逾時比照串流：行程從 08:50 跑到 13:40 結算完才結束
+    timeouts = []
+    monkeypatch.setattr("bot.scheduler.run_with_deadline",
+                        lambda *args, **kwargs: timeouts.append(kwargs["timeout"]) or 0)
+    sch = Scheduler(_settings(scheduler_daytrade_paper_enabled=True), project_root=tmp_path)
+    assert sch._run_job(next(j for j in sch.jobs if j.name == "daytrade_paper")) == 0
+    assert timeouts == [QUOTE_STREAM_TIMEOUT_SECONDS]
 
 
 def test_paused_watch_is_not_eligible_but_other_jobs_are(tmp_path) -> None:
@@ -186,6 +221,7 @@ def test_scheduler_once_respects_daily_job_window(monkeypatch, tmp_path) -> None
             scheduler_fmp_enabled=False,
             scheduler_material_news_interval_min=0,
             scheduler_health_notify_enabled=False,  # 間隔型工作不看時段，--once 一定會跑
+            scheduler_market_reference_enabled=False,
             scheduler_intraday_enabled=True,
             scheduler_intraday_time=dt.time(9, 0),
             scheduler_intraday_end_time=dt.time(10, 0),

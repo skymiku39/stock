@@ -53,6 +53,7 @@ class TestSchedulerEvents:
                 scheduler_smile_mood_log_enabled=False,
                 scheduler_material_news_interval_min=0,
                 scheduler_health_notify_enabled=False,
+                scheduler_market_reference_enabled=False,
                 scheduler_supervise_monitor=False,
             ),
             dry_run=True,

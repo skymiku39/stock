@@ -1,0 +1,7 @@
+{
+  "note": "當沖模擬盤（#105）的執行設定；規則本身不在這裡，在 docs/daytrade-rule-design.md 與 src/bot/daytrade_paper/rules.py。model_summary 打開後每次觸發會呼叫 Claude API（計費，每天最多 30 次）。",
+  "model_summary": false,
+  "poll_seconds": 1.0,
+  "lag_seconds": 3.0,
+  "until": "13:40"
+}
