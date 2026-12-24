@@ -199,6 +199,7 @@ class BaseStrategy(ABC):
             channel_ids=(",".join(filter(None, (settings.discord_trade_channel_ids,
                                                 getattr(settings, "discord_channel_intraday", ""))))
                          if settings.simulation else ""),
+            root=self._project_root,
         )
         self.notifier = TelegramNotifier(
             bot_token=settings.telegram_bot_token,

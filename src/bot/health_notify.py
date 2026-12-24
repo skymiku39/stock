@@ -1,6 +1,7 @@
 """系統異常主動通知（#135）：排程器定期檢查，把異常與恢復送到 Telegram 與 Discord。
 
-異常來源是 data/scheduler_status.json 裡失敗、逾時或太久沒有成功的工作，以及資料新鮮度檢查的落後項目。
+異常來源是 data/scheduler_status.json 裡失敗、逾時或太久沒有成功的工作、資料新鮮度檢查的落後項目，
+以及該跑卻沒跑的工作、該發卻沒發的通知（bot.notify_audit；同一輪也補送沒送到的通知、每晚送工作總表）。
 同一個異常要連續兩次看到才通知（避免重試中的短暫失敗洗版；工作在兩次失敗之間處於重試中不算中斷），
 超過 24 小時仍未解決再提醒一次，通知過的異常消失時送一則恢復（工作要等到成功或部分完成才算，重試中不算）。狀態寫在 data/health_notify/state.json；沒有任何頻道送出時
 不記為已通知，下一輪再送。
@@ -18,6 +19,7 @@ import datetime as dt
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 
+from bot import notify_audit
 from bot.data_freshness import (
     FAIL, RETIRED_JOB_DAYS, WARN, _hours_since, _job_definitions, _stale_jobs, check_data_freshness,
 )
@@ -86,6 +88,14 @@ def collect_problems(root: Path, settings: Any, now: dt.datetime,
         for key, record in previous.items():
             if key.startswith("check:") and record.get("notified_at"):
                 problems.setdefault(key, str(record.get("text") or key))
+    try:
+        problems.update(notify_audit.find_problems(root, settings, now))
+    except Exception:  # noqa: BLE001 - 這項檢查出錯不能擋住其他異常；紀錄原樣保留
+        get_logger("health-notify", log_dir=Path(root) / "log").exception("漏發檢查失敗")
+        held.update(key for key in previous if key.startswith(notify_audit.KEY_PREFIX))
+    old = notify_audit.expired(previous, now)
+    inactive |= old
+    held -= old
     for key in held:
         problems[key] = str(previous[key].get("text") or key)
     return problems, held, inactive
@@ -186,8 +196,11 @@ def build_message(to_announce: List[str], to_remind: List[str], recovered: List[
 
 
 def _deliver(text: str, channels: List[Any], logger: Any) -> bool:
-    """送到啟用的頻道；至少一個成功才回 True。"""
-    delivered = False
+    """送到啟用的頻道；至少一個成功才回 True。
+
+    有頻道成功、Discord 整則失敗時，呼叫端會當成已通知而不再送，所以放進待補送匣。
+    """
+    delivered, failed = False, []
     for channel in channels:
         try:
             if not getattr(channel, "enabled", False):
@@ -195,10 +208,19 @@ def _deliver(text: str, channels: List[Any], logger: Any) -> bool:
             if channel.send_plain(text):
                 delivered = True
             else:
+                failed.append(channel)
                 logger.warning("系統異常通知沒送出：%s", type(channel).__name__)
         except Exception:  # noqa: BLE001 - 一個頻道失敗不影響另一個
             logger.exception("系統異常通知送出時出錯：%s", type(channel).__name__)
+    if delivered:
+        _queue(failed, text)
     return delivered
+
+
+def _queue(channels: List[Any], text: str) -> None:
+    for channel in channels:
+        if hasattr(channel, "queue_all"):  # 只有 Discord 有待補送匣
+            channel.queue_all(text)
 
 
 def run(root: Path, *, settings: Any = None, telegram: Any = None, discord: Any = None,
@@ -225,14 +247,15 @@ def run(root: Path, *, settings: Any = None, telegram: Any = None, discord: Any 
             telegram = TelegramNotifier(settings.telegram_bot_token, settings.telegram_chat_id)
         if discord is None:
             from bot.discord_notify import category_notifier
-            discord = category_notifier(settings, "system")
+            discord = category_notifier(settings, "system", root=root)
         if not _deliver(text, [telegram, discord], logger):
             logger.warning("沒有任何頻道送出系統異常通知，下一輪再送")
             for key in to_announce + to_remind:
                 new_state[key]["notified_at"] = previous[key].get("notified_at") or ""
             for key in recovered:
                 new_state[key] = previous[key]
-    atomic_json(root / STATE_REL, {"problems": new_state})
+    # checked_at 給看門狗看：這個檢查自己停掉時由它通知
+    atomic_json(root / STATE_REL, {"problems": new_state, "checked_at": now.isoformat(timespec="seconds")})
     return text
 
 
@@ -246,7 +269,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.add_argument("--dry-run", action="store_true", help="只印出會送的訊息，不送、不寫狀態")
         args = parser.parse_args(argv)
         root = args.root.resolve()
-        text = run(root, dry_run=args.dry_run)
+        from bot.config import Settings
+        settings = Settings(_env_file=str(root / ".env"))
+        if not args.dry_run:
+            notify_audit.maintain(root, settings)
+        text = run(root, settings=settings, dry_run=args.dry_run)
         if args.dry_run:
             print(text or "沒有要送出的訊息")
     except Exception:  # noqa: BLE001 - 結束碼一律 0
