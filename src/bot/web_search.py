@@ -40,7 +40,7 @@ import requests
 
 from bot.cloud_file_cache import mirror_file_to_cloud, restore_file_from_cloud
 from bot.source_registry import SourceRegistry
-from bot.utils import get_logger, mk_folder, now_tw
+from bot.utils import TW_TZ, get_logger, mk_folder, now_tw
 
 try:
     from bs4 import BeautifulSoup  # type: ignore
@@ -652,8 +652,47 @@ def _repair_feed(content: bytes) -> bytes:
     return _escape_bare_ampersands(_ILLEGAL_CONTROL.sub(b"", content))
 
 
-def parse_feed_items(content: bytes) -> List[Dict[str, str]]:
-    """解析 RSS <item> 與 Atom <entry>，回傳 title/url/desc/published。"""
+# 來源自己的時間寫錯或沒寫時區；2026-12-24 用文章網頁逐篇對照過才列入。
+_TAIPEI_WITHOUT_ZONE = frozenset({"ctee_stock", "gvm"})      # 沒寫時區，實際是台灣時間
+_UTC_LABELLED_TAIPEI = frozenset({"yahoo_tw_finance"})       # 寫 +0800，數字其實是 UTC
+_NO_REAL_TIME = frozenset({"taipeitimes"})                   # 固定寫 08:00，不是發布時間
+
+
+def _parse_published(value: str) -> Optional[dt.datetime]:
+    try:
+        from email.utils import parsedate_to_datetime
+
+        return parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        return dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def feed_published(name: str, value: str, now: Optional[dt.datetime] = None) -> str:
+    """校正已知來源的發布時間，回傳帶時區的 ISO；其他來源原樣回傳。
+
+    換算後比現在還晚就代表來源已改變寫法，退回它原本標示的時間；還是在未來的回空字串（時間不明）。
+    """
+    if not value or name not in _TAIPEI_WITHOUT_ZONE | _UTC_LABELLED_TAIPEI | _NO_REAL_TIME:
+        return value
+    parsed = _parse_published(value)
+    if parsed is None:
+        return value
+    latest = (now or now_tw()) + dt.timedelta(minutes=10)
+    stated = parsed if parsed.tzinfo else parsed.replace(tzinfo=TW_TZ)
+    if name in _UTC_LABELLED_TAIPEI and stated.utcoffset() == dt.timedelta(hours=8):
+        corrected = stated.replace(tzinfo=dt.timezone.utc)
+        stated = corrected if corrected <= latest else stated
+    if name in _NO_REAL_TIME and stated > latest:
+        return ""
+    return stated.astimezone(TW_TZ).isoformat(timespec="seconds") if stated <= latest else ""
+
+
+def parse_feed_items(content: bytes, feed_name: str = "") -> List[Dict[str, str]]:
+    """解析 RSS <item> 與 Atom <entry>，回傳 title/url/desc/published；``feed_name`` 用來校正發布時間。"""
     try:
         root_el = ET.fromstring(content)
     except ET.ParseError:
@@ -678,7 +717,7 @@ def parse_feed_items(content: bytes) -> List[Dict[str, str]]:
             "title": _clean_text(_child_text(el, "title")),
             "url": link.strip(),
             "desc": _clean_text(_child_text(el, "description", "summary", "content", "encoded")),
-            "published": _child_text(el, "pubdate", "updated", "published", "date"),
+            "published": feed_published(feed_name, _child_text(el, "pubdate", "updated", "published", "date")),
         })
     return items
 
@@ -902,7 +941,7 @@ def search_feeds(
             continue
         try:
             matched = 0
-            for item in parse_feed_items(content):
+            for item in parse_feed_items(content, feed.name):
                 if not item["title"] or not item["url"]:
                     continue
                 hay = f"{item['title']} {item['desc']}"
@@ -1034,7 +1073,7 @@ def search_world_news(
             continue
         try:
             kept = 0
-            for item in parse_feed_items(content):
+            for item in parse_feed_items(content, feed.name):
                 if not item["title"] or not item["url"]:
                     continue
                 hay = f"{item['title']} {item['desc']}"

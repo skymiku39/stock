@@ -100,7 +100,8 @@ def _statement_points(rows: Sequence[Mapping[str, Any]]) -> List[KeyPoint]:
     out = []
     # 金控、銀行沒有營業利益這一欄，改用稅前損益
     profit = ("營業利益", _OPERATING) if _first(latest, _OPERATING) is not None else ("稅前損益", _PRETAX)
-    for label, names in (("營收或淨收益", _REVENUE), profit, ("淨利", _NET), ("每股盈餘", _EPS)):
+    revenue = next((n for n in _REVENUE if _number(latest.get(n)) is not None), "營業收入")
+    for label, names in ((revenue, _REVENUE), profit, ("淨利", _NET), ("每股盈餘", _EPS)):
         now, before = _first(latest, names), _first(last_year, names)
         if now is None:
             continue
