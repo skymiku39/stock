@@ -27,6 +27,7 @@ from bot.overnight_research import (
     MIN_AVG_VALUE, RANDOM_RUNS, SLIPPAGE, TAX, TRAIN, VALID, WINDOW,
     _mean, _pct, bootstrap_p5, choose, max_drawdown, read_cache, tick_size)
 from bot.random_entry import percentile
+from bot.utils import now_tw
 
 DAY_TAX = 0.0015                 # 現股當沖證交稅（2020～2026 實際適用）
 SEED = "intraday-drop-127"
@@ -326,7 +327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       _pct(row["mean_gross"], 3), f"{row['win_rate']:.3f}", _pct(row["total_return"], 1))
         return 0
     result = evaluate(root, end=args.end)
-    result["generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    result["generated_at"] = now_tw().isoformat(timespec="seconds")
     (out / OUT_REL).mkdir(parents=True, exist_ok=True)
     (out / OUT_REL / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / REPORT_REL).parent.mkdir(parents=True, exist_ok=True)

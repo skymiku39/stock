@@ -181,7 +181,7 @@ def execute_task(kind, params, root, progress):
         directory = root / "data" / "portfolio_analysis"
         directory.mkdir(parents=True, exist_ok=True)
         encoded = json.dumps(bundle, ensure_ascii=False, indent=2)
-        (directory / f"portfolio_bundle_{dt.datetime.now():%Y%m%d-%H%M%S}.json").write_text(encoded, encoding="utf-8")
+        (directory / f"portfolio_bundle_{now_tw():%Y%m%d-%H%M%S}.json").write_text(encoded, encoding="utf-8")
         (directory / "latest_bundle.json").write_text(encoded, encoding="utf-8")
         return TaskResult(bundle, f"已整理 {len(params['rows'])} 檔持股資料")
 
@@ -197,7 +197,7 @@ def execute_task(kind, params, root, progress):
         if kind == "macro_brief":
             from bot.pipeline_brief import prepare_brief_metadata
             metadata = prepare_brief_metadata(root=root, task="us_market_brief",
-                run_id="dashboard:" + dt.datetime.now().isoformat(), variables=inputs,
+                run_id="dashboard:" + now_tw().isoformat(), variables=inputs,
                 macro_snapshot=params.get("macro_snapshot"))
         raw, info = gemini_call("us_market_brief" if kind == "macro_brief" else kind,
                                 client=client, root=root, registry=get_registry(root / "prompts"),
@@ -208,7 +208,7 @@ def execute_task(kind, params, root, progress):
         if kind == "portfolio_analysis":
             directory = root / "data" / "portfolio_analysis"
             directory.mkdir(parents=True, exist_ok=True)
-            target = directory / f"portfolio_analysis_{dt.datetime.now():%Y%m%d-%H%M%S}.md"
+            target = directory / f"portfolio_analysis_{now_tw():%Y%m%d-%H%M%S}.md"
             header = f"<!-- prompt={info.get('prompt_id', '')} version={info.get('prompt_version', '')} model={info.get('model', '')} -->\n\n"
             target.write_text(header + raw, encoding="utf-8")
             (directory / "latest_analysis.md").write_text(header + raw, encoding="utf-8")

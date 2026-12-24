@@ -22,7 +22,8 @@ def macro_summary_text(macro: Dict[str, Any]) -> str:
     ]:
         q = idx.get(sym)
         if q:
-            bits.append(f"{label} {q.get('pct_change', 0):+.2f}%")
+            day = str(q.get("source_date") or "")[5:]
+            bits.append(f"{label} {q.get('pct_change', 0):+.2f}%" + (f"（{day}）" if day else ""))
     prem = macro.get("adr_premiums") or []
     if prem:
         for p in prem:

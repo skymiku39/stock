@@ -75,3 +75,21 @@ def test_quote_is_dropped_when_no_trustworthy_previous_close_exists(tmp_path):
 ])
 def test_previous_us_session_skips_market_holidays(day, expected):
     assert mm.previous_us_session(dt.date.fromisoformat(day)).isoformat() == expected
+
+
+@pytest.mark.parametrize("spot_date, basis, state", [
+    ("2026-12-23", 119.87, "正價差"), ("2026-12-22", 0.0, "unknown"), ("", 0.0, "unknown"),
+])
+def test_futures_basis_requires_spot_and_futures_from_the_same_day(spot_date, basis, state):
+    front = {"Date": "20261223", "ContractMonth(Week)": "202701", "Last": "37391"}
+    fb = mm._build_futures_basis(front, 37271.13, spot_date=spot_date)
+    assert (fb.basis, fb.state) == (basis, state)
+    assert ("不計算價差" in fb.note) == (state == "unknown")
+
+
+def test_event_news_day_is_taipei_and_never_guessed():
+    from bot.global_events_fetcher import _news_published_date
+
+    cutoff = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+    assert _news_published_date("2026-12-23T18:05:21Z", cutoff) == dt.date(2026, 12, 24)
+    assert _news_published_date("", cutoff) is None and _news_published_date("昨天", cutoff) is None

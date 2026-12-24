@@ -59,6 +59,7 @@ from bot.scoring import (  # noqa: E402
     scorecard_to_row,
 )
 from bot.ticker_view import build_snapshot, snapshot_to_dict  # noqa: E402
+from bot.utils import now_tw  # noqa: E402
 from bot.portfolio import (  # noqa: E402
     LOT_SIZE,
     BrokerPosition,
@@ -377,7 +378,7 @@ def _run_position_safety_check(settings: Any) -> Dict[str, Any]:
     )
 
     result: Dict[str, Any] = {
-        "checked_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "checked_at": now_tw().strftime("%Y-%m-%d %H:%M:%S"),
         "symbol_count": len(settings.symbols),
         "error": "",
         "overlap": [],
@@ -791,7 +792,7 @@ def page_simulation() -> None:
         st.error(f"無法載入 Settings: {exc}")
         return
 
-    today = dt.date.today().isoformat()
+    today = now_tw().date().isoformat()
     report_dir = _project_path("data", "reports")
     risk_path = _project_path("data", f"risk_state_{today}.json")
 
@@ -1307,7 +1308,8 @@ def page_etf_tracker() -> None:
 
             client = GeminiClient(api_key=api_key, model=model, root=PROJECT_ROOT)
             status = st.status("抓取 ETF 持股", expanded=True)
-            status.write(f"準備處理 {len(etfs_with_url)} 檔有 URL 的 ETF。")
+            with_url = sum(bool(e.holdings_url) for e in load_active_etfs(PROJECT_ROOT))
+            status.write(f"準備處理 {with_url} 檔有 URL 的 ETF。")
             status.write(
                 "先使用 deterministic parser；"
                 + ("parser 失敗時可使用所選 LLM fallback。" if llm_ready
@@ -1342,7 +1344,7 @@ def page_etf_tracker() -> None:
             "CSV 欄位: `ticker,name,weight_pct,shares,value`，"
             "存於 `data/etf_holdings/<symbol>/<YYYY-MM-DD>.csv`"
         )
-        new_date = st.date_input("快照日期", value=dt.date.today())
+        new_date = st.date_input("快照日期", value=now_tw().date())
         uploaded = st.file_uploader("上傳 CSV", type=["csv"], key="etf_upload")
         if uploaded is not None and st.button("儲存到快照", key="etf_save_csv"):
             try:
@@ -3004,7 +3006,7 @@ def page_watchlist() -> None:
     cd1, cd2 = st.columns([2, 3])
     cd1.download_button(
         "下載 CSV", csv_bytes,
-        file_name=f"watchlist_scores_{dt.date.today().isoformat()}.csv",
+        file_name=f"watchlist_scores_{now_tw().date().isoformat()}.csv",
     )
     picks = [r["代號"] for r in rows]
     target = cd2.selectbox("跳到個股深入分析", picks, key="wl_jump")
@@ -3257,7 +3259,7 @@ def _save_paste_analysis(analysis, text: str) -> None:
         payload = {
             "analysis": asdict(analysis),
             "text": text,
-            "saved_at": dt.datetime.now().isoformat()
+            "saved_at": now_tw().isoformat()
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -3294,7 +3296,7 @@ def _save_logic_check(ticker: str, chips, result) -> None:
             "ticker": ticker,
             "chips": asdict(chips),
             "result": asdict(result),
-            "saved_at": dt.datetime.now().isoformat()
+            "saved_at": now_tw().isoformat()
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
@@ -3430,7 +3432,7 @@ def _render_portfolio_analysis_section(
         st.download_button(
             "下載 LLM 資料包 JSON",
             data=bundle_to_json(bundle, max_chars=200_000).encode("utf-8"),
-            file_name=f"portfolio_bundle_{dt.date.today().isoformat()}.json",
+            file_name=f"portfolio_bundle_{now_tw().date().isoformat()}.json",
             mime="application/json",
         )
 
@@ -3447,7 +3449,7 @@ def _render_portfolio_analysis_section(
             help=LLM_HINT_DIRECT,
         ):
             submit_task("portfolio_analysis", "portfolio_analysis", "LLM 持股分析", "目前持股分析", {
-                "inputs": {"today": dt.date.today().isoformat(),
+                "inputs": {"today": now_tw().date().isoformat(),
                            "broker_asof": str((bundle.get("broker") or {}).get("asof", "")),
                            "portfolio_json": bundle_to_json(bundle)},
             })
@@ -3634,7 +3636,7 @@ def page_portfolio() -> None:
         st.download_button(
             "下載目前持股 CSV",
             csv_bytes,
-            file_name=f"broker_portfolio_{dt.date.today().isoformat()}.csv",
+            file_name=f"broker_portfolio_{now_tw().date().isoformat()}.csv",
         )
 
         if not view.empty:
@@ -5596,7 +5598,7 @@ def _run_batch_refresh(symbols: List[str], months: int) -> None:
     from bot.technicals import fetch_kline_range
 
     progress = st.progress(0, text="準備中...")
-    end = dt.date.today()
+    end = now_tw().date()
     start = end.replace(day=1)
     try:
         start = start.replace(year=start.year - months // 12)
@@ -5839,7 +5841,7 @@ def page_board() -> None:
     st.download_button(
         "下載摘要 CSV",
         data=csv_buf,
-        file_name=f"board_{dt.date.today().isoformat()}.csv",
+        file_name=f"board_{now_tw().date().isoformat()}.csv",
         mime="text/csv",
     )
 

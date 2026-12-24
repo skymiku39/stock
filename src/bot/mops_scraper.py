@@ -28,7 +28,7 @@ import requests
 from bot.cloud_file_cache import mirror_file_to_cloud, restore_file_from_cloud
 from bot.source_registry import SourceRegistry
 from bot.stock_db import SourceDocumentRow
-from bot.utils import get_logger, mk_folder
+from bot.utils import get_logger, mk_folder, now_tw
 
 try:
     from bs4 import BeautifulSoup  # type: ignore
@@ -657,7 +657,7 @@ def fetch_material_info(
     log = logger or get_logger("mops")
     sess = session or _new_session()
     if year_roc is None:
-        year_roc = dt.date.today().year - 1911
+        year_roc = now_tw().date().year - 1911
 
     if stats is not None:
         stats.update({

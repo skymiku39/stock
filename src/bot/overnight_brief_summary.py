@@ -138,7 +138,7 @@ def unavailable_reason(meta: dict, settings: Any, root: Path) -> str:
             return "Codex 登入已失效，需要重新登入"
         if health.get("quota_blocked"):
             retry = health.get("next_retry_epoch")
-            when = (dt.datetime.fromtimestamp(retry).strftime("%m-%d %H:%M")
+            when = (dt.datetime.fromtimestamp(retry, dt.timezone(dt.timedelta(hours=8))).strftime("%m-%d %H:%M")
                     if isinstance(retry, (int, float)) else "未知時間")
             return f"Codex 額度用完，預計 {when} 之後恢復"
         if health.get("model_supported") is False:

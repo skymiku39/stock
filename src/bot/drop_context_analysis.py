@@ -24,6 +24,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from bot import intraday_drop_research as drop
 from bot.overnight_research import CACHE_START, EXCLUDED, TAX, TRAIN, VALID, _mean, _pct, read_cache
 from bot.random_entry import percentile
+from bot.utils import now_tw
 
 LONG_WINDOW = 240
 VOL_WINDOW = 20
@@ -439,7 +440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
     root, out = Path(args.root), Path(args.out or args.root)
     result = analyze(root)
-    result["generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    result["generated_at"] = now_tw().isoformat(timespec="seconds")
     (out / OUT_REL).mkdir(parents=True, exist_ok=True)
     (out / OUT_REL / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / REPORT_REL).parent.mkdir(parents=True, exist_ok=True)

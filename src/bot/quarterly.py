@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from bot.fundamentals_fetcher import MonthlyRevenue, QuarterlyFinancials
+from bot.utils import now_tw
 
 
 # ----------------------------------------------------------------------
@@ -205,7 +206,7 @@ def quarter_focus(year: int, quarter: int) -> Dict[str, Any]:
 
 def current_quarter_focus(today: Optional[dt.date] = None) -> Dict[str, Any]:
     """依今天日期推估目前市場最關注的季度焦點。"""
-    today = today or dt.date.today()
+    today = today or now_tw().date()
     year = today.year
     # 推估「現正在被檢驗」的季度 — 通常是最近一個剛公布的季度
     if today.month <= 5:

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from bot.backtest_universe import load_universe
+from bot.utils import now_tw
 
 
 def snapshot_rows(db, symbols: Sequence[str]) -> Dict[Tuple[str, str], Tuple[float, float, float, float, float]]:
@@ -122,7 +123,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--report", default="")
     args = parser.parse_args(argv)
 
-    end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
+    end = dt.date.fromisoformat(args.end) if args.end else now_tw().date()
     report = run(
         Path(args.root), load_universe(Path(args.universe)),
         start=dt.date.fromisoformat(args.start), end=end, delay=args.delay,

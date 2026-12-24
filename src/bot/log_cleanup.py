@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from bot.utils import now_tw
+
 
 # log/ 底下不清理的子目錄：llm_calls 是完整 prompt 與回應，保留供重播（資料庫只有摘要）。
 KEEP_DIRS = {"llm_calls"}
@@ -46,7 +48,7 @@ def cleanup(log_dir: Path, days: int, *, now: Optional[dt.datetime] = None,
     if _is_link(root_info):
         raise ValueError(f"log 目錄是符號連結或 junction，拒絕處理：{log_dir}")
     base = log_dir.resolve()
-    cutoff = (now or dt.datetime.now()).timestamp() - days * 86400
+    cutoff = (now or now_tw()).timestamp() - days * 86400
 
     pending = [log_dir]
     while pending:
