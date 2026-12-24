@@ -1030,6 +1030,8 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 
 - **這是計費 API**：每次模型呼叫都會從 Claude Console 的餘額扣款。花費看 Console 的 Usage；每次呼叫的輸入／輸出 token 數記在該次執行紀錄（`llm_runs.metadata_json` 的 `usage`、`llm_analysis_history` 的 `tokens_in`／`tokens_out`），當天的呼叫次數與 token 加總寫在 `data/daily_research/<日期>/summary.txt` 的「模型用量」一行與 `status.json` 的 `llm_usage`。預設只有 token 數；要看估計金額，照下一點設定價格。
 - **估計金額（選用）**：在 `.env` 填每百萬 token 的美元價格，`LLM_PRICE_INPUT_PER_MTOK`（輸入）、`LLM_PRICE_OUTPUT_PER_MTOK`（輸出）、`LLM_PRICE_CACHE_WRITE_PER_MTOK`（快取寫入）、`LLM_PRICE_CACHE_READ_PER_MTOK`（快取讀取）。程式沒有內建任何價格：依你用的模型到供應商的定價頁查，換模型或供應商調價後要自己更新。設定後，`summary.txt` 的「模型用量」一行、每日研究通知、`status.json` 的 `llm_usage.estimated_cost_usd`，以及儀表板側欄「診斷資訊」的今日 LLM 統計，都會多出「估計約 US$X.XX」；四項都留空時和以前一樣只顯示 token，不會出現金額或警告。限制：
+- **各模型分開計價（`LLM_PRICE_BY_MODEL`）**：研究預設用 Haiku、模型輸出不合格才升級到主模型，兩者單價差四十倍，只填上面一組價格會估錯。格式是 `模型=輸入/輸出[/快取寫入[/快取讀取]]`，逗號隔開，例如 `LLM_PRICE_BY_MODEL=claude-haiku-5-5=0.1/0.5,claude-opus-5-5=4/20`；沒列到的模型用上面四個基本價格，兩邊都沒有價格的模型有呼叫時整筆不估（少算一個模型的總額會被當真）。寫錯的項目略過並記警告。`status.json` 的 `llm_usage` 多出 `priced_by_model`（各模型的呼叫數與 token）與 `cost_by_model`（兩個以上模型時）。
+- **每日花費提醒（`LLM_DAILY_COST_ALERT_USD`）**：當天 Claude 呼叫的估計金額達到這個數字時，`summary.txt` 與每日研究通知多一句「注意：當天模型花費…已達提醒門檻」，新鮮度檢查多一項「模型花費」（警告），系統異常通知（`health_notify`）照既有規則發到系統頻道（連續兩次檢查都在才發，隔天金額歸零時送恢復）。空白或 0＝不提醒，也不列這一項；要先設定價格才估得出金額。這只是提醒，不會停止呼叫模型。限制：只算有寫進 `llm_runs` 的呼叫，隔夜重點（`overnight_brief_summary` 直接呼叫模型）目前不在內。
   - 這是估計，不是帳單。實際花費以 Claude Console 的 Usage 為準。
   - 輸入價與輸出價都要填才會估。當天有快取 token 而對應的快取價沒填時，整天不估（不會拿輸入價代替）；沒有快取 token 時快取價可以不填。
   - 只算 Claude 的呼叫（實際回答的模型名稱以 `claude` 開頭、而且有用量紀錄）。Codex（訂閱）、Gemini 閘道沒有 token 用量；Gemini SDK 有 token 但單價不同，都不算進金額。

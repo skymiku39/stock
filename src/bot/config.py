@@ -417,6 +417,11 @@ class Settings(BaseSettings):
     llm_price_output_per_mtok: Optional[float] = Field(default=None, ge=0)
     llm_price_cache_write_per_mtok: Optional[float] = Field(default=None, ge=0)
     llm_price_cache_read_per_mtok: Optional[float] = Field(default=None, ge=0)
+    # 各模型自己的價格：模型=輸入/輸出[/快取寫入[/快取讀取]]，逗號隔開；沒列到的模型用上面四個。
+    # 例：claude-haiku-5-5=0.1/0.5,claude-opus-5-5=4/20。研究分級後兩個模型單價差四十倍，只有一組價格會估錯。
+    llm_price_by_model: str = ""
+    # 當天 Claude 呼叫的估計金額達到這個數字就提醒（每日摘要、研究通知、系統異常通知）；空白或 0＝不提醒。
+    llm_daily_cost_alert_usd: Optional[float] = Field(default=None, ge=0)
 
     @field_validator("llm_price_input_per_mtok", "llm_price_output_per_mtok",
                      "llm_price_cache_write_per_mtok", "llm_price_cache_read_per_mtok", mode="before")

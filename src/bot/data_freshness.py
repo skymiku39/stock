@@ -632,6 +632,21 @@ def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
                                      "需要模型的研究與草稿在此之前不會產生")
 
 
+def _model_cost(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
+    """當天模型花費是否達到 LLM_DAILY_COST_ALERT_USD。沒設定門檻（或沒設定價格）就不列這一項。"""
+    from bot.llm_log import add_cost, format_cost, format_cost_alert, load_prices, usage_for_date
+    prices = load_prices(root)
+    if not prices.get("alert_usd"):
+        return []
+    usage = add_cost(usage_for_date(root, now.date().isoformat()), prices)
+    alert = format_cost_alert(usage)
+    if alert:
+        return [_check("模型花費", WARN, alert + "；用量明細在 data/daily_research/<日期>/status.json 的 llm_usage",
+                       cost_usd=usage.get("estimated_cost_usd"))]
+    cost = format_cost(usage.get("estimated_cost_usd"))
+    return [_check("模型花費", OK, f"當天{cost or '還沒有可估價的呼叫'}（提醒門檻 US${prices['alert_usd']:,.2f}）")]
+
+
 DISK_WARN_GB, DISK_FAIL_GB = 20.0, 5.0
 
 
@@ -678,6 +693,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _material_news(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
+        lambda: _model_cost(root, now),
         lambda: _disk(root),
     ]
     checks: List[Dict[str, Any]] = []
