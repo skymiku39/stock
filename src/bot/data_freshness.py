@@ -278,6 +278,15 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
     core_latest = min((latest.get(s, "") for s in core), default="")
     out.append(_dated(core_latest, expected, "日 K（主要追蹤）", 1, 3, f"（{'、'.join(core) or '未設定'}）"))
     reference = max((latest.get(s, "") for s in core), default="") or max(latest.values(), default="")
+    # 主要追蹤的標的先更新，擴充名單三百多檔要分好幾輪才抓完；收盤資料的期限前只要求到前一個交易日，
+    # 否則每天下午更新到一半都會被當成異常（2026-12-24 15:23 發生過）。
+    reference = min(reference, expected.isoformat())
+    from bot.daily_collection import EXTENDED_RETIRED_DAYS
+    # 收集端已停止更新的標的（下市、長期停牌）不算落後，只在明細列出；完全沒有日 K 的仍算落後。
+    retired = sorted(s for s in extended if latest.get(s) and reference
+                     and (dt.date.fromisoformat(reference[:10]) - dt.date.fromisoformat(latest[s][:10])).days
+                     > EXTENDED_RETIRED_DAYS)
+    extended = [s for s in extended if s not in retired]
     if extended:
         behind = sorted(s for s in extended if latest.get(s, "") < reference)
         share = 1 - len(behind) / len(extended)
@@ -285,8 +294,10 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
         out.append(_check("日 K（ETF、ETF 持股、回測名單）",
                           FAIL if share < 0.8 else WARN if share < 0.95 else OK,
                           f"{len(extended) - len(behind)}/{len(extended)} 檔已到 {reference or '未知'}"
-                          + (f"；落後：{sample}{' 等' if len(behind) > 8 else ''}" if behind else ""),
-                          behind=behind))
+                          + (f"；落後：{sample}{' 等' if len(behind) > 8 else ''}" if behind else "")
+                          + (f"；已下市或長期停牌，不計入：{'、'.join(retired[:8])}{' 等' if len(retired) > 8 else ''}"
+                             if retired else ""),
+                          behind=behind, retired=retired))
     out.append(_dated(str(valuation)[:10], expected, "本益比／殖利率", 3, 6))
     want = latest_due_revenue_month(now.date())
     got = str(revenue).replace("/", "-")[:7]
