@@ -18,6 +18,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 from bot.runtime_state import atomic_json, read_json
 
 STATE_REL = "data/discord_chat/panel.json"
+PLACED = "面板放好了，也釘選在這個頻道。"
 BLUE, GREY, GREEN = 1, 2, 3          # Discord 的按鈕樣式
 
 
@@ -40,7 +41,8 @@ def panel_rows() -> List[dict]:
         row(button("最新公告", "公告", emoji="📢"), button("隔夜重點", "隔夜重點", emoji="🌙"),
             button("使用說明", "說明", emoji="❓")),
         row(button("我的庫存", "庫存", emoji="🔒"), button("系統狀態", "狀態", emoji="🔒"),
-            button("暫停提醒", "暫停通知", emoji="🔕"), button("恢復提醒", "恢復通知", emoji="🔔")),
+            button("暫停提醒", "暫停通知", emoji="🔕"), button("恢復提醒", "恢復通知", emoji="🔔"),
+            button("頻道管理", "頻道管理", emoji="🛠️")),
     ]
 
 
@@ -131,5 +133,5 @@ class PinnedPanel:
             self.rest.call("DELETE", f"/channels/{old['channel']}/messages/{old['message']}")
         self.logger.info("面板已放到頻道 %s", channel)
         if self.rest.call("PUT", f"/channels/{channel}/messages/pins/{sent['id']}"):
-            return "面板放好了，也釘選在這個頻道。"
+            return PLACED
         return "面板放好了，但我沒有釘選權限；請在那一則訊息按右鍵選「釘選訊息」。"

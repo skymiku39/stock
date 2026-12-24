@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import requests
 
-from bot import discord_panel, watch_control
+from bot import discord_channels, discord_panel, watch_control
 from bot.discord_notify import API_BASE, parse_ids
 from bot.process_lock import ProcessLock, busy_message
 from bot.runtime_state import atomic_json, read_json
@@ -97,6 +97,7 @@ COMMANDS = (
             title="暫停盯盤提醒", example="60"),
     Command("恢復通知", "恢復盯盤提醒（只有你能用）", "resume", owner_only=True),
     Command("面板", "把按鈕面板放到這個頻道並釘選（只有你能用）", "panel", owner_only=True),
+    Command("頻道管理", "建立、改名、刪除機器人自己的頻道（只有你能用）", "channels", owner_only=True),
     Command("說明", "可以做什麼、怎麼用，附按鈕", "help"),
 )
 BY_NAME = {c.name: c for c in COMMANDS}
@@ -490,6 +491,10 @@ class Desk:
         """在頻道裡放面板由 Dispatcher 處理（要知道是哪個頻道）；其他地方直接附上同樣的按鈕。"""
         return Reply("點按鈕就能查：", components=discord_panel.panel_rows())
 
+    def channels(self, text: str = "", user_id: str = "") -> Reply:
+        """實際操作由 Dispatcher 處理（要知道是哪個伺服器）。"""
+        raise ChatError("頻道管理要在伺服器的頻道裡用按鈕或 /頻道管理。")
+
     # ---- 入口 ----
     def run(self, command: Command, text: str, user_id: str, *, private: bool) -> Reply:
         """檢查權限後執行。private＝回覆只有本人看得到（私訊，或只有本人可見的斜線回覆）。不拋例外。"""
@@ -525,7 +530,7 @@ class Rest:
     def call(self, method: str, path: str, body: Any = None) -> bool:
         return self.send(method, path, body) is not None
 
-    def send(self, method: str, path: str, body: Any = None) -> Optional[dict]:
+    def send(self, method: str, path: str, body: Any = None) -> Any:
         """成功回傳回應內容（沒有內容是空字典），失敗回 None。不拋例外、日誌不記網址（互動網址裡有一次性 token）。限流與 5xx 重試一次。"""
         for attempt in range(2):
             try:
@@ -538,7 +543,7 @@ class Rest:
                     data = resp.json()
                 except ValueError:
                     data = {}
-                return data if isinstance(data, dict) else {}
+                return data if isinstance(data, (dict, list)) else {}
             if attempt == 0 and (resp.status_code == 429 or resp.status_code >= 500):
                 try:
                     wait = float(resp.json().get("retry_after") or 1)
@@ -570,6 +575,7 @@ class Dispatcher:
         self._lock = threading.Lock()
         self.app_id = self.bot_id = ""
         self.panel = discord_panel.PinnedPanel(desk.root, rest, logger)
+        self.channels = discord_channels.ChannelAdmin(desk.root, rest, logger, owner=desk.owner, pinned=self.panel)
 
     @property
     def idle(self) -> bool:
@@ -577,7 +583,7 @@ class Dispatcher:
 
     def ready(self, data: dict) -> None:
         self.app_id = str((data.get("application") or {}).get("id") or "")
-        self.bot_id = str((data.get("user") or {}).get("id") or "")
+        self.bot_id = self.channels.bot_id = str((data.get("user") or {}).get("id") or "")
 
     def handle(self, kind: str, data: dict) -> None:
         if kind not in ("INTERACTION_CREATE", "MESSAGE_CREATE") or data.get("id") in self._seen:
@@ -603,6 +609,8 @@ class Dispatcher:
         if kind == 2:
             action, name = "", str(body.get("name"))
             text = str(((body.get("options") or [{}])[0]).get("value") or "")
+        elif kind in (3, 5) and str(body.get("custom_id") or "").startswith(discord_channels.PREFIX + ":"):
+            action, name, text = "chan", "頻道管理", ""
         elif kind in (3, 5):
             action, name, text = discord_panel.parse_click(body)
         else:
@@ -613,6 +621,11 @@ class Dispatcher:
         user = str(((data.get("member") or {}).get("user") or data.get("user") or {}).get("id") or "")
         allowed = (not command.owner_only or user == self.desk.owner) and (
             not command.asks_model or self.desk.may_ask(user))
+        managing = command.handler == "channels" and allowed and bool(data.get("guild_id"))
+        form = self.channels.form(data) if managing else None
+        if form:
+            self.rest.call("POST", f"/interactions/{data['id']}/{data['token']}/callback", {"type": 9, "data": form})
+            return
         if allowed and command.option and (action == "open" or action == "cmd" and command.required and not text):
             self.rest.call("POST", f"/interactions/{data['id']}/{data['token']}/callback",
                            {"type": 9, "data": discord_panel.modal(command)})
@@ -627,6 +640,10 @@ class Dispatcher:
         self.logger.info("%s %s（使用者 %s）", "面板" if action else "指令", command.name, user)
 
         def work():
+            if managing:
+                self.rest.call("PATCH", f"/webhooks/{self.app_id}/{data['token']}/messages/@original",
+                               self.channels.respond(data))
+                return
             if command.handler == "panel" and allowed and data.get("guild_id"):
                 reply = Reply(self.panel.place(str(data["channel_id"]))
                               or "放不上去：我在這個頻道沒有傳送訊息的權限。")
