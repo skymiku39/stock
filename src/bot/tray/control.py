@@ -16,6 +16,7 @@ AUTOSTART_VALUE = "StockLabTray"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WATCH_JOB = "smile_watch"
 STREAM_JOB = "quote_stream"   # 永豐串流：整個交易時段都在跑，和盯盤一樣不能擋住重啟
+CHAT_JOB = "discord_chat"     # Discord 聊天室互動：全天常駐
 COLLECTION_JOBS = ("daily_inputs", "collection", "research")
 BUSY_EXIT_CODE = 4  # 背景已有人在收集（bot.daily_collection 的忙碌結束碼）
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -62,7 +63,7 @@ def running_jobs(root) -> List[str]:
 def blocking_jobs(root) -> List[str]:
     """會擋住停止排程器的工作。盯盤排除：它整個交易時段都在跑，每輪最多 50 分鐘才自己結束，
     算進去的話盤中就永遠不能重啟。"""
-    return [name for name in running_jobs(root) if name not in (WATCH_JOB, STREAM_JOB)]
+    return [name for name in running_jobs(root) if name not in (WATCH_JOB, STREAM_JOB, CHAT_JOB)]
 
 
 def scheduler_pid(root) -> Optional[int]:
