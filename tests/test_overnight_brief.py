@@ -804,3 +804,12 @@ def test_missing_quotes_warning_lists_first_few_and_total(tmp_path):
     # 明明有抓到的代號（note 過期）不算缺漏
     got = _brief(tmp_path / "got", _t(24, 8), snap=_snap_with_notes(["stock TSM 抓不到"]), notify=False)
     assert got["market"]["missing"] == []
+
+
+def test_quotes_from_an_older_session_are_not_mixed_into_the_brief(tmp_path):
+    snap = _snap("2026-11-23")
+    snap.indices["^GSPC"].source_date = "2026-11-20"
+    market = _brief(tmp_path, _t(24, 8), snap=snap, notify=False)["market"]
+    assert "^GSPC" not in [r["symbol"] for r in market["indices"]]
+    assert snap.indices["^GSPC"].name in market["missing"]
+    assert market["indices"] and market["stocks"]

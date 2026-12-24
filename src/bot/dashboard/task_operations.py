@@ -229,7 +229,8 @@ def execute_task(kind, params, root, progress):
         from bot.intraday_live import build_live_tracking_rows, save_live_review
         from bot.llm_analyzer import GeminiClient, gemini_call
         from bot.market_macro import fetch_macro_snapshot, macro_to_dict
-        from bot.news_fetcher import fetch_today_news, news_to_compact_text
+        from bot.news_fetcher import fetch_today_news
+        from bot.prompt_inputs import live_review_variables
         from bot.prompt_registry import get_registry
         from bot.utils import now_tw
         if params["date"] != now_tw().date().isoformat():
@@ -246,12 +247,8 @@ def execute_task(kind, params, root, progress):
         raw, info = gemini_call(
             "intraday_live_review", client=GeminiClient(settings=settings, model=settings.gemini_model, root=root),
             registry=get_registry(root / "prompts"), metadata={"task": "intraday_live_review", "asof": params["date"]},
-            asof_time=now_tw().isoformat(timespec="seconds"),
-            original_brief=report.get("brief_md") or report.get("overall_brief") or "",
-            themes_json=json.dumps(report.get("themes") or [], ensure_ascii=False, indent=2),
-            live_rows_json=json.dumps(tracking.get("rows") or [], ensure_ascii=False, indent=2),
-            macro_json=json.dumps(macro_to_dict(macro), ensure_ascii=False, indent=2),
-            news_text=news_to_compact_text(news, max_chars=5000),
+            **live_review_variables(report=report, rows=tracking.get("rows") or [],
+                                    macro=macro_to_dict(macro), news=news, now=now_tw()),
         )
         if not raw:
             raise ValueError("LLM 未產出內容，請查看 LLM 呼叫紀錄")

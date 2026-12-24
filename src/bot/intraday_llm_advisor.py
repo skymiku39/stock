@@ -153,7 +153,8 @@ class IntradayLlmAdvisor:
         from bot.intraday_pipeline import load_intraday_by_date
         from bot.llm_analyzer import GeminiClient, gemini_call
         from bot.market_macro import fetch_macro_snapshot, macro_to_dict
-        from bot.news_fetcher import fetch_today_news, news_to_compact_text
+        from bot.news_fetcher import fetch_today_news
+        from bot.prompt_inputs import live_review_variables
         from bot.prompt_registry import get_registry
 
         today = now_tw().date()
@@ -202,12 +203,8 @@ class IntradayLlmAdvisor:
                 "asof": today.isoformat(),
                 "trigger": reason,
             },
-            asof_time=now_tw().isoformat(timespec="seconds"),
-            original_brief=report.get("brief_md") or report.get("overall_brief") or "",
-            themes_json=json.dumps(report.get("themes") or [], ensure_ascii=False, indent=2),
-            live_rows_json=json.dumps(tracking.get("rows") or [], ensure_ascii=False, indent=2),
-            macro_json=json.dumps(macro_to_dict(macro), ensure_ascii=False, indent=2),
-            news_text=news_to_compact_text(news_items, max_chars=5000),
+            **live_review_variables(report=report, rows=tracking.get("rows") or [],
+                                    macro=macro_to_dict(macro), news=news_items, now=now_tw()),
         )
         if not raw:
             self.logger.warning("intraday_live_review 未產出內容")

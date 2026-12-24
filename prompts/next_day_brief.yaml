@@ -1,5 +1,5 @@
 id: next_day_brief
-version: "1.1"
+version: "1.2"
 description: 把明日預備題材 + 強勢承接 + 事件焦點 + 量化分數，整合成「明日當沖預備清單」中文簡報
 model_hint: gemini-2.5-flash
 max_output_tokens: 3000
@@ -23,6 +23,8 @@ output_format: markdown
 template: |
   你是當沖戰情室的「**盤後策略長**」。請依以下資料寫一份「{target_date} 明日當沖預備清單」(Markdown 中文)。
   本次模式：**{mode}** (draft=盤後初版 / update=凌晨更新版)
+
+  表格資料的 columns 是欄位名稱，rows 每一列依序是各欄位的值；沒列出的欄位代表沒有資料，不是 0。
 
   輸出結構 (請嚴格遵守)：
 

@@ -237,10 +237,109 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
-def _safe_quote(yf_module: Any, symbol: str, logger: logging.Logger) -> Optional[Dict[str, Any]]:
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """某月第 n 個星期幾；n 為 -1 時取最後一個。"""
+    if n > 0:
+        first = dt.date(year, month, 1)
+        return first + dt.timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _easter(year: int) -> dt.date:
+    a, b, c = year % 19, year // 100, year % 100
+    d = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    e = (32 + 2 * (b % 4) + 2 * (c // 4) - d - c % 4) % 7
+    f = d + e - 7 * ((a + 11 * d + 22 * e) // 451) + 114
+    return dt.date(year, f // 31, f % 31 + 1)
+
+
+def us_market_holidays(year: int) -> set:
+    """NYSE 的固定休市日（週六補休前一個週五、週日補休週一；元旦遇週六不補休）。臨時休市不在內。"""
+    days = {
+        _nth_weekday(year, 1, 0, 3), _nth_weekday(year, 2, 0, 3), _easter(year) - dt.timedelta(days=2),
+        _nth_weekday(year, 5, 0, -1), _nth_weekday(year, 9, 0, 1), _nth_weekday(year, 11, 3, 4),
+    }
+    for month, day in ((1, 1), (6, 19), (7, 4), (12, 25)):
+        date = dt.date(year, month, day)
+        if date.weekday() == 5:
+            if month == 1:
+                continue
+            date -= dt.timedelta(days=1)
+        elif date.weekday() == 6:
+            date += dt.timedelta(days=1)
+        days.add(date)
+    return days
+
+
+def previous_us_session(day: dt.date) -> dt.date:
+    """嚴格早於 day 的最近一個美股交易日。"""
+    day -= dt.timedelta(days=1)
+    while day.weekday() >= 5 or day in us_market_holidays(day.year):
+        day -= dt.timedelta(days=1)
+    return day
+
+
+def _saved_close(symbol: str, day: dt.date, root: Optional[Path]) -> Optional[float]:
+    """從先前存下的快照找 symbol 在 day 的收盤價；只採用那天美股收盤之後才抓的快照。"""
+    for offset in range(1, 5):
+        try:
+            saved = json.loads(_cache_path(day + dt.timedelta(days=offset), root).read_text(encoding="utf-8"))
+            quote = saved["indices"].get(symbol) or saved["stocks"].get(symbol) or {}
+            fetched = dt.datetime.fromisoformat(saved["fetched_at"]).replace(tzinfo=None)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        settled = dt.datetime.combine(day + dt.timedelta(days=1), US_CLOSE_SETTLED_TW)
+        price = quote.get("price")
+        if quote.get("source_date") == day.isoformat() and fetched >= settled and _finite_number(price) and price > 0:
+            return float(price)
+    return None
+
+
+def _us_quote(yf_module: Any, symbol: str, logger: logging.Logger, root: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """美股報價，漲跌幅一定是對前一個交易日算的；補不到前一日收盤就當作抓不到。
+
+    Yahoo 偶爾會漏掉中間一天的日線：2026-12-24 08:00 少了 12-22，費半 12-23 其實漲 1.75%，
+    卻拿 12-21 的收盤算成跌 2.91% 送上 Discord。
+    """
+    for period in ("5d", "1mo"):
+        quote = _safe_quote(yf_module, symbol, logger, period=period)
+        if quote is None or not quote["source_date"]:
+            return quote
+        expected = previous_us_session(dt.date.fromisoformat(quote["source_date"]))
+        if quote["prev_date"] >= expected.isoformat():  # VIX 在部分休市日仍有報價，前一筆可能更近
+            return quote
+    prev = _saved_close(symbol, expected, root)
+    if prev is None:
+        logger.warning("%s 缺 %s 的收盤（前一筆是 %s），無法計算漲跌幅，這次不採用",
+                       symbol, expected, quote["prev_date"] or "無")
+        return None
+    logger.info("%s 的日線缺 %s，改用先前存下的收盤 %s 計算漲跌幅", symbol, expected, prev)
+    return {**quote, "prev_close": prev, "prev_date": expected.isoformat(),
+            "pct_change": (quote["price"] - prev) / prev * 100.0}
+
+
+def _index_date(value: Any) -> str:
+    """歷史資料索引的日期（ISO）；讀不懂回空字串。"""
+    try:
+        date_value = getattr(value, "date", None)
+        date_value = date_value() if callable(date_value) else date_value
+        if isinstance(date_value, dt.datetime):
+            date_value = date_value.date()
+        if isinstance(date_value, dt.date):
+            return date_value.isoformat()
+        candidate = str(date_value or value).strip()[:10]
+        dt.date.fromisoformat(candidate)
+        return candidate
+    except Exception:
+        return ""
+
+
+def _safe_quote(yf_module: Any, symbol: str, logger: logging.Logger, *,
+                period: str = "5d") -> Optional[Dict[str, Any]]:
     try:
         t = yf_module.Ticker(symbol)
-        hist = t.history(period="5d", auto_adjust=False)
+        hist = t.history(period=period, auto_adjust=False)
         if hist is None or hist.empty:
             return None
         # 盤中 yfinance 可能給出當天收盤價為 NaN 的一列（實際看過 ^TWII）；
@@ -253,27 +352,13 @@ def _safe_quote(yf_module: Any, symbol: str, logger: logging.Logger) -> Optional
         volume = float(hist["Volume"].iloc[-1]) if "Volume" in hist.columns else 0.0
         if not _finite_number(volume):
             volume = 0.0
-        source_date = ""
-        try:
-            last_index = hist.index[-1]
-            date_value = getattr(last_index, "date", None)
-            date_value = date_value() if callable(date_value) else date_value
-            if isinstance(date_value, dt.datetime):
-                date_value = date_value.date()
-            if isinstance(date_value, dt.date):
-                source_date = date_value.isoformat()
-            else:
-                candidate = str(date_value or last_index).strip()[:10]
-                dt.date.fromisoformat(candidate)
-                source_date = candidate
-        except Exception:
-            source_date = ""
         return {
             "price": close,
             "prev_close": prev,
             "pct_change": ((close - prev) / prev * 100.0) if prev else 0.0,
             "volume": volume,
-            "source_date": source_date,
+            "source_date": _index_date(hist.index[-1]),
+            "prev_date": _index_date(hist.index[-2]) if len(hist) > 1 else "",
         }
     except Exception:
         logger.exception("yfinance 抓 %s 失敗", symbol)
@@ -887,7 +972,7 @@ def fetch_macro_snapshot(
 
     # ---- 指數 ----
     for sym, name, group in DEFAULT_INDICES:
-        q = _safe_quote(yf, sym, log)
+        q = _us_quote(yf, sym, log, root) if group == "us_index" else _safe_quote(yf, sym, log)
         if q is None:
             notes.append(f"index {sym} 抓不到")
             continue
@@ -903,7 +988,7 @@ def fetch_macro_snapshot(
 
     # ---- 個股 / ADR ----
     for sym, name, role, parent in DEFAULT_STOCKS:
-        q = _safe_quote(yf, sym, log)
+        q = _us_quote(yf, sym, log, root)
         if q is None:
             notes.append(f"stock {sym} 抓不到")
             continue

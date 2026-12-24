@@ -548,8 +548,10 @@ def test_single_market_materialize_does_not_overwrite_other_symbol(tmp_path: Pat
     only_2330 = ingest_monthly_revenue_from_source_document(
         root=tmp_path, source_document_id=full_doc.document_id, ticker="2330",
     )
-    assert only_2330.status == "ok"
-    assert only_2330.source_document_id == full_doc.document_id
+    # 重抓後 2330 的數值沒變：沿用第一份，不再存一套
+    assert only_2330.status == "reused"
+    assert only_2330.source_document_id == doc.document_id
+    assert only_2330.evidence_id == slice_row.evidence_id and only_2330.claim_ids == slice_row.claim_ids
 
     db = StockDB.open(root=tmp_path)
     try:
@@ -561,7 +563,7 @@ def test_single_market_materialize_does_not_overwrite_other_symbol(tmp_path: Pat
 
         target = db.get_monthly_revenue("2330", "2025-10")
         assert len(target) == 1
-        assert target[0].source_record_id == full_doc.document_id
+        assert target[0].source_record_id == doc.document_id
         # SAMPLE 內 1101 為 2025-09（民國 11409），不得被此次 2330-only 物化另建／覆寫
         assert db.get_monthly_revenue("1101", "2025-10") == []
         assert len(db.get_monthly_revenue("1101")) == 1

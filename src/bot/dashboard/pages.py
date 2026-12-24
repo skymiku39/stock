@@ -4479,6 +4479,7 @@ def _render_dividends_tab(snap) -> None:
             "現金股利": d.cash_dividend,
             "股票股利": d.stock_dividend,
             "合計": round(d.cash_dividend + d.stock_dividend, 2),
+            "涵蓋期間": d.coverage_note,
             "除息日": d.ex_dividend_date,
             "除權日": d.ex_right_date,
             "填息日": d.fill_date,

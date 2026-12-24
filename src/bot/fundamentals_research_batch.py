@@ -31,12 +31,12 @@ from bot.fundamentals_fetcher import (
     _parse_valuation,
 )
 from bot.db_write_pacer import WriterPacer as _WriterPacer, _PACER as _SHARED_PACER
-from bot.dividend_research import materialize_dividend_slice
+from bot.dividend_research import dividend_already_recorded, materialize_dividend_slice
 from bot.monthly_revenue_research import (
     materialize_monthly_revenue_slice,
     year_month_from_parts,
 )
-from bot.quarterly_research import materialize_quarterly_slice
+from bot.quarterly_research import materialize_quarterly_slice, quarterly_already_recorded
 from bot.source_registry import resolve_source_document_path
 from bot.stock_db import (
     DividendHistory,
@@ -46,7 +46,7 @@ from bot.stock_db import (
     ValuationDaily,
 )
 from bot.utils import get_logger
-from bot.valuation_research import materialize_valuation_slice
+from bot.valuation_research import materialize_valuation_slice, valuation_already_recorded
 
 
 @dataclass
@@ -188,6 +188,11 @@ def _dividend_raw_rows(root: Path, source: SourceDocumentRow) -> List[Dict[str, 
     raise ValueError(f"raw dividend payload is not an object/list: {source.document_id}")
 
 
+def _coverage(item: DividendRecord) -> int:
+    """這筆年度合計涵蓋幾期；整年收齊（或來源沒有標示期間）最大。"""
+    return item.periods.count("、") + 1 if item.coverage_note else 99
+
+
 def _materialize_dividend(
     root: Path,
     db: StockDB,
@@ -219,6 +224,7 @@ def _materialize_dividend(
             stats.absorb("failed", error=f"{source.document_id}: {exc}")
             continue
         stats.rows_seen += len(rows)
+        snapshot: Dict[Tuple[str, int], DividendRecord] = {}
         for raw in rows:
             symbol = str(
                 raw.get("公司代號") or raw.get("股票代號") or raw.get("Code") or ""
@@ -242,24 +248,24 @@ def _materialize_dividend(
                 stats.skipped += 1
                 continue
             key = (parsed.ticker, parsed.year)
-            # Sum distributions within one snapshot, never repeated snapshots.
-            if (key in grouped and source_names[key] == source.source
-                    and grouped[key].source_document_id != source.document_id):
-                stats.skipped += 1
-                continue
-            source_names.setdefault(key, source.source)
-            source_ids.setdefault(key, set()).add(source.document_id)
+            if key in snapshot:
+                snapshot[key].add(parsed)
+            else:
+                snapshot[key] = parsed
+        # Distributions are summed within one snapshot, never across repeated
+        # snapshots.  The endpoint only keeps about a year of resolutions, so a
+        # newer snapshot may have dropped earlier quarters: prefer the one that
+        # covers more periods, and the newest among equals.
+        for key, item in snapshot.items():
             current = grouped.get(key)
-            if current is None:
-                grouped[key] = parsed
-                continue
-            current.cash_dividend += parsed.cash_dividend
-            current.stock_dividend += parsed.stock_dividend
-            current.ex_dividend_date = current.ex_dividend_date or parsed.ex_dividend_date
-            current.ex_right_date = current.ex_right_date or parsed.ex_right_date
-            current.fill_date = current.fill_date or parsed.fill_date
-            if current.payout_ratio is None:
-                current.payout_ratio = parsed.payout_ratio
+            if current is not None and source_names[key] == source.source:
+                if _coverage(item) <= _coverage(current):
+                    stats.skipped += 1
+                    continue
+                source_ids[key] = set()
+            if current is None or source_names[key] == source.source:
+                grouped[key], source_names[key] = item, source.source
+            source_ids.setdefault(key, set()).add(source.document_id)
 
     for key in sorted(grouped):
         if limit > 0 and stats.attempted >= limit:
@@ -284,6 +290,7 @@ def _materialize_dividend(
             fill_date=item.fill_date,
             fill_days=item.fill_days,
             payout_ratio=item.payout_ratio,
+            note=item.coverage_note,
             source_url=item.source_url,
             source_date=item.source_date,
             retrieved_at=item.retrieved_at,
@@ -291,6 +298,9 @@ def _materialize_dividend(
             source_record_id=item.source_document_id,
         )
         stats.attempted += 1
+        if dividend_already_recorded(root, db, canonical):
+            stats.absorb("reused")
+            continue
         db.upsert_dividend_history(canonical)
         result = _retry_when_locked(lambda: materialize_dividend_slice(root=root, dividend=canonical, db=db))
         stats.absorb(result.status, error=result.error)
@@ -427,6 +437,9 @@ def _materialize_valuation(
                 quality_status=parsed.quality_status,
                 source_record_id=parsed.source_document_id,
             )
+            if valuation_already_recorded(root, db, canonical):
+                stats.absorb("reused")
+                continue
             db.upsert_valuation(canonical)
             result = _retry_when_locked(lambda: materialize_valuation_slice(root=root, valuation=canonical, db=db))
             stats.absorb(result.status, error=result.error)
@@ -501,6 +514,9 @@ def _materialize_quarterly(
                 quality_status=item.quality_status,
                 source_record_id=item.source_document_id,
             )
+            if quarterly_already_recorded(root, db, report):
+                stats.absorb("reused")
+                continue
             db.upsert_quarterly_report(report)
             result = _retry_when_locked(lambda: materialize_quarterly_slice(root=root, report=report, db=db))
             stats.absorb(result.status, error=result.error)

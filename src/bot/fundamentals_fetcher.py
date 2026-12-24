@@ -133,6 +133,10 @@ class ValuationDaily:
     source_document_id: str = ""
 
 
+_DIVIDEND_PERIODS = ("年度", "上半年", "下半年", "第1季", "第2季", "第3季", "第4季")
+_DIVIDEND_YEARS = (("年度",), ("上半年", "下半年"), ("第1季", "第2季", "第3季", "第4季"))
+
+
 @dataclass
 class DividendRecord:
     """單一年度股利分派。"""
@@ -151,6 +155,26 @@ class DividendRecord:
     retrieved_at: str = ""
     quality_status: str = "unknown"
     source_document_id: str = ""
+    periods: str = ""                # 合計涵蓋的股利所屬期間，例如「第1季、第2季」
+
+    @property
+    def coverage_note(self) -> str:
+        """季配／半年配只收到部分期間時的說明；收齊、年配或來源沒有標示期間時是空字串。
+
+        官方端點只給最近約一年的決議，前一年度常只剩第 4 季或下半年，合計不能當成全年股利。
+        """
+        found = set(filter(None, self.periods.split("、")))
+        if not found or not found <= set(_DIVIDEND_PERIODS) or any(set(full) <= found for full in _DIVIDEND_YEARS):
+            return ""
+        return "僅含" + "、".join(p for p in _DIVIDEND_PERIODS if p in found)
+
+    def add(self, other: "DividendRecord") -> None:
+        """加上同一年度另一期的分派。"""
+        self.cash_dividend += other.cash_dividend
+        self.stock_dividend += other.stock_dividend
+        self.ex_dividend_date = self.ex_dividend_date or other.ex_dividend_date
+        self.ex_right_date = self.ex_right_date or other.ex_right_date
+        self.periods = "、".join(filter(None, (self.periods, other.periods)))
 
 
 @dataclass
@@ -846,7 +870,7 @@ def fetch_valuation(
             _write_json_cache(ticker_dir / "valuation_latest.json", asdict(v))
             try:
                 from bot.stock_db import StockDB, ValuationDaily as CanonicalValuation
-                from bot.valuation_research import materialize_valuation_slice
+                from bot.valuation_research import materialize_valuation_slice, valuation_already_recorded
 
                 database = StockDB.open(root=root)
                 try:
@@ -863,6 +887,8 @@ def fetch_valuation(
                         quality_status=v.quality_status,
                         source_record_id=v.source_document_id,
                     )
+                    if valuation_already_recorded(Path(root) if root is not None else Path.cwd(), database, canonical):
+                        return v
                     database.upsert_valuation(canonical)
                     if v.source_document_id:
                         materialize_valuation_slice(
@@ -1119,6 +1145,7 @@ def _parse_dividend(raw: Dict[str, Any], ticker: str) -> Optional[DividendRecord
         retrieved_at=str(raw.get("_retrieved_at") or ""),
         quality_status=str(raw.get("_quality_status") or "unknown"),
         source_document_id=str(raw.get("_source_document_id") or ""),
+        periods=str(raw.get("股利所屬年(季)度") or "").strip(),
     )
 
 
@@ -1151,10 +1178,7 @@ def fetch_dividends(
         if agg is None:
             by_year[rec.year] = rec
         else:
-            agg.cash_dividend += rec.cash_dividend
-            agg.stock_dividend += rec.stock_dividend
-            agg.ex_dividend_date = agg.ex_dividend_date or rec.ex_dividend_date
-            agg.ex_right_date = agg.ex_right_date or rec.ex_right_date
+            agg.add(rec)
             if agg.source_document_id != rec.source_document_id:
                 # 同年度若跨多個來源／文件，不能猜一個代表來源。
                 agg.source_document_id = ""
@@ -1191,7 +1215,7 @@ def fetch_dividends(
             continue
 
     try:
-        from bot.dividend_research import materialize_dividend_slice
+        from bot.dividend_research import dividend_already_recorded, materialize_dividend_slice
         from bot.stock_db import DividendHistory, StockDB
 
         database = StockDB.open(root=root)
@@ -1207,12 +1231,15 @@ def fetch_dividends(
                     fill_date=item.fill_date,
                     fill_days=item.fill_days,
                     payout_ratio=item.payout_ratio,
+                    note=item.coverage_note,
                     source_url=item.source_url,
                     source_date=item.source_date,
                     retrieved_at=item.retrieved_at,
                     quality_status=item.quality_status,
                     source_record_id=item.source_document_id,
                 )
+                if dividend_already_recorded(Path(root) if root is not None else Path.cwd(), database, canonical):
+                    continue
                 database.upsert_dividend_history(canonical)
                 if item.source_document_id:
                     materialize_dividend_slice(
@@ -1574,7 +1601,7 @@ def fetch_quarterly_financials(
     # quarterly_report，並由 research slice 建立 evidence／claims。無 exact
     # source_document_id 的舊快取仍可回傳給相容 API，但不會被冒充成已驗證來源。
     try:
-        from bot.quarterly_research import materialize_quarterly_slice
+        from bot.quarterly_research import materialize_quarterly_slice, quarterly_already_recorded
         from bot.stock_db import QuarterlyReport, StockDB
 
         database = StockDB.open(root=root)
@@ -1604,6 +1631,8 @@ def fetch_quarterly_financials(
                 existing = database.get_quarterly_report(report.symbol, report.period)
                 if existing and _cached_quarter_is_stale(existing[0], report):
                     log.info("[%s] %s 快取較舊或缺值，保留資料庫既有季報", ticker, report.period)
+                    continue
+                if quarterly_already_recorded(Path(root) if root is not None else Path.cwd(), database, report):
                     continue
                 database.upsert_quarterly_report(report)
                 if item.source_document_id:
