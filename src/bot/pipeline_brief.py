@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 from bot.brief_sources import BriefSources, same_json_value
 from bot.evidence import persist_evidence_items
+from bot.prompt_inputs import (
+    chips_view, consensus_view, dumps, grouped_exclusions, macro_view, quotes_table, short_ids, signals_table, table,
+)
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 
 
@@ -34,8 +37,9 @@ def prepare_brief_metadata(*, root: Path, task: str, run_id: str, variables: dic
         if task == "us_market_brief":
             if not macro:
                 raise ValueError("us_market_brief: no verifiable macro inputs")
-            for key, default in (("indices", {}), ("stocks", {}), ("adr_premiums", [])):
-                variables[key + "_json"] = json.dumps(macro.get(key, default), ensure_ascii=False)
+            variables["indices_json"] = dumps(quotes_table(macro.get("indices")))
+            variables["stocks_json"] = dumps(quotes_table(macro.get("stocks")))
+            variables["adr_premiums_json"] = dumps(macro.get("adr_premiums", []))
             variables["supply_chain_json"] = "{}"
             verifier.omit("supply_chain", "editable configuration has no independently verified source links")
         else:
@@ -58,28 +62,33 @@ def prepare_brief_metadata(*, root: Path, task: str, run_id: str, variables: dic
                     "after": current[s].date.isoformat(), "evidence_ids": [prior_ids[s], current_ids[s]]}
                     for s in signal.related_etfs]
                 return data
-            variables["consensus_signals_json"] = json.dumps({
-                "scope": "Only raw-replayed ETF snapshots; source dates differ, not same-day flows",
-                "consensus_top": top,
-                "new_build_signals": [signal_data(s) for s in consensus_new_builds(changes, min_etfs=min_consensus)[:20]],
-                "add_signals": [signal_data(s) for s in consensus_additions(changes, min_etfs=max(2, min_consensus + 1))[:20]],
-            }, ensure_ascii=False)
+            new_builds = [signal_data(s) for s in consensus_new_builds(changes, min_etfs=min_consensus)[:20]]
+            additions = [signal_data(s) for s in consensus_additions(changes, min_etfs=max(2, min_consensus + 1))[:20]]
             if variables.get("presentation_analyses_json") not in (None, "", "[]"):
                 verifier.omit("presentation_analyses", "prior model output is not independently verified fact")
             variables["presentation_analyses_json"] = "[]"
             chips = verifier.chips(chip_summaries or [])
-            variables["chips_summary_json"] = json.dumps(chips, ensure_ascii=False)
-            variables["macro_summary"] = json.dumps(macro, ensure_ascii=False)
+            short = short_ids(verifier.packets)
+            variables["consensus_signals_json"] = dumps({
+                "scope": "Only raw-replayed ETF snapshots; source dates differ, not same-day flows",
+                "consensus_top": consensus_view(top, short),
+                "new_build_signals": signals_table(new_builds, short),
+                "add_signals": signals_table(additions, short),
+            })
+            variables["chips_summary_json"] = dumps(chips_view(chips, short)) if chips else "[]"
+            variables["macro_summary"] = dumps(macro_view(macro, short))
             usable = usable or bool(top) or bool(chips)
         if not usable or not verifier.packets:
             raise ValueError("brief has no verifiable evidence; model call refused")
         evidence_ids = list(verifier.packets)
-        variables["input_provenance_json"] = json.dumps({
-            "evidence": [{"id": p["id"], "url": p["url"], "as_of": p["as_of"],
-                          "source_document_id": p["source_document_id"]} for p in verifier.packets.values()],
-            "excluded": verifier.excluded,
+        # 短代號 E1、E2… 依 evidence_ids 的順序；完整的 id、來源檔與排除清單都在下面的收據裡。
+        variables["input_provenance_json"] = dumps({
+            "evidence": table([{**p, "evidence": key, "id": eid} for (eid, key), p in
+                               zip(short_ids(verifier.packets).items(), verifier.packets.values())],
+                              ("evidence", "as_of", "url")),
+            "excluded": grouped_exclusions(verifier.excluded),
             "rule": "Only supplied facts may be analyzed; missing data is unavailable, never zero. Cite evidence IDs and actual source dates. Model conclusions remain unverified.",
-        }, ensure_ascii=False)
+        })
         persist_evidence_items(registry.db, verifier.packets.values())
         source_hashes = {p["source_document_id"]: verifier.raw(p["source_document_id"])[0].content_hash
                          for p in verifier.packets.values()}

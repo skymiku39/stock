@@ -1,5 +1,5 @@
 id: intraday_brief
-version: "1.2"
+version: "1.3"
 description: 把今日題材 + 候選股 + 量化分數 整合成「當沖戰情室」中文簡報
 model_hint: gemini-2.5-flash
 max_output_tokens: 3000
@@ -18,6 +18,8 @@ inputs:
 output_format: markdown
 template: |
   你是當沖戰情室的早盤主播。請依以下資料寫一份「{asof_date} 當沖戰情簡報」(Markdown 中文)。
+
+  表格資料的 columns 是欄位名稱，rows 每一列依序是各欄位的值；沒列出的欄位代表沒有資料，不是 0。
 
   輸出結構 (請嚴格遵守)：
 
