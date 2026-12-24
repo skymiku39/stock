@@ -404,6 +404,9 @@ class Settings(BaseSettings):
     # 沿用前一份報告、不送模型；這是那份報告最多可以沿用幾天（從模型產生它的那天起算），0＝停用。
     # 見 bot/verified_research_batch.py 的 carry_forward。
     research_reuse_unchanged_days: int = Field(default=90, ge=0, le=366)
+    # 研究（verified_research_batch）第一次送出用的 Claude 模型；同一檔當天被驗證拒收或失敗過之後的重送
+    # 改用 CLAUDE_API_MODEL。空白＝不分級，全部用 CLAUDE_API_MODEL。只在 LLM_PROVIDER=claude 時有效。
+    research_claude_model: str = "claude-haiku-5-5"
 
     # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
     # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。

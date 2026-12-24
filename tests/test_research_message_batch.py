@@ -201,7 +201,7 @@ def test_submit_poll_then_retrieve_out_of_order_and_write_audited_reports(env):
     assert [r['custom_id'].rsplit('-', 1)[1] for r in requests] == ['001', '002', '003']
     params = requests[0]['params']
     assert set(params) == {'model', 'max_tokens', 'thinking', 'output_config', 'messages'}   # 沒有 stream／fallbacks
-    assert params['model'] == 'claude-opus-5-5' and params['max_tokens'] == 64000
+    assert params['model'] == 'claude-haiku-5-5' and params['max_tokens'] == 64000   # 研究專用模型
     assert params['thinking'] == {'type': 'adaptive'} and params['output_config'] == {'effort': 'high'}
     state = pending(env)
     assert state['status'] == 'submitted' and state['batch_id'] == 'msgbatch_1' and state['date'] == '2026-12-17'
