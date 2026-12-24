@@ -13,6 +13,7 @@
 | `src/bot/daytrade_paper/smile.py` | 留倉部位的兩本微笑帳（A 不加碼、B 照階梯加碼）。 |
 | `src/bot/daytrade_paper/context.py` | 當日背景：名單、前一日收盤、三個市場狀態條件要用的數字、處置／注意、配息、國安基金期間。只讀。 |
 | `src/bot/daytrade_paper/reasons.py` | 下跌原因：消息查詢介面、模型摘要的快取與每日上限。 |
+| `src/bot/daytrade_paper/quality.py` | 結算時檢查觸發的股票有沒有漏掉或晚到的成交，只標記、不改記帳。 |
 | `src/bot/daytrade_paper/feed.py` | 讀 tick 存檔（重播）與追著當天的存檔讀（即時）。 |
 | `src/bot/daytrade_paper/store.py` | 存檔：事件只增不改、跨日狀態、累計帳。 |
 | `src/bot/daytrade_paper/runner.py`、`report.py`、`__main__.py` | 重播、即時、收盤結算、每日對帳與報告、命令列。 |
@@ -122,6 +123,7 @@ python -m bot.daytrade_paper status --root .
 - 留倉部位之後的追蹤也靠 tick；該檔哪天沒有 tick 就沒有更新（不會用日 K 補）。
 - W3 用資料庫的除息紀錄算「近 5 年至少 3 年配現金股利」；除權息歷史沒回補過的股票會算成不符合，分不出「沒配」與「沒資料」。
 - 留倉部位遇到除權息不調整成本與股數，留倉帳會偏悲觀。
+- 串流斷線會漏成交，漏掉的若剛好是新低，止穩與停損會算錯。`trades.jsonl` 每筆標 `data_gap`（開盤到出場之間有缺漏）與 `data_late`（觸發到出場之間有晚超過 3 秒的成交），明細在 `records.json` 的 `data_quality`。評估時要另外列一份排除 `data_gap` 的結果對照。靠累計量判斷，缺漏後面再也沒有成交的看不出來。
 - 評估用的欄位：`trades.jsonl` 的 `mark_net`（留倉那一筆的損益）、`records.json` 各帳本的 `equity_marked`（含留倉未實現的權益）。單日損失上限仍照解讀 10，不含留倉未實現。
 - 成本用 28 折手續費、當沖稅 0.15%、留倉後賣出 0.3%，沒有最低手續費。
 - 模型摘要的呼叫沒有寫進 `log/llm_calls/`，token 用量記在 `reason_summaries.json`。
