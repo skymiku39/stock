@@ -618,3 +618,196 @@ def test_failure_and_rejection_counts_share_one_file_and_old_files_still_load(tm
     capsys.readouterr()
     assert batch.load_rejected_counts(tmp_path, today) == {}
     assert 'rejected-output counts restart from 0' in capsys.readouterr().out
+
+
+def _reuse_fixture(tmp_path, monkeypatch, days=90):
+    """一檔 2362：月營收＋每日估值。回傳 (calls, 參數產生器, capture)。
+
+    這份資料湊不齊研究條件，所以 main 回 3（報告完成、研究條件未齊備），和既有測試相同。
+    """
+    from bot import config, llm_analyzer
+    monkeypatch.setattr(config, 'Settings', lambda **kw: SimpleNamespace(
+        gemini_api_key='', gemini_model='test', research_reuse_unchanged_days=days))
+    monkeypatch.setattr(llm_analyzer, 'GeminiClient', lambda **kw: SimpleNamespace(enabled=True))
+    calls = []
+
+    def capture(report_date, revenue='100', pe='8.41', dividend='2.0'):
+        # 取得時間都是今天（每日研究帶 --require-collected-today），用出表日期排先後：
+        # 同一秒內連續存檔時，「最新一份」的順序才不會靠運氣。
+        from bot.verified_research_batch import now_tw
+        stamp = f'{now_tw().date().isoformat()}T00:{report_date[-2:]}:00+08:00'
+        with SourceRegistry(tmp_path) as registry:
+            registry.capture_document('monthly_revenue_上市', json.dumps([
+                {'出表日期': report_date, '公司代號': '2362', '營收': revenue, '資料年月': '11511'}]),
+                source_url='https://openapi.twse.com.tw/v1/opendata/t187ap05_L', suffix='json', retrieved_at=stamp)
+            registry.capture_document('dividend_twse', json.dumps([
+                {'出表日期': report_date, '公司代號': '2362', '股利年度': '114', '現金股利': dividend}]),
+                source_url='https://openapi.twse.com.tw/v1/opendata/t187ap45_L', suffix='json', retrieved_at=stamp)
+            registry.capture_document('valuation_上市', json.dumps([
+                {'Date': report_date, 'Code': '2362', 'PEratio': pe, 'PBratio': '0.47'}]),
+                source_url='https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL', suffix='json',
+                retrieved_at=stamp)
+
+    def generate(prompt, *, metadata, inputs_json, **kwargs):
+        batch = json.loads(inputs_json)
+        calls.append([i['ticker'] for i in batch])
+        with SourceRegistry(tmp_path) as registry:
+            run_id = 'reuse-' + str(len(calls))
+            registry.db.conn.execute("INSERT INTO llm_runs(run_id,status,metadata_json) VALUES (?,'ok',?)",
+                                     (run_id, json.dumps(metadata)))
+            for eid in metadata['evidence_ids']:
+                registry.db.conn.execute('INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES (?,?)', (run_id, eid))
+            registry.db.conn.commit()
+        reports = []
+        for i in batch:
+            source = next(s for s in i['sources'] if '營收' in s['row'])
+            reports.append({'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
+                            'observations': [{'evidence_id': source['evidence_id'], 'field': '營收',
+                                              'value': source['row']['營收']}]})
+        return json.dumps({'reports': reports}), {}
+    monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
+
+    def args(name):
+        # 每日研究實際傳的參數組合
+        return ['--root', str(tmp_path), '--tickers', '2362', '--output-dir', str(tmp_path / name),
+                '--require-collected-today', '--execute', '--reuse-unchanged']
+    return calls, args, capture
+
+
+def _age_cache(tmp_path, days):
+    """把整個快取往前移 days 天（目錄名與報告的 generated_at 都移）；回傳原本「今天」那個目錄的新位置。"""
+    import datetime as dt
+    root = tmp_path / 'data/verified_research_cache'
+    moved = None
+    for folder in sorted(d for d in root.iterdir() if d.is_dir()):       # 舊的先移，才不會撞名
+        moved = root / (dt.date.fromisoformat(folder.name) - dt.timedelta(days=days)).isoformat()
+        folder.rename(moved)
+        for path in moved.glob('*.json'):
+            report = json.loads(path.read_text(encoding='utf-8'))
+            stamp = dt.datetime.fromisoformat(report['generated_at']) - dt.timedelta(days=days)
+            report['generated_at'] = stamp.isoformat()
+            if 'carried_forward' in report:
+                report['carried_forward']['from_generated_at'] = report['generated_at']
+            path.write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
+    return moved
+
+
+def test_unchanged_financial_data_reuses_the_previous_report_without_a_model_call(tmp_path, monkeypatch):
+    # 2026-12-23：448 檔全部重送（約 US$25），其中只有十檔上下真的有新的財務資料。
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    first = json.loads((tmp_path / 'day1/reports/2362.json').read_text(encoding='utf-8'))
+    _age_cache(tmp_path, 1)
+    capture('1151222', pe='8.60')                       # 隔天：只有出表日期與估值變了
+    assert main(args('day2')) == 3 and len(calls) == 1  # 沒有再送模型
+    status = json.loads((tmp_path / 'day2/status.json').read_text(encoding='utf-8'))['results']['2362']
+    assert status['status'] == 'completed' and status['carried_forward'] is True
+    report = json.loads((tmp_path / 'day2/reports/2362.json').read_text(encoding='utf-8'))
+    carried = report.pop('carried_forward')
+    first['generated_at'] = report['generated_at']      # _age_cache 把它往前移了一天
+    assert report == first                              # 內容、輸入、收據都是原本那一份
+    assert carried['current_valuation'][0]['row']['PEratio'] == '8.60'
+    assert carried['from_generated_at'] == report['generated_at']
+    summary = json.loads((tmp_path / 'day2/verification-summary.json').read_text(encoding='utf-8'))
+    assert summary['counts'] == {'completed': 1} and summary['reports_complete']
+    assert main(args('day2')) == 3 and len(calls) == 1  # 同一天再跑一輪也不送
+    # 沿用過的報告隔天還能再沿用（年齡從模型產生那天起算）
+    _age_cache(tmp_path, 1)
+    capture('1151223', pe='8.70')
+    assert main(args('day3')) == 3 and len(calls) == 1
+    # 月營收變了：重送
+    _age_cache(tmp_path, 1)
+    capture('1151224', revenue='120')
+    assert main(args('day4')) == 3 and len(calls) == 2
+    report = json.loads((tmp_path / 'day4/reports/2362.json').read_text(encoding='utf-8'))
+    assert 'carried_forward' not in report and report['observations'][0]['value'] == '120'
+
+
+def test_reuse_stops_at_the_age_limit_and_when_switched_off(tmp_path, monkeypatch):
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch, days=2)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    _age_cache(tmp_path, 3)                             # 報告已經 3 天，上限 2 天
+    capture('1151224')
+    assert main(args('day4')) == 3 and len(calls) == 2
+    from bot import config
+    monkeypatch.setattr(config, 'Settings', lambda **kw: SimpleNamespace(
+        gemini_api_key='', gemini_model='test', research_reuse_unchanged_days=0))
+    _age_cache(tmp_path, 1)
+    capture('1151225')
+    assert main(args('day5')) == 3 and len(calls) == 3  # 停用：照舊每天重送
+
+
+def test_previous_report_that_no_longer_passes_the_audit_is_not_reused(tmp_path, monkeypatch):
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    old = _age_cache(tmp_path, 1)
+    report = json.loads((old / '2362.json').read_text(encoding='utf-8'))
+    report['input_receipt'] = 'missing'                 # 對不回當時送出的內容
+    (old / '2362.json').write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
+    capture('1151222')
+    assert main(args('day2')) == 3 and len(calls) == 2
+
+
+def test_reuse_is_only_for_the_daily_run_and_restarts_on_a_dividend_change(tmp_path, monkeypatch):
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    _age_cache(tmp_path, 1)
+    capture('1151222', pe='8.60')
+    dry = [a for a in args('dry') if a != '--execute']                  # 沒有 --execute：不沿用、不寫報告
+    main(dry)
+    assert len(calls) == 1 and not (tmp_path / 'dry/reports/2362.json').exists()
+    manual = [a for a in args('manual') if a != '--reuse-unchanged']    # auto_research、手動 CLI：要一份新的
+    assert main(manual) == 3 and len(calls) == 2
+    assert 'carried_forward' not in json.loads((tmp_path / 'manual/reports/2362.json').read_text(encoding='utf-8'))
+    _age_cache(tmp_path, 1)
+    capture('1151223', dividend='2.5')                                  # 股利變了：重送
+    assert main(args('day3')) == 3 and len(calls) == 3
+
+
+def test_reuse_finds_an_older_report_when_the_input_returns_to_an_earlier_state(tmp_path, monkeypatch):
+    # 每月營收更正重抓那天輸入會暫時不同，隔天又回到原樣：只看最近一份的話隔天會白送第二次。
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    first = json.loads((tmp_path / 'day1/reports/2362.json').read_text(encoding='utf-8'))
+    _age_cache(tmp_path, 1)
+    capture('1151222', revenue='999')                   # 當天暫時不同
+    assert main(args('day2')) == 3 and len(calls) == 2
+    _age_cache(tmp_path, 1)
+    capture('1151223')                                  # 回到第一天的內容
+    assert main(args('day3')) == 3 and len(calls) == 2  # 沿用第一天那份，不送
+    report = json.loads((tmp_path / 'day3/reports/2362.json').read_text(encoding='utf-8'))
+    assert report['observations'] == first['observations'] and report['input_receipt'] == first['input_receipt']
+    assert report['carried_forward']['from_generated_at'][:10] < report['carried_forward']['checked_at'][:10]
+
+
+def test_database_error_during_the_unchanged_check_skips_the_model_call(tmp_path, monkeypatch, capsys):
+    # 資料庫被鎖不代表資料變了：不送模型（不為沒變的資料付費）、不中斷整輪，下一輪再檢查。
+    import sqlite3
+    from bot import verified_research_audit as audit, verified_research_batch as batch
+    calls, args, capture = _reuse_fixture(tmp_path, monkeypatch)
+    capture('1151221')
+    assert main(args('day1')) == 3 and len(calls) == 1
+    _age_cache(tmp_path, 1)
+    capture('1151222', pe='8.60')
+    real = audit.verify_saved
+    locked = {'on': True}
+
+    def verify(root, report, item):
+        if locked['on'] and report['input'] is item:    # 只有沿用檢查是拿報告自己的 input 來驗
+            raise sqlite3.OperationalError('database is locked')
+        return real(root, report, item)
+    monkeypatch.setattr(audit, 'verify_saved', verify)
+    assert main(args('day2')) == 3 and len(calls) == 1
+    result = json.loads((tmp_path / 'day2/status.json').read_text(encoding='utf-8'))['results']['2362']
+    assert result['status'] == 'failed' and result['local_busy'] is True
+    assert 'no model call this round' in capsys.readouterr().out
+    assert batch.load_rejected_counts(tmp_path / 'day2', batch.now_tw().date().isoformat()) == {}   # 不計入每日失敗上限
+    locked['on'] = False
+    assert main(args('day2')) == 3 and len(calls) == 1  # 下一輪：資料庫正常，沿用
+    result = json.loads((tmp_path / 'day2/status.json').read_text(encoding='utf-8'))['results']['2362']
+    assert result['status'] == 'completed' and result['carried_forward'] is True

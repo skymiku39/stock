@@ -361,6 +361,92 @@ def revalidate(root, items):
 
 
 # ----------------------------------------------------------------------
+# 資料沒變就沿用前一份報告（RESEARCH_REUSE_UNCHANGED_DAYS）
+# ----------------------------------------------------------------------
+# 為什麼：2026-12-23 一天 448 檔全部重送（約 US$25），其中 181 檔的輸入和前一天一字不差，
+# 另外 232 檔只變了出表日期與每日估值；真的有新財務資料的大約十檔。
+# 沿用的報告保留原本的 input、input_receipt、generated_at（稽核照舊對得上當時送出的內容），
+# 另外加 carried_forward：今天檢查的時間、今天的輸入指紋、今天的估值列（不經過模型）。
+# 只有每日研究會用（--reuse-unchanged 加 --execute）：auto_research 與手動 CLI 是「現在就要一份新的」，
+# 而且它們的輸入範圍不同（沒有 --require-collected-today），不該拿到幾十天前的報告。
+
+
+def _reuse_days(root):
+    """沿用的天數上限（0＝停用）。設定讀不到時停用：寧可多送，不要因為設定壞掉而沿用。"""
+    try:
+        from bot.config import Settings
+        return max(0, int(Settings(_env_file=str(Path(root) / '.env')).research_reuse_unchanged_days))
+    except Exception as exc:
+        print(f'WARNING: cannot read RESEARCH_REUSE_UNCHANGED_DAYS ({type(exc).__name__}: {exc}); '
+              'unchanged-input reuse is off for this run', flush=True)
+        return 0
+
+
+# 往回找舊報告時，最多比對幾份「不同的」報告（沿用的副本和它的原件算同一份）。
+PRIOR_REPORT_LIMIT = 6
+
+
+def _prior_reports(cache_root, today, ticker, max_age_days):
+    """這一檔在今天以前、年齡上限內各天的快取報告，新的在前。
+
+    不只看最近一份：每月營收更正重抓那天（以及某個官方來源當天沒抓到時）輸入會暫時多幾列或少幾列，
+    隔天又回到原樣；只看最近一份的話隔天對不上，會白送第二次。報告是輸入的函數，
+    今天的實質內容和哪一份舊報告的輸入相同，那一份就仍然適用。
+    """
+    from datetime import date, timedelta
+    try:
+        oldest = (date.fromisoformat(today) - timedelta(days=max_age_days)).isoformat()
+        days = sorted((d.name for d in Path(cache_root).iterdir()
+                       if d.is_dir() and oldest <= d.name < today), reverse=True)
+    except (OSError, ValueError):
+        return
+    for day in days:
+        path = Path(cache_root) / day / (ticker + '.json')
+        if path.exists():
+            yield path
+
+
+def carry_forward(root, item, candidates, today, max_age_days):
+    """找一份實質內容相同、仍通過稽核的舊報告；找到就回傳加上 carried_forward 的報告，否則 None。
+
+    candidates 依序是今天輸出目錄的報告、今天的快取、今天以前各天的快取（新的在前）。
+    讀不到、內容不同、超過年齡、稽核不過的都跳過（呼叫端照常送模型）。資料庫錯誤（sqlite3.Error）
+    不在這裡處理：那不是「資料變了」，呼叫端不該因此付費重送。
+    """
+    from datetime import date
+    from bot.research_analysis import is_valuation_row, material_fingerprint
+    from bot.verified_research_audit import verify_saved
+    if max_age_days <= 0:
+        return None
+    wanted = material_fingerprint(item)
+    seen = set()
+    for path in candidates:
+        try:
+            report = json.loads(Path(path).read_text(encoding='utf-8'))
+            stamp = str(report['generated_at'])
+            if stamp in seen:           # 沿用的副本：原件（或另一份副本）已經比對過
+                continue
+            if len(seen) >= PRIOR_REPORT_LIMIT:
+                break
+            seen.add(stamp)
+            age = (date.fromisoformat(today) - date.fromisoformat(stamp[:10])).days
+            if not 0 <= age <= max_age_days:
+                continue
+            if material_fingerprint(report['input']) != wanted:
+                continue
+            original = {k: v for k, v in report.items() if k != 'carried_forward'}
+            verify_saved(root, original, original['input'])
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            continue
+        return {**original, 'carried_forward': {
+            'checked_at': now_tw().isoformat(), 'from_generated_at': report['generated_at'],
+            'material_fingerprint': wanted, 'current_input_fingerprint': item['analysis']['input_fingerprint'],
+            'current_valuation': [{'evidence_id': s['evidence_id'], 'row': s['row']}
+                                  for s in item['sources'] if is_valuation_row(s)]}}
+    return None
+
+
+# ----------------------------------------------------------------------
 # Message Batches（CLAUDE_API_BATCH，#125）：當天第一輪的研究整批送出，半價
 # ----------------------------------------------------------------------
 # 狀態檔在輸出目錄（每日研究是 data/daily_research/<日期>/verified/）。status：
@@ -894,6 +980,9 @@ def _main(argv=None):
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--foreign', action='store_true', help='Research the exact previously excluded foreign backlog')
     parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--reuse-unchanged', action='store_true',
+                        help='Daily research only: carry the previous report forward when the financial data is '
+                             'unchanged (RESEARCH_REUSE_UNCHANGED_DAYS)')
     parser.add_argument('--message-batch', action='store_true',
                         help='Daily research only: first round via the Message Batches API when CLAUDE_API_BATCH is on')
     args = parser.parse_args(argv)
@@ -987,14 +1076,14 @@ def _main(argv=None):
     today = now_tw().date().isoformat()
     rejected_counts = load_rejected_counts(out, today)
     from bot.research_analysis import analyze
+    reuse_days = _reuse_days(root) if args.reuse_unchanged and args.execute else 0
     for ticker in tickers:
         item = {'ticker': ticker, 'sources': inputs[ticker]}
         if ticker in funds:
             item['asset_class'] = 'ETF; fund profile and historical price only, no corporate financial statements'
         item['analysis'] = analyze(item)
-        if item['sources']:
-            prepared.append(item)
         saved = out / 'reports' / (ticker + '.json')
+        carried = unavailable = None
         if not item['sources']:
             reasons = list(dict.fromkeys(e['reason'] for e in exclusions if e.get('ticker') == ticker))
             state['results'][ticker] = {'status': 'excluded',
@@ -1010,6 +1099,28 @@ def _main(argv=None):
                 state['results'][ticker] = {'status': 'completed', 'reused': True,
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                if reuse_days:
+                    import sqlite3
+                    try:
+                        carried = carry_forward(root, item, [saved, cache / (ticker + '.json'),
+                                                             *_prior_reports(cache.parent, today, ticker, reuse_days)],
+                                                today, reuse_days)
+                    except sqlite3.Error as exc:
+                        unavailable = exc
+            if unavailable is not None:
+                # 檢查能不能沿用時本機資料庫讀不到（多半是被別的工作鎖住）：這不代表資料變了。
+                # 不送模型（那會為沒變的資料付費）、不計入每日失敗上限，標成 failed 讓下一輪再檢查。
+                state['results'][ticker] = {'status': 'failed', 'local_busy': True,
+                                            'reason': f'unchanged-data check could not read the local database: {unavailable}'}
+                print(f'{ticker}: unchanged-data check could not read the local database ({unavailable}); '
+                      'no model call this round', flush=True)
+            elif carried is not None:
+                write_json(saved, carried)
+                write_json(cache / (ticker + '.json'), carried)
+                state['results'][ticker] = {'status': 'completed', 'reused': True, 'carried_forward': True,
+                                            'carried_from': carried['carried_forward']['from_generated_at'],
+                                            'evidence_count': len(carried['input']['sources'])}
+            elif state['results'].get(ticker, {}).get('status') != 'completed':
                 entry = rejected_entry(rejected_counts, ticker, item['analysis']['input_fingerprint'])
                 if rejected_total(rejected_counts, ticker) >= TICKER_REJECTED_DAILY_LIMIT:
                     state['results'][ticker] = capped_ticker_result(rejected_counts, ticker)
@@ -1029,6 +1140,9 @@ def _main(argv=None):
                 else:
                     pending.append(item)
                     state['results'][ticker] = {'status': 'pending'}
+        if item['sources']:
+            # 沿用的報告在稽核時要對回它當時送出的輸入，所以 inputs.json 記的是那一份。
+            prepared.append(carried['input'] if carried is not None else item)
         if saved.exists() and state['results'][ticker]['status'] != 'completed':
             archived = out / 'attempts' / attempt_id / 'reports' / saved.name
             archived.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,7 +1152,10 @@ def _main(argv=None):
     summarize(root, out, state)
     reused = sum(r['status'] == 'completed' for r in state['results'].values())
     excluded_count = sum(r['status'] == 'excluded' for r in state['results'].values())
-    print(f'Requested {len(tickers)}; pending {len(pending)}; reused {reused}; excluded {excluded_count}', flush=True)
+    carried_count = sum(bool(r.get('carried_forward')) for r in state['results'].values())
+    print(f'Requested {len(tickers)}; pending {len(pending)}; reused {reused}'
+          + (f' (unchanged data, previous report carried forward: {carried_count})' if carried_count else '')
+          + f'; excluded {excluded_count}', flush=True)
     if not args.execute or not pending:
         summary = summarize(root, out, state)
         if any(r['status'] == 'verification_failed' for r in state['results'].values()):

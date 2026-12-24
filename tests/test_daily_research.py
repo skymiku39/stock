@@ -427,3 +427,38 @@ def test_permanent_exclusions_do_not_keep_the_day_partial(tmp_path, monkeypatch)
         "no accounting facts or supported financial release with exact filing links") == "該公司還沒有可用的財報"
     assert permanent_exclusion("publication date not recognized") is None
     assert permanent_exclusion("SEC ticker directory unavailable") is None
+
+
+def test_report_carried_forward_today_counts_as_done_and_is_not_resubmitted(tmp_path, monkeypatch):
+    # 資料沒變而沿用的報告保留舊的 generated_at；今天檢查過（carried_forward.checked_at）就算今天完成。
+    from bot import verified_research_batch, verified_research_audit
+    date = daily.now_tw().date().isoformat()
+    out = tmp_path / "data/daily_research" / date
+    write_json(out / "status.json", {"collection_complete": True, "official_complete": True,
+                                     "tickers": ["2330", "2317", "2454"]})
+    write_json(out / "verified/reports/2330.json", {
+        "generated_at": "2026-12-01T02:00:00+08:00", "input": {},
+        "carried_forward": {"checked_at": date + "T01:10:00+08:00", "from_generated_at": "2026-12-01T02:00:00+08:00"}})
+    # 昨天沿用過、今天還沒檢查的不算
+    write_json(out / "verified/reports/2454.json", {
+        "generated_at": "2026-12-01T02:00:00+08:00", "input": {},
+        "carried_forward": {"checked_at": "2026-12-02T01:10:00+08:00"}})
+    monkeypatch.setattr(daily, "Settings", lambda **kw: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(daily, "tracked_tickers", lambda *a: ["2330", "2317", "2454"])
+    checked = []
+    monkeypatch.setattr(verified_research_audit, "verify_saved", lambda root, report, item: checked.append(report))
+
+    def verified(args):
+        assert args[args.index("--tickers") + 1:args.index("--output-dir")] == ["2317", "2454"]
+        write_json(out / "verified/verification-summary.json", {"results": {
+            "2317": {"status": "completed"},
+            "2454": {"status": "completed", "reused": True, "carried_forward": True}}})
+        return 0
+    monkeypatch.setattr(verified_research_batch, "main", verified)
+    assert daily.run_daily(tmp_path) == 0
+    result = json.loads((out / "status.json").read_text())
+    assert result["completed"] == 3 and result["carried_forward"] == 2
+    assert result["results"]["2330"]["carried_forward"] is True
+    assert result["results"]["2330"]["carried_from"] == "2026-12-01T02:00:00+08:00"
+    assert all("carried_forward" not in report for report in checked)   # 稽核的是原本那份報告
+    assert "其中 2 檔財務資料沒有實質改變，沿用前一份報告（沒有送模型）。" in (out / "summary.txt").read_text(encoding="utf-8")
