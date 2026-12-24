@@ -383,7 +383,10 @@ def _fetch_endpoint(
                     # 不是格式異常，不記警告；一樣不快取，之後再查。
                     log.info("%s %s 沒有資料（%s），不快取", name, date.isoformat(), stat[:60])
                 else:
-                    log.warning("%s 回應缺少 fields/data/tables，拒絕快取", name)
+                    # 查當天（或更晚）而內容是空的，是還沒公布；過去的日期才是異常
+                    pending = date >= now_tw().date()
+                    log.log(logging.INFO if pending else logging.WARNING, "%s %s %s", name, date.isoformat(),
+                            "尚未公布，不快取" if pending else "回應缺少 fields/data/tables，拒絕快取")
                 continue
             if not _capture_chip_response(
                 source=f"chips_twse_{name}",

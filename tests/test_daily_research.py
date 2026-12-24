@@ -489,3 +489,13 @@ def test_report_carried_forward_today_counts_as_done_and_is_not_resubmitted(tmp_
     assert result["results"]["2330"]["carried_from"] == "2026-12-01T02:00:00+08:00"
     assert all("carried_forward" not in report for report in checked)   # 稽核的是原本那份報告
     assert "其中 2 檔財務資料沒有實質改變，沿用前一份報告（沒有送模型）。" in (out / "summary.txt").read_text(encoding="utf-8")
+
+
+def test_incomplete_reasons_name_what_is_missing():
+    from bot.daily_research import _incomplete_reasons
+    state = {"pending": [], "completed": 436, "collection_complete": True, "official_complete": True,
+             "daily_inputs": {"complete": False, "errors": ["2330: timeout"]}}
+    assert _incomplete_reasons(state) == ["當日輸入未完成（2330: timeout）"]
+    state.update(collection_complete=False, collection_warnings=["日期說明", "chips 缺 1 檔"],
+                 collection_advisory_warnings=["日期說明"], daily_inputs={"complete": True})
+    assert _incomplete_reasons(state) == ["資料收集未完成（chips 缺 1 檔）"]
