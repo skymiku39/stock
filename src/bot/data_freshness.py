@@ -505,17 +505,22 @@ def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Di
             settings, "scheduler_quote_stream_enabled", True):
         return []
     from bot.quote_stream import TICKS_REL, status
+    from bot.trading_calendar import is_market_closed
     clock = now.timetz().replace(tzinfo=None)
-    if now.weekday() < 5 and dt.time(8, 35) <= clock < dt.time(13, 30):
+    if not is_market_closed(root, now.date()) and dt.time(8, 35) <= clock < dt.time(13, 30):
+        # 盤中沒在跑、或存檔寫不進去，都是當下就在漏資料而且補不回來（模擬盤的前瞻紀錄靠 tick 存檔），
+        # 所以算落後（FAIL）：系統異常通知只對落後發訊息，警告不會有人知道。
         live = status(root, now)
         if not live.get("running"):
-            return [_check(name, WARN, "交易時段內串流沒有在跑：" + str(
-                live.get("reason") or f"心跳 {live.get('heartbeat_age_seconds')} 秒前、connected={live.get('connected')}"))]
+            return [_check(name, FAIL, "交易時段內串流沒有在跑：" + str(
+                live.get("note") or live.get("reason")
+                or f"心跳 {live.get('heartbeat_age_seconds')} 秒前、connected={live.get('connected')}"))]
         stats = live.get("stats") or {}
         archive = live.get("archive") or {}
         problems = []
         if archive.get("errors"):
-            problems.append(f"存檔寫入失敗 {archive['errors']} 次")
+            return [_check(name, FAIL, f"交易時段內 tick 存檔寫入失敗 {archive['errors']} 次（這些資料補不回來）；"
+                                       f"已寫 {archive.get('written', 0)} 筆")]
         if live.get("dropped"):
             problems.append(f"超出訂閱額度 {len(live['dropped'])} 檔")
         if live.get("failed"):

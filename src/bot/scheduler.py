@@ -643,6 +643,11 @@ class Scheduler:
         mode_part = f":{job.report_mode}" if job.report_mode else ""
         return f"{job.name}:{date_part}{mode_part}"
 
+    def _failure_retry_delay(self, job: Job) -> float:
+        """失敗後多久重試：設定的秒數，但不比這個工作平常的間隔長。"""
+        seconds = self.settings.scheduler_failure_retry_seconds
+        return min(seconds, job.interval_min * 60) if job.interval_min > 0 else seconds
+
     def _job_in_window(self, job: Job, now: dt.datetime) -> bool:
         if not _is_weekday(now.date()):
             return False
@@ -693,7 +698,8 @@ class Scheduler:
             if time.time() < getattr(job, 'next_retry_epoch', 0):
                 return False
             retrying = 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
-            delay = self.settings.scheduler_failure_retry_seconds if retrying else job.interval_min * 60
+            # 失敗後的重試不該比平常的間隔還慢：每分鐘一輪的工作（串流）當掉後原本要等滿 300 秒。
+            delay = self._failure_retry_delay(job) if retrying else job.interval_min * 60
             if ((not once or retrying) and not job.waiting_batch
                     and (time.time() - job.last_run_epoch) < delay):
                 return False
@@ -827,7 +833,7 @@ class Scheduler:
                 job.consecutive_failures = 0
             job.waiting_batch = job_state == 'waiting'
             job.last_run_epoch = time.time()
-            delay = (self.settings.scheduler_failure_retry_seconds
+            delay = (self._failure_retry_delay(job)
                      if retryable and 0 < job.consecutive_failures <= self.settings.scheduler_failure_max_retries
                      else job.interval_min * 60)
             job.next_retry_epoch = next_retry or job.last_run_epoch + delay

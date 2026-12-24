@@ -22,6 +22,7 @@ import json
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 from collections import deque
@@ -47,6 +48,13 @@ HEARTBEAT_SECONDS = 1.0          # 狀態檔多久寫一次
 HEARTBEAT_MAX_AGE = 10.0         # 讀的人：心跳超過這個秒數就當成串流沒在跑
 STALL_SECONDS = 90.0             # 盤中這麼久沒有任何事件就重連
 RECONNECT_BACKOFF = (10, 30, 60, 120, 300)
+# 登入與訂閱整段最多等這麼久。為什麼：券商套件的登入偶爾不回應也不丟例外，主迴圈會卡在裡面、
+# 心跳停止，排程器要等到自己的逾時（6 小時）才處理，整個時段就沒了。
+LOGIN_TIMEOUT_SECONDS = 180.0
+# 重連之後到下一次停滯之間「一筆事件都沒有」時，下一次重連前多等的秒數（依連續次數）。
+# 為什麼：休市日（國定假日、颱風）盤中本來就沒有事件，原本每 STALL_SECONDS 重新登入一次，一天約 175 次。
+# 第一次照舊立刻重連（真的斷線時不拖延）；只要收到任何事件就歸零。
+SILENT_BACKOFF = (0, 60, 300, 900, 1800)
 LATENCY_SAMPLES = 5000
 DEFAULT_START = dt.time(8, 30)
 DEFAULT_UNTIL = dt.time(13, 35)
@@ -429,6 +437,12 @@ class StreamSession:
         self.subscribed = {"tick": [], "bidask": []}
         self.failed: List[str] = []
         self.events: Dict[str, int] = {}
+        self.muted = False          # 登入逾時被放棄的連線：之後才送進來的事件一律丟掉
+        self._opened: Any = None    # open() 建立過的連線；close() 之後仍留著，給 discard() 用
+
+    def _emit(self, kind: str, event: Any) -> None:
+        if not self.muted:
+            self.on_event(kind, event)
 
     def open(self) -> None:
         # 券商套件的逾時訊息可能帶登入內容：只留例外類別，不留 str(exc)，套件自己的輸出也不留。
@@ -436,17 +450,17 @@ class StreamSession:
             try:
                 if self._factory is not None:
                     api, constant = self._factory(), None
-                    self.api = api
+                    self.api = self._opened = api
                     api.login()
                 else:
                     import shioaji as sj
                     from bot.config import Settings
                     settings = Settings(_env_file=str(self.root / ".env"), simulation=True, run_mode="watch")
                     api, constant = sj.Shioaji(simulation=True), sj.constant
-                    self.api = api
+                    self.api = self._opened = api
                     api.login(api_key=settings.api_key, secret_key=settings.secret_key, contracts_timeout=60000)
-                api.on_tick_stk_v1()(lambda exchange, event: self.on_event("tick", event))
-                api.on_bidask_stk_v1()(lambda exchange, event: self.on_event("bidask", event))
+                api.on_tick_stk_v1()(lambda exchange, event: self._emit("tick", event))
+                api.on_bidask_stk_v1()(lambda exchange, event: self._emit("bidask", event))
                 with contextlib.suppress(Exception):     # 連線事件只用來統計，掛不上不影響行情
                     api.quote.on_event(self._on_session_event)
                 for kind in ("tick", "bidask"):
@@ -503,6 +517,45 @@ class StreamSession:
             with contextlib.suppress(Exception):
                 api.logout()
 
+    def discard(self) -> None:
+        """被放棄的連線在登入終於返回之後登出。不用 close()：主迴圈在逾時當下已經 close 過一次
+        （那時登入還沒完成，登出不算數），而且這裡在背景執行緒，不能再去換 stdout／stderr。"""
+        api, self.api = self._opened, None
+        if api is not None:
+            with contextlib.suppress(Exception):
+                api.logout()
+
+
+def open_with_timeout(candidate: StreamSession, timeout: float) -> None:
+    """在另一個執行緒登入與訂閱，最多等 timeout 秒；逾時丟 RuntimeError（和登入失敗走同一條退避路徑）。
+
+    逾時的那個連線沒辦法從外面中斷：把它設成靜音（之後送進來的事件不進統計與存檔，否則和新連線重複），
+    等它自己結束時登出。``open`` 會暫時換掉 stdout／stderr，卡住的執行緒不會換回來，所以這裡自己還原。
+    """
+    done = threading.Event()
+    box: Dict[str, Any] = {}
+    streams = (sys.stdout, sys.stderr)
+
+    def work() -> None:
+        try:
+            candidate.open()
+        except RuntimeError as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+            if candidate.muted:
+                candidate.discard()
+
+    threading.Thread(target=work, daemon=True, name="quote-stream-login").start()
+    if not done.wait(timeout):
+        candidate.muted = True
+        sys.stdout, sys.stderr = streams
+        if done.is_set():           # 剛好在這一瞬間完成：上面的 finally 可能還沒看到 muted
+            candidate.discard()
+        raise RuntimeError(f"串流登入或訂閱超過 {int(timeout)} 秒沒有回應")
+    if "error" in box:
+        raise box["error"]
+
 
 # ---- 主迴圈 ----
 def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optional[dt.datetime] = None,
@@ -510,7 +563,7 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
         sleep: Callable[[float], None] = time.sleep, archive: bool = True, logger=None,
         heartbeat: float = HEARTBEAT_SECONDS, stall_seconds: float = STALL_SECONDS,
         refresh: Optional[Callable[[], Sequence[str]]] = None,
-        refresh_seconds: float = REFRESH_SECONDS) -> dict:
+        refresh_seconds: float = REFRESH_SECONDS, login_timeout: float = LOGIN_TIMEOUT_SECONDS) -> dict:
     """訂閱到 ``until`` 為止。回傳當天的摘要（也寫進 ``_summary.json``）。同一個資料夾同時只能跑一個。"""
     root = Path(root)
     logger = logger or get_logger("quote_stream", log_dir=root / "log")
@@ -529,6 +582,7 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
     state = StreamState()
     writer = TickArchive(root, logger) if archive else None
     reconnects, failures, session = 0, 0, None
+    silent, note = 0, ""        # silent：連續幾次重連後到停滯前一筆事件都沒有
     connected_at: Optional[dt.datetime] = None
     retry_at = refreshed_at = started
     added_total = 0
@@ -594,8 +648,9 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
             if session is None and moment >= retry_at:
                 candidate = StreamSession(root, plan, on_event, api_factory, logger)
                 try:
-                    candidate.open()
-                    session, connected_at, failures = candidate, moment, 0
+                    open_with_timeout(candidate, login_timeout)
+                    moment = now()
+                    session, connected_at, failures, note = candidate, moment, 0, ""
                     state.contracts.update(candidate.contracts)
                     logger.info("串流已連線：tick %d 檔、五檔 %d 檔、訂閱失敗 %d 個、超出額度 %d 檔",
                                 len(candidate.subscribed["tick"]), len(candidate.subscribed["bidask"]),
@@ -609,14 +664,21 @@ def run(root: Path, *, symbols: Sequence[str], bidask: bool = True, until: Optio
             elif session is not None and _in_regular(moment):
                 quiet_since = max(t for t in (state.last_event, connected_at) if t is not None)
                 if (moment - quiet_since).total_seconds() > stall_seconds:
-                    logger.warning("盤中超過 %d 秒沒有任何事件，重新連線", int(stall_seconds))
+                    received = state.last_event is not None and state.last_event > connected_at
+                    silent = 0 if received else silent + 1
+                    wait = SILENT_BACKOFF[min(silent, len(SILENT_BACKOFF)) - 1] if silent else 0
+                    if wait:
+                        note = f"盤中連線後沒有收到任何事件（連續第 {silent} 次），可能休市；{wait} 秒後再連線"
+                        logger.warning("%s", note)
+                    else:
+                        logger.warning("盤中超過 %d 秒沒有任何事件，重新連線", int(stall_seconds))
                     session.close()
                     session, reconnects = None, reconnects + 1
-                    retry_at = moment
+                    retry_at = moment + dt.timedelta(seconds=wait)
             if refresh is not None and (moment - refreshed_at).total_seconds() >= refresh_seconds:
                 refreshed_at = moment
                 grow(moment)
-            publish(session is not None)
+            publish(session is not None, note)
             sleep(heartbeat)
     except KeyboardInterrupt:
         logger.info("收到中斷，結束串流")
@@ -688,6 +750,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if out.get("running") else 1
     symbols, bidask = load_symbols(root, args.symbols)
     started = now_tw()
+    from bot.trading_calendar import HOLIDAYS_REL, is_market_closed
+    if args.seconds <= 0 and is_market_closed(root, started.date()):
+        print(json.dumps({"skipped": f"今天休市（週末或列在 {HOLIDAYS_REL}）"}, ensure_ascii=False))
+        return 0
     if args.seconds > 0:
         until = started + dt.timedelta(seconds=args.seconds)
     else:
