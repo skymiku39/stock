@@ -534,17 +534,22 @@ def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Di
             settings, "scheduler_quote_stream_enabled", True):
         return []
     from bot.quote_stream import TICKS_REL, status
+    from bot.trading_calendar import is_market_closed
     clock = now.timetz().replace(tzinfo=None)
-    if now.weekday() < 5 and dt.time(8, 35) <= clock < dt.time(13, 30):
+    if not is_market_closed(root, now.date()) and dt.time(8, 35) <= clock < dt.time(13, 30):
+        # 盤中沒在跑、或存檔寫不進去，都是當下就在漏資料而且補不回來（模擬盤的前瞻紀錄靠 tick 存檔），
+        # 所以算落後（FAIL）：系統異常通知只對落後發訊息，警告不會有人知道。
         live = status(root, now)
         if not live.get("running"):
-            return [_check(name, WARN, "交易時段內串流沒有在跑：" + str(
-                live.get("reason") or f"心跳 {live.get('heartbeat_age_seconds')} 秒前、connected={live.get('connected')}"))]
+            return [_check(name, FAIL, "交易時段內串流沒有在跑：" + str(
+                live.get("note") or live.get("reason")
+                or f"心跳 {live.get('heartbeat_age_seconds')} 秒前、connected={live.get('connected')}"))]
         stats = live.get("stats") or {}
         archive = live.get("archive") or {}
         problems = []
         if archive.get("errors"):
-            problems.append(f"存檔寫入失敗 {archive['errors']} 次")
+            return [_check(name, FAIL, f"交易時段內 tick 存檔寫入失敗 {archive['errors']} 次（這些資料補不回來）；"
+                                       f"已寫 {archive.get('written', 0)} 筆")]
         if live.get("dropped"):
             problems.append(f"超出訂閱額度 {len(live['dropped'])} 檔")
         if live.get("failed"):
@@ -687,6 +692,21 @@ def _model(root: Path, now: dt.datetime) -> Dict[str, Any]:
                                      "需要模型的研究與草稿在此之前不會產生")
 
 
+def _model_cost(root: Path, now: dt.datetime) -> List[Dict[str, Any]]:
+    """當天模型花費是否達到 LLM_DAILY_COST_ALERT_USD。沒設定門檻（或沒設定價格）就不列這一項。"""
+    from bot.llm_log import add_cost, format_cost, format_cost_alert, load_prices, usage_for_date
+    prices = load_prices(root)
+    if not prices.get("alert_usd"):
+        return []
+    usage = add_cost(usage_for_date(root, now.date().isoformat()), prices)
+    alert = format_cost_alert(usage)
+    if alert:
+        return [_check("模型花費", WARN, alert + "；用量明細在 data/daily_research/<日期>/status.json 的 llm_usage",
+                       cost_usd=usage.get("estimated_cost_usd"))]
+    cost = format_cost(usage.get("estimated_cost_usd"))
+    return [_check("模型花費", OK, f"當天{cost or '還沒有可估價的呼叫'}（提醒門檻 US${prices['alert_usd']:,.2f}）")]
+
+
 DISK_WARN_GB, DISK_FAIL_GB = 20.0, 5.0
 
 
@@ -734,6 +754,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _market_reference(root, now, settings),
         lambda: _balance_sheet(root, now),
         lambda: _model(root, now),
+        lambda: _model_cost(root, now),
         lambda: _disk(root),
     ]
     checks: List[Dict[str, Any]] = []

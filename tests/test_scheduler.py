@@ -444,3 +444,14 @@ def test_scheduler_finmind_crosscheck_job(tmp_path) -> None:
     assert sch._job_in_window(found, dt.datetime(2026, 11, 24, 21, 30, tzinfo=tz))
     assert not sch._job_in_window(found, dt.datetime(2026, 11, 24, 20, 0, tzinfo=tz))
     assert not sch._job_in_window(found, dt.datetime(2026, 11, 28, 21, 30, tzinfo=tz))
+
+
+def test_failure_retry_is_never_slower_than_the_job_interval(tmp_path):
+    # 每分鐘一輪的工作（串流）當掉後原本要等滿 scheduler_failure_retry_seconds（300 秒）
+    from bot.scheduler import Job, Scheduler
+    sch = Scheduler(_settings(scheduler_market_hours_only=False), project_root=tmp_path)
+    assert sch.settings.scheduler_failure_retry_seconds == 300
+    make = lambda minutes: Job(name="x", console_script="", module="bot.x", interval_min=minutes, market_hours_only=False)
+    assert sch._failure_retry_delay(make(1)) == 60
+    assert sch._failure_retry_delay(make(240)) == 300
+    assert sch._failure_retry_delay(make(0)) == 300      # 沒有間隔的工作（每天一次）照設定

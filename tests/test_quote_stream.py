@@ -1,6 +1,7 @@
 """永豐串流行情服務（bot.quote_stream）：全部用假的券商物件與假時鐘，不登入、不連線。"""
 import datetime as dt
 import json
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -310,12 +311,24 @@ def test_freshness_reports_stream_only_when_configured(tmp_path):
     (tmp_path / "config" / "quote_stream.json").write_text("{}", encoding="utf-8")
     assert fresh._quote_stream(tmp_path, at(10, 0), SimpleNamespace(scheduler_quote_stream_enabled=False)) == []
     down = fresh._quote_stream(tmp_path, at(10, 0))[0]
-    assert down["status"] == fresh.WARN and "沒有在跑" in down["detail"]
+    assert down["status"] == fresh.FAIL and "沒有在跑" in down["detail"]     # 盤中漏資料補不回來：要通知
     atomic_json(tmp_path / qs.STATE_REL, {
         "heartbeat": at(10, 0).isoformat(), "connected": True, "subscribed": {"tick": 3, "bidask": 3},
         "reconnects": 0, "archive": {"written": 9, "errors": 0}, "stats": {"ticks": 9, "latency_p95_seconds": 0.4}})
     up = fresh._quote_stream(tmp_path, at(10, 0, 3))[0]
     assert up["status"] == fresh.OK and "tick 3 檔" in up["detail"] and "0.4 秒" in up["detail"]
+    atomic_json(tmp_path / qs.STATE_REL, {
+        "heartbeat": at(10, 0).isoformat(), "connected": True, "subscribed": {"tick": 3, "bidask": 3},
+        "archive": {"written": 9, "errors": 2}, "stats": {"ticks": 9}})
+    broken = fresh._quote_stream(tmp_path, at(10, 0, 3))[0]
+    assert broken["status"] == fresh.FAIL and "存檔寫入失敗 2 次" in broken["detail"]
+    atomic_json(tmp_path / qs.STATE_REL, {"heartbeat": at(10, 0).isoformat(), "connected": False,
+                                          "note": "盤中連線後沒有收到任何事件（連續第 2 次），可能休市；60 秒後再連線"})
+    assert "可能休市" in fresh._quote_stream(tmp_path, at(10, 0, 3))[0]["detail"]
+    # 列在休市日曆的平日：盤中不檢查串流（改看最近一天的摘要）
+    atomic_json(tmp_path / "config" / "market_holidays.json", {"closed": [DAY.isoformat()]})
+    assert fresh._quote_stream(tmp_path, at(10, 0, 3))[0]["status"] == fresh.INFO
+    (tmp_path / "config" / "market_holidays.json").unlink()
     assert fresh._quote_stream(tmp_path, at(15, 0))[0]["status"] == fresh.INFO
     atomic_json(tmp_path / "data" / "ticks" / DAY.isoformat() / "_summary.json", {
         "date": DAY.isoformat(), "ticks": 120, "bidasks": 300, "latency_p95_seconds": 0.5, "reconnects": 1,
@@ -398,3 +411,74 @@ def test_smile_watch_takes_only_fresh_real_trades_from_stream():
         raise OSError("boom")
 
     assert stream_first_quotes(None, ["A"], now, reader=broken) == {}
+
+
+# ---- 休市、登入逾時（2026-12-24）----
+
+def test_silent_session_backs_off_instead_of_logging_in_every_stall(tmp_path):
+    # 盤中完全沒有事件（休市日）：第一次停滯立刻重連，之後間隔拉長；原本 30 分鐘會登入 30 次
+    clock = Clock(at(10, 0))
+    summary = qs.run(tmp_path, symbols=["2002"], until=at(10, 30), api_factory=FakeApi, now=clock.now,
+                     sleep=clock.sleep, stall_seconds=60, archive=False)
+    # 10:00 登入 → 10:01 停滯（第 1 次，立刻重連）→ 10:02 停滯（等 60 秒）→ 10:04 停滯（等 300 秒）
+    # → 10:10 停滯（等 900 秒）→ 10:25 連線 → 10:26 停滯（等 1800 秒）
+    assert len(FakeApi.instances) == 5 and summary["reconnects"] == 5
+    assert summary["ticks"] == 0
+
+
+def test_an_event_resets_the_silent_backoff(tmp_path):
+    clock = Clock(at(10, 0), [(at(10, 1, 30), "tick", tick("2002", at(10, 1, 30), "17.6"))])
+    qs.run(tmp_path, symbols=["2002"], until=at(10, 6), api_factory=FakeApi, now=clock.now,
+           sleep=clock.sleep, stall_seconds=60, archive=False)
+    # 10:01:01 停滯（第 1 次沒事件）→立刻重連；10:01:30 收到事件；10:02:31 停滯：這次連線有收過事件，歸零、立刻重連
+    # 10:03:32 停滯（第 1 次）→立刻重連；10:04:33 停滯（第 2 次）→等 60 秒，10:05:33 連線。共 5 次登入。
+    # 沒有歸零的話：10:02:02 就是第 2 次（等 60 秒）、10:04:03 第 3 次（等 300 秒），只會有 3 次。
+    assert len(FakeApi.instances) == 5
+
+
+def test_login_that_never_returns_is_abandoned_and_its_late_events_are_dropped(tmp_path):
+    import threading
+    release, hung = threading.Event(), []
+
+    class Hanging(FakeApi):
+        def login(self):
+            if not hung:
+                hung.append(self)
+                release.wait(10)
+
+    clock = Clock(at(9, 0))
+    try:
+        summary = qs.run(tmp_path, symbols=["2002"], until=at(9, 1), api_factory=Hanging, now=clock.now,
+                         sleep=clock.sleep, archive=False, login_timeout=0.2)
+    finally:
+        release.set()
+    assert len(FakeApi.instances) == 2          # 第一個卡住被放棄，退避 10 秒後第二個成功
+    assert summary["login_failures"] == 0 and summary["ticks"] == 0
+    first = hung[0]
+    for _ in range(100):                         # 登入終於返回後：訂閱照跑完，然後自己登出
+        if first.calls[-2:] == [("2002", "bidask"), ("logout", "")]:
+            break
+        time.sleep(0.05)
+    assert first.calls[-2:] == [("2002", "bidask"), ("logout", "")]
+    state = qs.StreamState()
+    session = qs.StreamSession(tmp_path, {"tick": [], "bidask": []}, lambda kind, event: state.apply(
+        qs.event_row(kind, event, at(9, 0, 30)), at(9, 0, 30)), FakeApi)
+    session.open()
+    session.muted = True
+    FakeApi.instances[-1].cb["tick"]("TSE", tick("2002", at(9, 0, 30), "17.6"))    # 靜音後的事件不進統計
+    assert state.stats()["ticks"] == 0
+
+
+def test_main_skips_listed_holidays_but_not_ordinary_weekdays(tmp_path, monkeypatch, capsys):
+    from bot import trading_calendar as cal
+    assert cal.is_market_closed(tmp_path, dt.date(2026, 12, 26)) is True        # 週六
+    assert cal.is_market_closed(tmp_path, DAY) is False
+    atomic_json(tmp_path / cal.HOLIDAYS_REL, {"closed": [DAY.isoformat(), "not-a-date", None, 7]})
+    assert cal.closed_dates(tmp_path) == {DAY} and cal.is_market_closed(tmp_path, DAY) is True
+    (tmp_path / cal.HOLIDAYS_REL).write_text("{broken", encoding="utf-8")
+    assert cal.closed_dates(tmp_path) == set()                                  # 壞檔：只剩週末判斷
+    atomic_json(tmp_path / cal.HOLIDAYS_REL, {"closed": [DAY.isoformat()]})
+    monkeypatch.setattr(qs, "now_tw", lambda: at(9, 0))
+    monkeypatch.setattr(qs, "run", lambda *a, **k: pytest.fail("休市日不該登入"))
+    assert qs.main(["2002", "--root", str(tmp_path)]) == 0
+    assert "今天休市" in capsys.readouterr().out
