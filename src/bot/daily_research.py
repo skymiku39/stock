@@ -295,16 +295,24 @@ def run_daily(root, collect_only=False):
     return 0 if state["complete"] else (result or 3)
 
 
-def _notify(root):
+def _notify(root, collect_only=False):
     """只在命令列進入點送通知；run_daily 本身不連線，測試才不會真的送出。
 
     等待 Message Batch（phase=waiting_batch）時不送：那時還沒有任何結果，會送出一則「完成 0 檔」。
     """
-    from bot.research_notify import notify
+    from bot.research_notify import notify, notify_collection, notify_paused
     from bot.runtime_state import read_json
     date = now_tw().date().isoformat()
     state = read_json(root / "data/daily_research" / date / "status.json")
-    if state.get("date") == date and state.get("phase") in {"complete", "partial", "failed"}:
+    if state.get("date") != date:
+        return
+    settings = Settings(_env_file=str(root / ".env"))
+    # 收集結果自己送，不等研究摘要：研究暫停或模型被擋的日子也要看得到（2026-12-24 使用者回報沒收到）
+    notify_collection(root, state, settings)
+    paused = research_pause(root)
+    if paused:
+        notify_paused(root, state, paused, settings)
+    if not collect_only and state.get("phase") in {"complete", "partial", "failed"}:
         notify(root, state)
 
 
@@ -322,8 +330,8 @@ def main(argv=None):
         return 4
     try:
         code = run_daily(args.root.resolve(), collect_only=args.collect_only)
-        if not args.collect_only and not args.no_notify:
-            _notify(args.root.resolve())
+        if not args.no_notify:
+            _notify(args.root.resolve(), collect_only=args.collect_only)
         return code
     finally:
         lock.release()

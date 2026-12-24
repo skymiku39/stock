@@ -20,6 +20,8 @@ RANK = {"blocked": 0, "partial": 1, "complete": 2}
 CHANNELS = ("telegram", "discord")
 MAX_PER_DAY = 3   # 一天最多幾則（不含對失敗頻道的補送）
 PROGRESS_SHARE = 0.10  # 同一級要多完成名單的幾成才補送進度
+COLLECTION_FILE = "collection_notify.json"  # 資料抓取頻道今天送過哪幾種狀態
+PAUSED_FILE = "paused_notify.json"          # 資料分析頻道今天有沒有說過暫停
 MAX_RETRIES = 3  # 單一頻道失敗後最多補送幾次（每日研究一天會跑很多輪）
 _LABEL = {"blocked": "模型無法使用，今天還沒有研究產出", "partial": "部分完成", "complete": "全部完成"}
 
@@ -89,17 +91,61 @@ def collection_text(state: dict) -> str:
     return "\n".join(lines)
 
 
-def _notify_collection(root: Path, state: dict, settings: Any) -> None:
-    """每日研究摘要送出時，順便把資料收集結果送到資料抓取頻道（只送頻道；沒設定就不送）。失敗只記日誌。"""
+def _send_once(root: Path, date: str, filename: str, status: str, channel: Any, text: str) -> bool:
+    """同一天同一種狀態只送一次；送出成功才記錄，失敗時下一輪再試。"""
+    path = Path(root) / "data/daily_research" / date / filename
+    sent = read_json(path, {})
+    sent = sent if isinstance(sent, dict) else {}
+    if status in sent or not channel.enabled:
+        return False
+    if not channel.send_plain(text):
+        get_logger("research_notify", log_dir=Path(root) / "log").warning("%s 沒送出，下一輪再試", filename)
+        return False
+    write_json(path, {**sent, status: now_tw().isoformat()})
+    return True
+
+
+def notify_collection(root: Path, state: dict, settings: Any) -> bool:
+    """資料收集結果送到資料抓取頻道（只送頻道；沒設定就不送）。不拋例外。
+
+    和研究摘要分開：研究暫停、模型被擋或整天沒有研究產出時，資料收集的結果一樣要看得到。
+    一天最多兩則：第一次沒收完整時一則、收完整時一則；收完整之後不再送「未完成」。
+    """
     try:
-        if settings is None:
-            return
+        if not state.get("date") or "collection_complete" not in state:  # 這一天還沒收集過
+            return False
         from bot.discord_notify import category_notifier
-        channel = category_notifier(settings, "collection", owner=False)
-        if channel.enabled and not channel.send_plain(collection_text(state)):
-            get_logger("research_notify", log_dir=Path(root) / "log").warning("資料抓取頻道沒送出")
-    except Exception:  # noqa: BLE001 - 附帶的通知不能影響主要摘要
+        done = bool(state.get("collection_complete") and state.get("official_complete"))
+        path = Path(root) / "data/daily_research" / str(state["date"]) / COLLECTION_FILE
+        if not done and "complete" in (read_json(path, {}) or {}):
+            return False
+        return _send_once(root, str(state["date"]), COLLECTION_FILE, "complete" if done else "incomplete",
+                          category_notifier(settings, "collection", owner=False), collection_text(state))
+    except Exception:  # noqa: BLE001 - 通知失敗不能讓收集工作失敗
         get_logger("research_notify", log_dir=Path(root) / "log").exception("資料抓取頻道通知失敗")
+        return False
+
+
+def paused_text(state: dict, reason: str) -> str:
+    lines = [f"每日研究｜{state.get('date', '')}｜暫停中", f"原因：{reason[:200]}"]
+    completed = int(state.get("completed") or 0)
+    if completed:
+        lines.append(f"暫停前今天已完成 {completed} / {int(state.get('requested') or 0)} 檔。")
+    lines.append("暫停期間不呼叫模型、沒有新的分析；資料收集照常進行，結果在資料抓取頻道。")
+    return "\n".join(lines)
+
+
+def notify_paused(root: Path, state: dict, reason: str, settings: Any) -> bool:
+    """研究暫停時，每天在資料分析頻道說明一次（只送頻道），才分得出是暫停還是壞掉。不拋例外。"""
+    try:
+        if not state.get("date"):
+            return False
+        from bot.discord_notify import category_notifier
+        return _send_once(root, str(state["date"]), PAUSED_FILE, "paused",
+                          category_notifier(settings, "analysis", owner=False), paused_text(state, reason))
+    except Exception:  # noqa: BLE001
+        get_logger("research_notify", log_dir=Path(root) / "log").exception("研究暫停通知失敗")
+        return False
 
 
 def should_send(previous: dict, state: dict) -> bool:
@@ -169,8 +215,6 @@ def notify(root: Path, state: dict, *, telegram: Any = None, discord: Any = None
                 "每日研究摘要沒送出的頻道：%s", "、".join(failed))
         if "ok" in results.values():
             write_json(path, record)
-            if not retry:
-                _notify_collection(root, state, settings)
         return record
     except Exception:  # noqa: BLE001 - 通知失敗不能讓研究工作失敗
         get_logger("research_notify", log_dir=Path(root) / "log").exception("每日研究摘要通知失敗")
