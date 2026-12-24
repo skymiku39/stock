@@ -956,6 +956,18 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 `DISCORD_CHANNEL_IDS` 的頻道只會收到美股隔夜重點（與測試訊息）；盯盤提醒（券商實際庫存）、每日研究摘要、系統異常與看門狗通知只私訊 `DISCORD_USER_ID` 的第一個人
 （其他私訊對象收不到這些；`DISCORD_USER_ID` 沒填時這些內容不經 Discord 送出。之後要加第二個私訊對象，要排在自己的 ID 後面）。
 模擬盤的交易事件私訊同一個人，另外送到 `DISCORD_TRADE_CHANNEL_IDS`（可多個；留空就只私訊；想和隔夜重點同一個頻道就填同一個 ID）。
+
+**依工作類別分頻道（選用）**：下面五個設定各填一個（或多個，逗號分隔）頻道 ID，那一類通知就在私訊擁有者之外加送到該頻道；留空＝那一類只私訊。頻道裡的人都看得到內容。
+
+| 設定 | 內容 |
+| :-- | :-- |
+| `DISCORD_CHANNEL_INTRADAY` | 模擬盤交易事件（只在 `SIMULATION=true`；和 `DISCORD_TRADE_CHANNEL_IDS` 並用）。券商實際庫存的盯盤提醒不送頻道 |
+| `DISCORD_CHANNEL_COLLECTION` | 每日資料收集結果（每日研究摘要送出時一起送，只送頻道、不私訊） |
+| `DISCORD_CHANNEL_ANALYSIS` | 每日研究摘要 |
+| `DISCORD_CHANNEL_SYSTEM` | 系統異常、看門狗 |
+| `DISCORD_CHANNEL_DEV` | 開發與測試結果：`python -m bot.discord_notify --test "<摘要>" --category dev` |
+
+頻道 ID 可以用機器人自己查（`GET /users/@me/guilds`、`GET /guilds/<id>/channels`），不必開 Discord 的開發者模式。改 `.env` 後，盯盤、排程器這類長時間執行的行程要重啟才會讀到；每日研究、系統異常通知每一輪都是新行程，下一輪就生效。
 `SIMULATION=false`（真實委託）時交易事件一律只私訊，不看這個設定。
 送出成功時記一行 `Discord 已送出：<第一行>（送到：私訊 N 個、頻道 M 個）`（卡片是 `Discord 已送出（卡片…）：<標題>（送到：…）`），
 數量只算實際送到的目的地。
