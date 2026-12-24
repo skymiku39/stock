@@ -36,6 +36,14 @@ def _published_iso(value: str) -> str:
     return dt.datetime.fromtimestamp(epoch, now_tw().tzinfo).isoformat(timespec="seconds")
 
 
+# 英文簡稱就是常見單字的公司：「Supreme Court」曾讓 25 則新聞標成 8112 至上。這些只認代號。
+COMMON_ENGLISH_NAMES = frozenset({
+    "supreme", "global", "universal", "general", "standard", "national", "international", "premier", "prime",
+    "pioneer", "champion", "advance", "advanced", "unity", "union", "united", "first", "great", "power", "apex",
+    "star", "summit", "trade", "target", "focus", "vision", "system", "systems", "energy", "phoenix", "ability",
+})
+
+
 def build_tagger(root: Path, symbols: Iterable[str]):
     """回傳 tag(lang, text) → 提到的追蹤標的代號。只讀本機的公司名冊，不連網。
 
@@ -48,6 +56,8 @@ def build_tagger(root: Path, symbols: Iterable[str]):
     from bot.company_info import english_name_for
     from bot.web_search import _en_matcher
 
+    # 代號剛好是年份（2002 中鋼、2027 大成鋼）時，「(2027)」多半是年份，要寫明 2027-TW 才算；公司名稱照常比對
+    year_like = re.compile(r"(?:19|20)\d\d")
     symbols = sorted({str(s).strip() for s in symbols if str(s).strip()})
     names: Dict[str, str] = {}
     db_path = Path(root) / "data" / "stock.db"
@@ -63,11 +73,12 @@ def build_tagger(root: Path, symbols: Iterable[str]):
             con.close()
     zh, en = [], []
     for symbol in symbols:
-        code = re.compile(rf"[（(\[]\s*{re.escape(symbol)}(?:[-.](?:TW|TWO))?\s*[)）\]]|(?<![0-9A-Za-z]){re.escape(symbol)}\.TWO?\b")
+        suffix = r"[-.](?:TW|TWO)" if year_like.fullmatch(symbol) else r"(?:[-.](?:TW|TWO))?"
+        code = re.compile(rf"[（(\[]\s*{re.escape(symbol)}{suffix}\s*[)）\]]|(?<![0-9A-Za-z]){re.escape(symbol)}\.TWO?\b")
         name = names.get(symbol, "")
         zh.append((symbol, name if len(name) >= 2 else "", code))
         english = english_name_for(symbol, Path(root))
-        en.append((symbol, _en_matcher(english) if len(english) >= 3 else None, code))
+        en.append((symbol, _en_matcher(english) if len(english) >= 3 and english.lower() not in COMMON_ENGLISH_NAMES else None, code))
 
     def tag(lang: str, text: str) -> List[str]:
         if lang == "en":

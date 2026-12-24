@@ -401,7 +401,7 @@ def search_news(
             continue
         try:
             published_iso = (
-                dt.datetime.strptime(pub, "%a, %d %b %Y %H:%M:%S %Z")
+                dt.datetime.strptime(pub, "%a, %d %b %Y %H:%M:%S %Z").replace(tzinfo=dt.timezone.utc)
                 .isoformat(timespec="seconds")
                 if pub else ""
             )
