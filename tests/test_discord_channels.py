@@ -29,6 +29,13 @@ class Discord:
         return self.send(method, path, body) is not None
 
     def send(self, method, path, body=None):
+        return self.request(method, path, body)[0]
+
+    def request(self, method, path, body=None):
+        found = self._answer(method, path, body)
+        return found, (200 if found is not None else 403)
+
+    def _answer(self, method, path, body):
         self.calls.append((method, path, body))
         if self.broken and self.broken in path:
             return None
@@ -80,9 +87,17 @@ def test_setup_creates_the_category_and_channels_once_with_the_private_one_hidde
     assert "permission_overwrites" not in query
     rules = {o["id"]: o for o in ask["permission_overwrites"]}
     assert rules[GUILD]["deny"] == str(ch.VIEW) and set(rules) == {GUILD, OWNER, "999"}
-    assert json.loads((bot.desk.root / "data/discord_chat/panel.json").read_text())["channel"] == query["id"]
+    # 兩個新頻道各有自己的面板：查詢頻道是完整的，AI 問答頻道只有提問
+    panels = json.loads((bot.desk.root / "data/discord_chat/panel.json").read_text(encoding="utf-8"))["panels"]
+    assert {channel: record["kind"] for channel, record in panels.items()} == {query["id"]: "query", ask["id"]: "ask"}
+    posted = {c[1].split("/")[2]: c[2] for c in bot.rest.calls if c[0] == "POST" and c[1].endswith("/messages")}
+    assert posted[query["id"]]["embeds"][0]["title"] == "股票小幫手｜股票查詢"
+    assert [b["label"] for r in posted[ask["id"]]["components"] for b in r["components"]] == ["問 AI", "使用說明"]
+    assert bot.rooms() == {query["id"]: "query", ask["id"]: "ask"}
     before = len(bot.rest.changes())
     assert "都已經有了" in click(bot, "chan:setup")["content"] and len(bot.rest.changes()) == before
+    bot.panel.refresh(bot.rooms())                                      # 重新啟動時不會再放一次
+    assert len(bot.rest.changes()) == before
 
 
 def test_partial_setup_continues_and_a_same_named_channel_is_left_alone(bot):

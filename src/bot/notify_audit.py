@@ -2,8 +2,9 @@
 
 由 `bot.health_notify` 每 15 分鐘呼叫（不另開排程工作，所以不必重啟排程器）：
 
-- `find_problems`：今天沒有執行的排程工作、過了期限仍沒送到 Discord 的通知。結果併入系統異常通知，
-  所以同樣是連續兩次看到才發、同一件事不重複、補上之後送一則恢復。
+- `find_problems`：今天沒有執行的排程工作、過了期限仍沒送到 Discord 的通知，以及聊天機器人的工作在跑、
+  卻太久沒連上 Discord（按鈕與指令沒有回應）。結果併入系統異常通知，所以同樣是連續兩次看到才發、
+  同一件事不重複、補上之後送一則恢復。
 - `repair_overnight`：美股隔夜重點兩個時段都沒送到 Discord 時，用已存的內容補送。
 - `send_daily_report`：每天 `NOTIFY_DAILY_REPORT_TIME`（預設 21:30）送一則總表，列出每個工作成功、失敗、
   沒執行或暫停，以及當天各通知有沒有送到；當晚沒送成（關機、斷線）隔天補送。
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from bot.runtime_state import FileLock, atomic_json, read_json
+from bot.trading_calendar import closed_dates
 from bot.utils import get_logger, now_tw
 
 KEY_PREFIX = "notify:"                       # 併入系統異常通知時的 key：notify:<日期>:<項目>
@@ -31,6 +33,8 @@ IDLE_MIN = 120                               # 間隔型工作至少這麼久沒
 OVERNIGHT_DUE = dt.time(9, 10)               # 08:50 那次會補送早上失敗的，之後才檢查
 COLLECTION_DUE = dt.time(10, 0)
 RESEARCH_DUE = dt.time(12, 0)
+CHAT_SILENT_MIN = 15                         # 聊天機器人這麼久沒有心跳回音就算沒連上
+MARKET_JOBS_FROM = dt.time(10, 0)            # 只在盤中執行的工作，過了這個時間還沒動靜才算沒跑
 MAX_CHARS = 1900                             # Discord 單則上限 2000
 LABELS = {
     "macro": "總經資料", "fundamentals": "基本面", "research": "每日研究", "daily_inputs": "當日輸入",
@@ -237,6 +241,29 @@ def missing_notices(root: Path, settings: Any, now: dt.datetime, missing: Dict[s
     return out
 
 
+def chat_problem(root: Path, now: dt.datetime) -> str:
+    """聊天機器人的工作在跑、卻太久沒連上 Discord 時的說明；正常、沒在跑或無從判斷回空字串。
+
+    行程活著不代表連得上：斷網、Discord 拒絕連線後一直重試時，排程器看到的仍是「執行中」，
+    但面板和通知上的按鈕點了都沒有回應。機器人每分鐘把心跳回音寫進狀態檔，這裡看它多久沒更新。
+    """
+    from bot import discord_panel
+    status = read_json(Path(root) / "data/scheduler_status.json", {}) or {}
+    job = (status.get("jobs") or {}).get("discord_chat") if isinstance(status, dict) else None
+    if not isinstance(job, dict) or job.get("state") != "running":
+        return ""               # 沒在跑：失敗或沒執行已經由別的項目通知
+    started = _time(job.get("started_at"))
+    quiet = dt.timedelta(minutes=CHAT_SILENT_MIN)
+    if started is None or now - started < quiet:
+        return ""               # 剛啟動，還在連線
+    chat = read_json(Path(root) / discord_panel.STATUS_REL, {})
+    beat = _time(chat.get("beat_at")) if isinstance(chat, dict) else None
+    if beat is None or now - beat < quiet:
+        return ""               # 沒有狀態檔＝還是不寫心跳的舊版，無從判斷
+    return (f"聊天機器人從 {beat.astimezone(now.tzinfo):%m-%d %H:%M} 起沒有連上 Discord，按鈕與指令暫時沒有回應"
+            "（它會自己重連；一直沒好請看 log/discord_chat_*.log）")
+
+
 def find_problems(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]:
     """{key: 一行文字}，key 帶日期：跨日就換一組，不會把昨天的事當成「已恢復」。"""
     day = audit_day(now).isoformat()
@@ -245,6 +272,9 @@ def find_problems(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]
            for name, text in missing.items()}
     out.update({f"{KEY_PREFIX}{day}:notice:{key}": f"該發卻沒發的通知：{text}"
                 for key, text in missing_notices(root, settings, now, missing).items()})
+    chat = chat_problem(root, now)
+    if chat:
+        out[f"{KEY_PREFIX}{day}:chat"] = chat
     return out
 
 
@@ -306,6 +336,12 @@ def _classify(job: Any, runs: List[Tuple[str, Optional[int]]], state: dict, day:
             return "waiting", f"時段到 {closed:%H:%M}"
         if job.window_start is None and job.interval_min >= 1440:
             return "waiting", f"上次成功 {str(state.get('last_success_at') or '無紀錄')[5:16].replace('T', ' ')}"
+        last = _time(state.get("last_success_at"))
+        if (job.window_start is None and not job.market_hours_only and last
+                and now - last <= dt.timedelta(minutes=max(IDLE_MIN, 3 * job.interval_min))):
+            return "waiting", f"上次成功 {last.astimezone(now.tzinfo):%m-%d %H:%M}"   # 剛跨日，還沒輪到
+        if job.market_hours_only and now < dt.datetime.combine(day, MARKET_JOBS_FROM, now.tzinfo):
+            return "waiting", "盤中時段才執行"
         return "missing", ""
     last_code = runs[-1][1]
     if last_code == 0:
@@ -314,6 +350,30 @@ def _classify(job: Any, runs: List[Tuple[str, Optional[int]]], state: dict, day:
         return ("ok" if ok and not bad else "waiting"), f"{ok} 次" if ok else f"跑了 {len(runs)} 次，還沒全部完成"
     reason = " ".join(str(state.get("error") or "").split())[:100]
     return "failed", f"最後 {runs[-1][0]} 沒有成功" + (f"：{reason}" if reason else "")
+
+
+ALERTS = ("系統異常｜", "系統恢復｜", "看門狗｜")
+_LISTED = ("美股隔夜重點｜", "資料抓取｜", "每日工作總表｜")   # 固定通知另有一行；總表不列自己
+
+
+def _sent_today(root: Path, day: dt.date) -> Tuple[List[str], List[str], int]:
+    """當天發過、但不是固定通知的：(異常與恢復，一則一行；其他的標題與時間；異常幾則)。
+
+    只看總表產生時的狀態會漏掉已經恢復的事：下午發過異常、傍晚好了，晚上的總表仍要看得到。
+    """
+    from bot import notify_outbox
+    alerts, others, count = [], [], 0
+    for row in notify_outbox.sent(root, day):
+        lines = notify_outbox.body_lines(row["text"])
+        title, when = lines[0], str(row.get("at") or "")[11:16]
+        if title.startswith(ALERTS):
+            count += not title.startswith("系統恢復｜")
+            details = [line.lstrip("- ") for line in lines[1:] if line.startswith("-")]
+            more = f"（共 {len(details)} 項）" if len(details) > 1 else ""
+            alerts.append(f"{when} {title.partition('｜')[0]}" + (f"：{details[0][:90]}{more}" if details else ""))
+        elif not title.startswith(_LISTED) and not (title.startswith("每日研究｜") and "暫停中" not in title):
+            others.append(f"{title[:40]} {when}")
+    return alerts, others, count
 
 
 def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> str:
@@ -331,19 +391,33 @@ def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> st
     late = "（補送）" if day != now.date() else ""
     trouble = len(groups.get("failed", [])) + len(groups.get("missing", []))
     sent = notices(root, settings, day)
-    unsent = [n for n in sent if not n["sent"]]
+    for n in sent:   # 總表也能隨時點來看：還沒到期限的不算沒送達
+        early = now < dt.datetime.combine(day, n["due"], now.tzinfo)
+        n["note"] = n["sent"] or (f"還沒送（{n['due']:%H:%M} 前）" if early else "沒有送達")
+    unsent = [n for n in sent if n["note"] == "沒有送達"]
     failed_sources = research_notify.source_problems(_day_file(root, day, "status.json"),
                                                      _day_file(root, day, "daily-inputs.json"))
     head = "、".join(filter(None, (f"{trouble} 個工作有問題" if trouble else "",
                                   f"{len(unsent)} 則通知沒送達" if unsent else "",
-                                  f"{len(failed_sources)} 項資料抓不到" if failed_sources else ""))) or "全部正常"
+                                  f"{len(failed_sources)} 項資料抓不到" if failed_sources else "")))
+    alerts, others, alert_count = _sent_today(root, day)
+    head = head or (f"目前正常，今天發過 {alert_count} 則異常" if alert_count else "全部正常")
     lines = [f"每日工作總表｜{day.isoformat()}｜{head}{late}"]
+    if day.weekday() < 5 and day in closed_dates(root):
+        lines.append("今天台股休市。")
     for key, title in (("failed", "失敗，還沒恢復"), ("missing", "沒有執行")):
         if groups.get(key):
             lines.append(f"{title}：")
             lines.extend(f"- {text}" for text in groups[key])
     if sent:
-        lines.append("今天的通知：" + "、".join(f"{n['name']} {n['sent'] or '沒有送達'}" for n in sent))
+        lines.append("今天的通知：" + "、".join(f"{n['name']} {n['note']}" for n in sent))
+    if alerts:
+        lines.append("今天發過的異常與恢復：")
+        lines += [f"- {text}" for text in alerts[-8:]]
+        if len(alerts) > 8:
+            lines.append(f"- 更早還有 {len(alerts) - 8} 則")
+    if others:
+        lines.append("今天的其他通知：" + "、".join(others[-6:]) + (f"，更早還有 {len(others) - 6} 則" if len(others) > 6 else ""))
     pending, dropped = notify_outbox.pending(root), notify_outbox.given_up(root, day)
     if pending or dropped:
         lines.append(f"沒送到的目的地：等待補送 {len(pending)} 則、已放棄 {len(dropped)} 則"

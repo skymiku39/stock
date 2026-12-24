@@ -40,13 +40,14 @@ template: |
 | `planned` | 已設計 YAML，管線尚未接線 |
 | `archived` | 已移至 `prompts/archive/`，不再載入 |
 
-## Active Prompt 清單（15 份）
+## Active Prompt 清單（16 份）
 
 | id | status | 用途 |
 |----|--------|------|
 | `analyze_presentation` | active | 解析法說會逐字稿，輸出情緒/Capex/毛利率指引等 |
 | `logic_check` | active | 言行反查：法說語意 vs 籌碼面（`verdict` 欄位） |
 | `extract_etf_holdings` | active | 從投信網頁 HTML/PDF 抽出 ETF／共同基金持股 JSON |
+| `chat_followup` | active | Discord 接續提問（「那聯電呢」）補成一句完整的問題；輸入只有前幾題的問題 |
 | `daily_brief` | active | 每日盤後簡報，整合所有分析結果 |
 | `us_market_brief` | active | 美股盤後 → 台股早盤影響評估 (Markdown 簡報) |
 | `research_ticker` | active | 全自動個股研究（行事曆+法說原文+量化證據+搜尋+新聞 → 結構化 JSON） |
