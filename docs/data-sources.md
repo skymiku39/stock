@@ -21,9 +21,9 @@
 | 除權息結果（歷年現金股利） | TWSE `TWT49U`／TPEx `exDailyQ`（`bot.ex_rights`） | 回測除權息調整；低價股「近 5 年配現金股利年數」（#61，除息日年份；「息」「權息」算有配） | 否 | 可指定區間，一次查五年；上市「權息」列拆不出現金金額（存 NULL）。`--start/--end` 回補時原始回應登錄為 `twse_ex_rights`／`tpex_ex_rights`；每日收集更新今年（回測名單＋低價股名單） |
 | 季報 EPS/三率 | `openapi.twse.com.tw/v1/opendata/t187ap06_L_*` (+ TPEx) | EPS、毛利率/營益率/淨利率（只有最新一季，累計值轉單季） | 否 | 本地 cache `data/fundamentals/<ticker>/quarterlies_raw.json`。營收只認「營業收入」欄（一般業、保險業）；「其他業」那張表（`*_mim`：1409、1718、2207、2905）的欄名是「收入」「支出」，以完整欄名對應成營收（沒有毛利、營業利益，只算得出淨利率）；銀行、金控、證券的「淨收益」「收益」不當營收 |
 | 歷史月營收／季報（回補） | `mopsov.twse.com.tw/nas/t21/{sii,otc}/t21sc03_{民國年}_{月}.csv`、`mopsov.twse.com.tw/mops/web/ajax_t163sb04`（POST） | 指定期間的月營收與累計損益表 | 否 | `python -m bot.financial_history`；預設每次請求間隔 3 秒、重試 3 次；原始檔留在 `data/raw/*_history_*` |
-| 日 K 線 | TWSE `STOCK_DAY` / TPEx `tradingStock` | 技術面 K 線 | 否 | 本地 SQLite `price_history`；上櫃成交量含盤後定價交易（見 `bot.price_crosscheck`） |
+| 日 K 線 | TWSE `STOCK_DAY` / TPEx `tradingStock` | 技術面 K 線 | 否 | 本地 SQLite `price_history`；上櫃成交量含盤後定價與零股（見 `bot.price_crosscheck`） |
 | 全市場單日行情 | TWSE `MI_INDEX`（`type=ALLBUT0999`）／TPEx 上櫃日報（`afterTrading/otc`） | 日 K 交叉核對（`bot.price_crosscheck`）；低價股流動性名單（`bot.lowprice_universe`，收盤價、20 日均量／最低量／均成交值）；低價股篩選報告的 60 日報酬與 ATR 參考欄位（`bot.lowprice_screen`，未還原除權息） | 否 | 原始回應快取在 `data/cache/market_daily/`，任一市場少於 300 檔不存檔，收盤當天 15:00 前抓的也不存檔（上市成交量約 14:45 後才含盤後零股，#73）；逐檔日 K（`STOCK_DAY`）當天 15:00 前抓到的當天那一列同樣不寫入；全市場日報只用來核對與篩選，不寫 `price_history`。上櫃日報成交量不含盤後定價，比逐檔端點少約 0～25% |
-| 全市場收盤均價 | `openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL` | ADR 溢價算現貨 | 否 | yfinance `.TW` |
+| 全市場收盤均價 | `openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL` | ADR 溢價算現貨的最後備援 | 否 | 先用全市場單日行情（與 ADR 同一天的收盤），再用 yfinance `.TW` |
 | 三大法人籌碼 | TWSE OpenAPI (法人/借券/融資) | 籌碼面 | 否 | 本地 cache |
 | 注意股／處置股 | 上市 `twse.com.tw/rwd/zh/announcement/notice`、`/punish`；上櫃 `tpex.org.tw/www/zh-tw/bulletin/attention`、`/disposal`（`bot.trading_alerts`，#63） | 低價股排除價量異常（存 `trading_attention`、`trading_disposal`） | 否 | 可指定區間，一次查完不分頁（回應總數與列數不符就拒收）；沒有文件的網頁 JSON，欄位不符整份拒收。每日收集收最近 14 天（漏收會補）；已有的列不覆寫。`編號` 每天重來，不當鍵。處置區間查詢回傳「處置期間重疊」的公告 |
 | 盤中零股行情 | 上市 `twse.com.tw/rwd/zh/afterTrading/TWTC7U`；上櫃 `tpex.org.tw/www/zh-tw/afterTrading/oddQuote`（`bot.odd_lot`，#70） | 小額（零股）交易好不好成交（存 `odd_lot_daily`，單位是股與元） | 否 | 一天一份全市場檔，可指定日期（2021 年初的資料查得到）；沒有文件的網頁 JSON，欄位不符整份拒收。上市用「合計」列核對加總；回應日期不是查詢日就拒收。休市日上市回「沒有符合條件的資料」、上櫃回空表。不含盤後零股；當天 15:00 前不收 |
@@ -39,7 +39,7 @@
 | 重大訊息（個股即時查詢） | 同上的 `t187ap04_L`，加 `mopsov` 個股歷史 `ajax_t05st02` | `ask`、`stock-auto-research --llm-only`、儀表板按鈕用的個股重大訊息清單 | 否 | `bot.mops_scraper.fetch_material_info`；只在這三處被呼叫時逐檔抓，不是定時收集；遇安全性阻擋會明確標記失敗 |
 | 新聞 | 鉅亨網 cnyes | 題材/情緒 | 否 | 空清單 |
 | 網路搜尋 | DuckDuckGo HTML | 法說/題材研究 | 否 | DDG 目前一律回 HTTP 202 驗證頁；研究流程以 strict 模式偵測，熔斷後略過並在 `WebMaterial.source_status` 與 LLM 素材【來源狀態】標示不可用 |
-| 財經 RSS 訂閱 | 啟用中共 89 個來源（`RSS_FEEDS`，`Feed(name, url, region, lang)`；另有 4 個停用、設定保留在 `ALL_RSS_FEEDS`，見下方「停用的 RSS 來源」）：tw/zh 28（Yahoo 奇摩、經濟日報、自由時報、工商時報、MoneyDJ、中央社、科技新報、DIGITIMES、ETtoday、iThome、天下、鉅亨網、風傳媒、INSIDE、TechOrange、公視、遠見）；us/en 30（CNBC、MarketWatch、WSJ、Bloomberg、Seeking Alpha、NYT、Politico、Fed、TechCrunch、EE Times、Axios、Ars Technica、The Verge）；uk/en 11（BBC、FT、Economist、Sky News、Bank of England、The Register、Independent）；eu/en 6（DW、France 24、Politico EU、ECB、Le Monde 英文版）；asia/en 9（Nikkei Asia、SCMP、Focus Taiwan、Taipei Times、Japan Times、Yonhap、CNA 新加坡、Straits Times）；cn/en 5（新華社英文版、環球時報、CGTN 三個分類，皆為官媒） | 個股新聞補料與原文抓取 (DDG 替代來源) | 否 | 單一 feed 失敗不影響其他；各 feed 狀態記於 `source_status['rss:<名稱>']`；中文 feed 以代號/中文名稱比對，英文 feed 以公司英文簡稱字詞邊界比對（無英文簡稱則 `skipped (no english name)`）；抓取為 stream + 8 秒連線/讀取逾時 + 20 秒總時限 + 5MB 上限，快取於 `data/cache/rss/<name>.xml`（TTL 30 分鐘，失敗時退回過期快取並標 `stale cache`）；raw 以 `rss_feed` 保存；中國官媒見下方「官媒來源」，不含俄羅斯官媒 |
+| 財經 RSS 訂閱 | 啟用中共 88 個來源（`RSS_FEEDS`，`Feed(name, url, region, lang)`；另有 5 個停用、設定保留在 `ALL_RSS_FEEDS`，見下方「停用的 RSS 來源」）：tw/zh 28（Yahoo 奇摩、經濟日報、自由時報、工商時報、MoneyDJ、中央社、科技新報、DIGITIMES、ETtoday、iThome、天下、鉅亨網、風傳媒、INSIDE、TechOrange、公視、遠見）；us/en 30（CNBC、MarketWatch、WSJ、Bloomberg、Seeking Alpha、NYT、Politico、Fed、TechCrunch、EE Times、Axios、Ars Technica、The Verge）；uk/en 11（BBC、FT、Economist、Sky News、Bank of England、The Register、Independent）；eu/en 5（DW、France 24、ECB、Le Monde 英文版）；asia/en 9（Nikkei Asia、SCMP、Focus Taiwan、Taipei Times、Japan Times、Yonhap、CNA 新加坡、Straits Times）；cn/en 5（新華社英文版、環球時報、CGTN 三個分類，皆為官媒） | 個股新聞補料與原文抓取 (DDG 替代來源) | 否 | 單一 feed 失敗不影響其他；各 feed 狀態記於 `source_status['rss:<名稱>']`；中文 feed 以代號/中文名稱比對，英文 feed 以公司英文簡稱字詞邊界比對（無英文簡稱則 `skipped (no english name)`）；抓取為 stream + 8 秒連線/讀取逾時 + 20 秒總時限 + 5MB 上限，快取於 `data/cache/rss/<name>.xml`（TTL 30 分鐘，失敗時退回過期快取並標 `stale cache`）；raw 以 `rss_feed` 保存；中國官媒見下方「官媒來源」，不含俄羅斯官媒 |
 | 國際與地緣政治 | 同上 RSS 來源，以 `config/world_watch.json` 的領導人與主題關鍵字篩選 | 個股研究的【國際與地緣政治】區段（`WebMaterial.world_results`，不併入搜尋結果、不抓原文） | 否 | 分數 = 命中領導人數 × 2 + 命中主題數，≥2 才收；共用 RSS 快取；總結記於 `source_status['world']`；**人名與職位會更換，`world_watch.json` 需定期確認** |
 | 美股/指數/VIX/ADR | yfinance | 跨市場連動 | 否 | TWSE 收盤 fallback；未安裝則「無資料」 |
 | **台指期正逆價差** | `openapi.taifex.com.tw/v1/DailyMarketReportFut` | 期貨領先指標 (正逆價差) | 否 | 抓不到則 macro note 標記、不影響其他分析 |
@@ -66,6 +66,7 @@ RSS 存檔、來源驗證與新鮮度檢查的來源數與失敗數都不算它�
 | `guardian_business`、`guardian_world`（Guardian） | 2026-12-11 | 長期被對方拒絕（HTTP 403） |
 | `euronews_business`（Euronews） | 2026-12-11 | 長期被對方拒絕（HTTP 403） |
 | `nasdaq_markets`（Nasdaq） | 2026-12-23 | 12-17 起每次都連線逾時（讀取 8 秒無回應，換瀏覽器 UA 也一樣）；每 5 分鐘的收集每次白等 8 秒 |
+| `politico_eu`（Politico Europe） | 2026-12-24 | 12-23 17:18 起每次都被對方拒絕（HTTP 403）；美國版 `politico` 不受影響 |
 
 ### 未採用的 RSS 來源（2026-11-16 實測）
 

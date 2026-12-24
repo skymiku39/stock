@@ -110,6 +110,25 @@ def test_daily_chips_cache_only_falls_back_to_latest_saved_trading_day(
     get.assert_not_called()
 
 
+def test_unpublished_chips_are_not_logged_as_a_warning(tmp_path: Path, monkeypatch) -> None:
+    """半夜查當天資料時交易所回空內容：是尚未公布，不是抓取錯誤；過去的日期仍要警告。"""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from bot import chips_fetcher as cf
+
+    monkeypatch.setattr(cf, "now_tw", lambda: dt.datetime(2026, 12, 24, 0, 35))
+    response = SimpleNamespace(status_code=200, content=b"{}", json=lambda: {"stat": "OK"})
+    levels = {}
+    for day in (dt.date(2026, 12, 24), dt.date(2026, 12, 23)):
+        log = Mock()
+        session = SimpleNamespace(get=lambda *a, **k: response)
+        assert cf._fetch_endpoint("block_trade", day, session=session, root=tmp_path,
+                                  use_cache=False, logger=log) is None
+        levels[day.day] = [call.args[0] for call in log.log.call_args_list]
+    assert set(levels[24]) == {cf.logging.INFO} and set(levels[23]) == {cf.logging.WARNING}
+
+
 def test_chips_endpoint_failure_is_not_retried_for_same_session_and_date(
     tmp_path: Path,
 ) -> None:

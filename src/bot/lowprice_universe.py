@@ -11,7 +11,7 @@
 任一市場少於 MIN_QUOTES 檔就不存檔。休市日（回應沒有行情、且日期早於今天 2 天以上）記在
 data/lowprice_universe/non_trading_days.json，之後不再重問。
 
-已知限制：上櫃日報的成交量不含盤後定價，比 price_history 的上櫃成交量少約 0～25%，門檻因此略偏嚴格。
+已知限制：上櫃日報的成交量不含盤後定價與零股，比 price_history 的上櫃成交量少約 0～25%，門檻因此略偏嚴格。
 20 日均量會被單日爆量拉高，所以另外輸出 20 日最低量。
 """
 from __future__ import annotations

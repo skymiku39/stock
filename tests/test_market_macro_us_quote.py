@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from bot import market_macro as mm
+from bot.utils import TW_TZ
 
 LOG = mm.get_logger("test-us-quote")
 SOX = {"2026-12-21": 10125.62, "2026-12-22": 9662.64, "2026-12-23": 9831.26}
@@ -147,3 +148,43 @@ def test_unknown_basis_is_not_sent_as_zero():
     basis = {"futures_price": 37391.0, "spot_price": 0.0, "basis": 0.0, "basis_pct": 0.0, "state": "unknown",
              "asof_date": "20261223", "contract_month": "202701"}
     assert set(macro_view({"futures_basis": basis})["futures_basis"]) == {"contract_month", "futures_price", "asof_date"}
+
+
+def _adr_snapshot(monkeypatch, tmp_path, official):
+    quote = {"price": 200.0, "prev_close": 199.0, "pct_change": 0.5, "volume": 1.0,
+             "source_date": "2026-12-23", "prev_date": "2026-12-22"}
+    now = dt.datetime(2026, 12, 24, 8, 50, tzinfo=TW_TZ)
+    monkeypatch.setattr(mm, "now_tw", lambda: now)
+    monkeypatch.setattr(mm, "_import_yf", lambda: object())
+    monkeypatch.setattr(mm, "_us_quote", lambda *a: dict(quote))
+    monkeypatch.setattr(mm, "_tw_index_quote", lambda *a: dict(quote))
+    monkeypatch.setattr(mm, "_fetch_fx_usdtwd_with_meta", lambda *a: (32.0, "2026-12-23"))
+    monkeypatch.setattr(mm, "fetch_tx_futures_basis", lambda *a, **k: None)
+    # Yahoo 的台股日線晚一天
+    monkeypatch.setattr(mm, "_safe_quote", lambda *a, **k: {**quote, "price": 1000.0, "source_date": "2026-12-22"})
+    asked = []
+
+    def load(root, day, **_kwargs):
+        asked.append(day.isoformat())
+        if official is None:
+            raise ValueError("twse 全市場行情只有 0 檔，可能尚未公布")
+        return official
+
+    monkeypatch.setattr("bot.price_crosscheck.load_market_quotes", load)
+    return mm.fetch_macro_snapshot(root=tmp_path, use_cache=False), asked
+
+
+def test_adr_premium_uses_the_official_close_of_the_same_day(monkeypatch, tmp_path):
+    snap, asked = _adr_snapshot(monkeypatch, tmp_path,
+                                {t: {"close": 1250.0} for t in ("2330", "2303", "3711")})
+    assert asked == ["2026-12-23"]                              # 三檔 ADR 共用一次
+    tsm = next(p for p in snap.adr_premiums if p.adr_symbol == "TSM")
+    assert (tsm.tw_price_twd, tsm.tw_source_date, tsm.tw_source) == (1250.0, "2026-12-23", "twse:MI_INDEX")
+    assert tsm.premium_pct == pytest.approx(2.4)                # 200 × 32 ÷ 5 = 1280
+    assert not [n for n in snap.notes if n.startswith("ADR")]
+
+
+def test_adr_premium_is_still_withheld_when_the_day_has_no_official_close(monkeypatch, tmp_path):
+    snap, asked = _adr_snapshot(monkeypatch, tmp_path, None)
+    assert asked == ["2026-12-23"] and snap.adr_premiums == []
+    assert any("不計算溢價" in n for n in snap.notes)

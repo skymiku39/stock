@@ -473,6 +473,21 @@ def _fetch_tw_close(ticker: str, logger: logging.Logger) -> Optional[float]:
     return price
 
 
+def _official_tw_closes(day: str, logger: logging.Logger, root: Optional[Path]) -> Dict[str, float]:
+    """交易所全市場日報在 day 的收盤價；休市、尚未公布或連不上時回空字典，由呼叫端改用其他來源。"""
+    from bot.price_crosscheck import is_final, load_market_quotes
+
+    try:
+        date = dt.date.fromisoformat(day)
+        if date.weekday() >= 5 or not is_final(date):
+            return {}
+        quotes = load_market_quotes(root or Path.cwd(), date)
+    except Exception as exc:
+        logger.info("%s 的全市場日報讀不到（%s），台股收盤改用其他來源", day, exc)
+        return {}
+    return {ticker: q["close"] for ticker, q in quotes.items() if q.get("close")}
+
+
 def _fetch_tw_close_with_meta(
     ticker: str,
     logger: logging.Logger,
@@ -1050,20 +1065,27 @@ def fetch_macro_snapshot(
         notes.append("USDTWD unavailable；不使用估計匯率")
 
     # ---- ADR 溢價 ----
+    # 台股收盤以交易所日報為準：Yahoo 的台股日線常晚一天，2026-12-22～12-24 三檔 ADR 都因此算不出溢價。
+    official_closes: Dict[str, Dict[str, float]] = {}
     for adr_sym, ratio in ADR_RATIOS.items():
         sq = snap.stocks.get(adr_sym)
         if sq is None or not sq.parent_tw_ticker:
             continue
-        tw_price, tw_source_date, tw_source = _fetch_tw_close_with_meta(
-            sq.parent_tw_ticker, log,
-        )
+        adr_source_date = str(sq.source_date or "")
+        if adr_source_date and adr_source_date not in official_closes:
+            official_closes[adr_source_date] = _official_tw_closes(adr_source_date, log, root)
+        tw_price = official_closes.get(adr_source_date, {}).get(sq.parent_tw_ticker)
+        tw_source_date, tw_source = adr_source_date, "twse:MI_INDEX"
+        if not tw_price:
+            tw_price, tw_source_date, tw_source = _fetch_tw_close_with_meta(
+                sq.parent_tw_ticker, log,
+            )
         if not tw_price or tw_price <= 0:
             continue
         fair_tw = sq.price * snap.usdtwd / ratio if ratio and snap.usdtwd else 0
         if fair_tw <= 0:
             continue
         prem_pct = (fair_tw - tw_price) / tw_price * 100.0
-        adr_source_date = str(sq.source_date or "")
         source_date_map = {
             f"{adr_sym}:adr": adr_source_date,
             f"{adr_sym}:tw": tw_source_date,

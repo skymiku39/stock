@@ -52,10 +52,11 @@ def test_disabled_feeds_are_not_fetched_or_counted_as_failed(tmp_path, monkeypat
     now = dt.datetime(2026, 12, 11, 10, tzinfo=dt.timezone(dt.timedelta(hours=8)))
     monkeypatch.setattr(rss_archive, "now_tw", lambda: now)
     refused = {"guardian_business", "guardian_world", "euronews_business"}
-    disabled = refused | {"nasdaq_markets"}
+    disabled = refused | {"nasdaq_markets", "politico_eu"}
     assert set(ws.DISABLED_RSS_FEEDS) == disabled
     assert all("2026-12-11" in ws.DISABLED_RSS_FEEDS[n] and "403" in ws.DISABLED_RSS_FEEDS[n] for n in refused)
     assert "2026-12-23" in ws.DISABLED_RSS_FEEDS["nasdaq_markets"] and "逾時" in ws.DISABLED_RSS_FEEDS["nasdaq_markets"]
+    assert "2026-12-24" in ws.DISABLED_RSS_FEEDS["politico_eu"] and "403" in ws.DISABLED_RSS_FEEDS["politico_eu"]
     kept = {f.name: f for f in ws.ALL_RSS_FEEDS if f.name in disabled}      # 設定保留，方便日後恢復
     assert set(kept) == disabled
     assert all(not f.enabled and f.disabled_reason and f.url.startswith("https://") for f in kept.values())
