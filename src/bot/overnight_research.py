@@ -21,6 +21,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from bot.backtest_universe import is_common_stock
 from bot.random_entry import percentile
+from bot.utils import now_tw
 
 TRAIN = ("2020-01-02", "2023-12-31")
 VALID = ("2024-01-01", "2026-10-31")
@@ -456,7 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       _pct(row["mean_gross"], 3), f"{row['win_rate']:.3f}", _pct(row["total_return"], 1))
         return 0
     result = evaluate(root, end=args.end)
-    result["generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    result["generated_at"] = now_tw().isoformat(timespec="seconds")
     (out / OUT_REL).mkdir(parents=True, exist_ok=True)
     (out / OUT_REL / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / REPORT_REL).parent.mkdir(parents=True, exist_ok=True)

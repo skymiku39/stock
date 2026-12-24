@@ -56,6 +56,7 @@ LOGIN_TIMEOUT_SECONDS = 180.0
 # 第一次照舊立刻重連（真的斷線時不拖延）；只要收到任何事件就歸零。
 SILENT_BACKOFF = (0, 60, 300, 900, 1800)
 LATENCY_SAMPLES = 5000
+ARCHIVE_FLUSH_SECONDS = 1.0      # tick 存檔最久隔多久把緩衝寫到檔案
 DEFAULT_START = dt.time(8, 30)
 DEFAULT_UNTIL = dt.time(13, 35)
 
@@ -302,11 +303,18 @@ class TickArchive:
         self._queue.put((received.date().isoformat(), symbol, json.dumps(row, ensure_ascii=False)))
 
     def _run(self) -> None:
+        flushed = time.monotonic()
         while True:
+            # 佇列一直有東西時也要定時把緩衝寫出去：訂閱 181 檔後佇列幾乎不會空，
+            # 冷門股的幾筆 tick 會卡在緩衝裡很久，追著存檔讀的行程（當沖模擬盤 #105）就讀不到。
+            if time.monotonic() - flushed >= ARCHIVE_FLUSH_SECONDS:
+                self._flush()
+                flushed = time.monotonic()
             try:
                 item = self._queue.get(timeout=1.0)
             except queue.Empty:
                 self._flush()
+                flushed = time.monotonic()
                 continue
             if item is None:
                 break

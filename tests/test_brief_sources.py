@@ -32,7 +32,7 @@ def test_daily_removes_unproven_inputs_and_records_only_real_evidence(tmp_path):
     assert "fake" not in variables["consensus_signals_json"]
     assert variables["presentation_analyses_json"] == "[]"
     assert variables["chips_summary_json"] == "[]"
-    assert json.loads(variables["macro_summary"])["adr_premiums"] == []
+    assert "adr_premiums" not in json.loads(variables["macro_summary"])
     validate_brief_call(root=tmp_path, task="daily_brief", variables=variables, metadata=metadata)
     variables["presentation_analyses_json"] = '["injected after verification"]'
     with pytest.raises(ValueError, match="differs"):

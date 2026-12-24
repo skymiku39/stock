@@ -1,5 +1,5 @@
 id: intraday_live_review
-version: "1.1"
+version: "1.2"
 description: Manual intraday live review of LLM-mentioned stocks, using refreshed market data to check whether the morning thesis is still valid.
 model_hint: gemini-2.5-flash
 max_output_tokens: 2600
@@ -27,6 +27,9 @@ template: |
   你是台股當沖戰情室的「即時檢討員」。現在時間是 {asof_time}。
 
   請根據早盤 LLM 戰情簡報、早盤題材、目前刷新後的候選股狀態、最新新聞與宏觀資料，做一份「只給當沖決策使用」的即時推演與檢討。
+
+  表格資料的 columns 是欄位名稱，rows 每一列依序是各欄位的值；沒列出的欄位代表沒有資料，不是 0。
+  新聞只列最近幾小時的；更早的已反映在早盤簡報裡。
 
   請務必完成：
   1. 檢討早盤分析是否正確：指出已被驗證、部分失準、需要修正的判斷。

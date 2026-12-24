@@ -38,7 +38,7 @@ def exclusive_run(root):
 
 def verify_saved(root, report, item):
     from bot.foreign_research_sources import read_source
-    from bot.verified_research_batch import MODEL_VIEWS, revalidate, validate_report
+    from bot.verified_research_batch import received_evidence_ids, revalidate, validate_report
     if report.get('input') != item or report.get('conclusions_verified') is not False:
         raise ValueError('saved report input or conclusion status mismatch')
     validate_report(report, item)
@@ -61,13 +61,16 @@ def verify_saved(root, report, item):
                 raise ValueError('full evidence row hash mismatch')
         source, raw = read_source(root, registry.db, report['input_receipt'])
         sent = json.loads(json.loads(raw)['inputs_json'])
-        # 收據可能是較早版本的送出格式（見 MODEL_VIEWS），任一版本對得上就算
-        if source.source != 'verified_research_input' or not any(view([item])[0] in sent for view in MODEL_VIEWS):
+        # 收據可能是較早版本的送出格式（見 MODEL_VIEWS），任一版本對得上就算；只要求連結模型真的看過的來源
+        shown = received_evidence_ids(item, sent)
+        if source.source != 'verified_research_input' or shown is None:
             raise ValueError('model input receipt mismatch')
         runs = registry.db.conn.execute(
             "SELECT run_id FROM llm_runs WHERE status='ok' AND json_extract(metadata_json,'$.input_source_document_id')=?",
             (source.document_id,)).fetchall()
-        expected = {e['evidence_id'] for e in item['sources']}
+        expected = set(shown)
+        if not {o['evidence_id'] for o in report['observations']} <= expected:
+            raise ValueError('observation cites a source the model was not shown')
         if not any(expected <= {e.evidence_id for e in registry.db.list_llm_run_evidence(run['run_id'])} for run in runs):
             raise ValueError('successful model evidence links missing')
 

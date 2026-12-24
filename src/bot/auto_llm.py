@@ -319,6 +319,7 @@ def _format_fundamentals_quant(fund: Any) -> List[str]:
         lines.append(
             f"- 股利 {latest_d.year}: 現金={latest_d.cash_dividend:.2f} "
             f"股票={latest_d.stock_dividend:.2f}"
+            + (f"（{latest_d.coverage_note}，不是全年合計）" if latest_d.coverage_note else "")
         )
     return lines
 

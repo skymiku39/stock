@@ -101,7 +101,7 @@ def test_unavailable_reasons(tmp_path):
     assert "gpt-6-sol 不在這個 Codex 帳號目前可用的清單" in out["note"] and "CODEX_APP_SERVER_MODEL" in out["note"]
 
     _health(tmp_path, reachable=True, authenticated=True, quota_blocked=True,
-            next_retry_epoch=dt.datetime(2026, 12, 20, 9, 30).timestamp())
+            next_retry_epoch=dt.datetime.fromisoformat("2026-12-20T09:30:00+08:00").timestamp())
     assert "額度用完，預計 12-20 09:30" in run()["note"]
 
     _health(tmp_path, reachable=True, authenticated=True, model_supported=True, effort_supported=False)

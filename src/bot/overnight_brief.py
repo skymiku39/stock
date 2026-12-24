@@ -234,7 +234,8 @@ def build_candidates(items: list) -> list:
         score = 2 * n_sources + (2 if tickers else 0) + (1 if topics else 0)
         out.append((score, ts0, {
             "title": rep.get("title", ""), "url": rep.get("url", ""), "feed": rep.get("feed", ""),
-            "published_at": rep.get("published_at") or rep.get("first_seen_at", ""),
+            # 各來源的時區不同（API 新聞是 UTC），統一成中原標準時間
+            "published_at": ts0.astimezone(now_tw().tzinfo).isoformat(timespec="seconds"),
             "desc": rep.get("desc", ""), "feeds": feeds, "source_count": n_sources,
             "related_tickers": tickers, "us_tickers": us_tickers, "topics": topics,
             "score": score,
@@ -316,7 +317,7 @@ def missing_quotes_warning(names: list) -> str:
         return ""
     shown = "、".join(names[:MISSING_QUOTE_NAMES_SHOWN])
     more = f" 等 {len(names)} 項" if len(names) > MISSING_QUOTE_NAMES_SHOWN else ""
-    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有回應，通知上會少這幾行）"
+    return f"{MISSING_QUOTES_PREFIX}{shown}{more}（來源沒有給最新收盤，通知上會少這幾行）"
 
 
 def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str):
@@ -336,6 +337,13 @@ def _market_section(macro_loader: Callable, now: dt.datetime, expected_date: str
         if not market["indices"]:
             raise RuntimeError("沒有拿到任何美股指數")
         market["missing"] = _missing_quotes(snap)  # 警告由 build_brief 排在其他警告之後
+        # 同一則裡混進前一天的漲跌幅會被當成昨晚的（2026-12-23 的 S&P 500 與道瓊仍是 12-21）：不顯示。
+        # VIX 在部分美股休市日仍有報價，不拿它當最新日期。
+        latest = max((r["source_date"] for r in market["indices"] + market["stocks"]
+                      if r["symbol"] != "^VIX"), default="")
+        for group in ("indices", "stocks"):
+            market["missing"] += [r["name"] for r in market[group] if r["source_date"] < latest]
+            market[group] = [r for r in market[group] if r["source_date"] >= latest]
         gspc = snap.indices.get("^GSPC")
         if gspc is not None and gspc.source_date != expected_date:
             warnings.append(
@@ -383,6 +391,37 @@ def notification_text(brief: dict) -> str:
         lines.append(f"模型摘要尚未可用；候選新聞 {n} 則，詳見系統匣或儀表板")
     if brief["warnings"]:
         lines.append(f"注意：{brief['warnings'][0]}")
+    return "\n".join(lines)
+
+
+CORRECTION_PCT = 0.5  # 漲跌幅和已送出的差到幾個百分點就算送錯
+
+
+def quote_corrections(sent: Any, market: dict, expected_date: str) -> list:
+    """比對先前那次與這次的漲跌幅，回傳 [{name, old, new}]。
+
+    同一天重抓後數字變了（來源補上漏掉的日線，或上次還是前一天的行情），表示先前送出的是錯的。
+    日期晚於 expected_date 的是新一天的盤中價，不是更正。
+    """
+    if not isinstance(sent, dict) or sent.get("status") != "ok" or market["status"] != "ok":
+        return []
+    before = {r.get("symbol"): r for r in (sent.get("indices") or []) + (sent.get("stocks") or [])}
+    out = []
+    for row in market["indices"] + market["stocks"]:
+        old = (before.get(row["symbol"]) or {}).get("pct_change")
+        if old is not None and row["source_date"] <= expected_date and abs(old - row["pct_change"]) >= CORRECTION_PCT:
+            out.append({"name": row["name"], "old": round(old, 2), "new": round(row["pct_change"], 2)})
+    return out
+
+
+def correction_text(brief: dict) -> str:
+    lines = [f"更正｜美股隔夜重點（{brief['date'][5:]}）", "先前那則的漲跌幅有誤，請以這則為準："]
+    lines += [f"- {c['name']}：{c['old']:+.2f}% → {c['new']:+.2f}%" for c in brief["correction"]["quotes"]]
+    summary = brief["summary"]
+    if summary.get("status") == "ok" and summary.get("headline"):
+        lines.append(f"重寫後的摘要：{summary['headline']}")
+    else:
+        lines.append("先前的文字摘要是照錯的數字寫的，請忽略。")
     return "\n".join(lines)
 
 
@@ -526,7 +565,11 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
         "summary_notify_results": dict(existing.get("summary_notify_results") or {}),
     }
     previous = existing.get("summary")
-    if isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points"):
+    corrections = quote_corrections(existing.get("market"), market, expected_date)
+    earlier_correction = existing.get("correction") if isinstance(existing.get("correction"), dict) else {}
+    brief["correction"] = {"quotes": corrections, "results": {}} if corrections else earlier_correction
+    if (isinstance(previous, dict) and previous.get("status") == "ok" and previous.get("points")
+            and not corrections):
         brief["summary"] = previous  # 當天已有成功的摘要就沿用，不再花一次模型額度
     elif summarize is not None:
         try:
@@ -618,6 +661,27 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
                 brief["notified_at"] = at
             if has_summary and not brief["summary_notified_at"]:
                 brief["summary_notified_at"] = at
+
+    if notify and brief["correction"].get("quotes"):
+        # 已經收到錯誤數字的頻道才需要更正；這次才收到完整一則的頻道，內容已經是對的
+        results = brief["correction"]["results"]
+        senders = {"telegram": telegram_notifier, "discord": discord_notifier}
+        if default_telegram:
+            from bot.config import Settings
+            from bot.discord_notify import DiscordNotifier
+            from bot.notifier import TelegramNotifier
+            s = Settings()
+            senders = {"telegram": TelegramNotifier(s.telegram_bot_token, s.telegram_chat_id),
+                       "discord": DiscordNotifier(s.discord_bot_token, s.discord_user_id,
+                                                  channel_ids=s.discord_channel_ids)}
+        for channel, sender in senders.items():
+            received = (existing.get("notify_results") or {}).get(channel) == "ok"
+            if not received or results.get(channel) == "ok" or sender is None or not sender.enabled:
+                continue
+            try:
+                results[channel] = "ok" if sender.send_plain(correction_text(brief)) else "failed"
+            except Exception:  # noqa: BLE001 - 通知失敗不能讓工作失敗；下一次執行會再試
+                results[channel] = "failed"
 
     atomic_json(out_dir / f"{day}.json", brief)
     atomic_json(out_dir / "latest.json", brief)

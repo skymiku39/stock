@@ -59,7 +59,7 @@ def test_unattended_retries_resumes_audits_and_quarantines_invalid_inputs(tmp_pa
                 registry.db.conn.execute('INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES (?,?)', (run_id,eid))
             registry.db.conn.commit()
         reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                    'observations': [{'evidence_id': i['sources'][0]['id'], 'field': '營收',
                                       'value': 'wrong' if len(calls)==1 else '100'}]} for i in batch]
         return json.dumps({'reports':reports}), {'test':True}
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
@@ -282,7 +282,7 @@ def test_refused_or_truncated_batch_fails_alone_and_later_batches_still_run(tmp_
                 registry.db.conn.execute("INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES ('ok-run',?)", (eid,))
             registry.db.conn.commit()
         reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                    'observations': [{'evidence_id': i['sources'][0]['id'], 'field': '營收',
                                       'value': '100'}]} for i in batch]
         return json.dumps({'reports': reports}), {}
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
@@ -323,7 +323,7 @@ def _rejection_fixture(tmp_path, monkeypatch, bad):
                 registry.db.conn.execute('INSERT INTO llm_run_evidence(run_id,evidence_id) VALUES (?,?)', (run_id, eid))
             registry.db.conn.commit()
         reports = [{'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-                    'observations': [{'evidence_id': i['sources'][0]['evidence_id'], 'field': '營收',
+                    'observations': [{'evidence_id': i['sources'][0]['id'], 'field': '營收',
                                       'value': 'wrong' if bad(i['ticker'], len(calls)) else '100'}]} for i in batch]
         return json.dumps({'reports': reports}), {}
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)
@@ -662,7 +662,7 @@ def _reuse_fixture(tmp_path, monkeypatch, days=90):
         for i in batch:
             source = next(s for s in i['sources'] if '營收' in s['row'])
             reports.append({'ticker': i['ticker'], 'summary': 'limited', 'limitations': ['historical'],
-                            'observations': [{'evidence_id': source['evidence_id'], 'field': '營收',
+                            'observations': [{'evidence_id': source['id'], 'field': '營收',
                                               'value': source['row']['營收']}]})
         return json.dumps({'reports': reports}), {}
     monkeypatch.setattr(llm_analyzer, 'gemini_call', generate)

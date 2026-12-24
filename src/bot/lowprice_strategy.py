@@ -34,6 +34,7 @@ from bot import factor_research as fr
 from bot.lowprice_factor import LIMIT_MOVE, adjust, make_eligible, read_cache
 from bot.round_metrics import Round
 from bot.stock_db import PriceBar
+from bot.utils import now_tw
 
 FIXED = dict(entry="high52_accel", rs_min=0.6, yoy_min=0.0, high52_days=250)
 AXES = ("max_hold_days", (30, 60, 90)), ("trail_atr", (2.0, 3.0, 4.0))
@@ -133,7 +134,7 @@ def load(root: Path, *, start: str = DATA_START, end: str = "") -> dict:
     from bot.ex_rights import cash_dividend_years
     from bot.smile_curve_backtest import load_ex_rights
     from bot.swing_backtest import load_revenue, open_readonly_db
-    end = end or dt.date.today().isoformat()
+    end = end or now_tw().date().isoformat()
     calendar, bars, markers, volumes = read_cache(root, start, end)
     ok = make_eligible(calendar, volumes)
     db = open_readonly_db(root)

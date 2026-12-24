@@ -5,17 +5,17 @@ import pytest
 
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.verified_research_batch import (
-    MODEL_VIEWS, backlog, collect, dedupe_sec_issuers, matching_rows, model_view, model_view_v1,
+    MODEL_VIEWS, backlog, collect, dedupe_sec_issuers, matching_rows, model_view, model_view_v1, model_view_v2,
     revalidate, validate_report,
 )
 
 
-def test_model_view_keeps_only_evidence_and_row_and_leaves_stored_input_intact():
+def test_model_view_v2_keeps_only_evidence_and_row_and_leaves_stored_input_intact():
     item = {'ticker': 'TSM', 'analysis': {'version': 1, 'input_fingerprint': 'abc', 'status': 'limited'},
             'sources': [{'evidence_id': 'e1', 'row': {'val': 100, 'concept': 'Assets'},
                          'source_document_id': 'doc', 'sha256': 'f' * 64, 'url': 'https://x',
                          'retrieved_at': '2026-12-11T00:00:00+08:00', 'identity': 'CIK1'}]}
-    view = model_view([item])
+    view = model_view_v2([item])
     assert view[0]['sources'] == [{'evidence_id': 'e1', 'row': {'val': 100, 'concept': 'Assets'}}]
     assert view[0]['analysis'] == {'status': 'limited'} and view[0]['ticker'] == 'TSM'
     # The full source record is still there for validation and the audit trail.
@@ -29,22 +29,22 @@ def _sec(eid, **row):
     return {'evidence_id': eid, 'format': 'sec_fact', 'row': {**base, **row}}
 
 
-def test_model_view_drops_sec_identifiers_and_lists_one_issuer_once():
+def test_model_view_v2_drops_sec_identifiers_and_lists_one_issuer_once():
     item = {'ticker': 'TSM', 'sources': [_sec('e1'), _sec('e2', val=90, end='2025-09-30')]}
-    view = model_view([item])[0]
+    view = model_view_v2([item])[0]
     assert view['issuer'] == 'Taiwan Semiconductor'
     assert view['sources'][0]['row'] == {'concept': 'Assets', 'unit': 'USD', 'val': 100, 'end': '2026-09-30'}
     # 兩個發行人時 issuer 留在每一列，不放到 item 上
     mixed = {'ticker': 'X', 'sources': [_sec('e1'), _sec('e2', issuer='Other')]}
-    view = model_view([mixed])[0]
+    view = model_view_v2([mixed])[0]
     assert 'issuer' not in view and view['sources'][1]['row']['issuer'] == 'Other'
     assert 'accn' not in view['sources'][1]['row']
     # 非 SEC 列原封不動（包括任何名為 accn 的欄位）
     domestic = {'ticker': '2330', 'sources': [{'evidence_id': 'd', 'row': {'accn': 'keep', '營收': '1'}}]}
-    assert model_view([domestic])[0]['sources'][0]['row'] == {'accn': 'keep', '營收': '1'}
+    assert model_view_v2([domestic])[0]['sources'][0]['row'] == {'accn': 'keep', '營收': '1'}
 
 
-def test_model_view_drops_monthly_revenue_comparisons_the_row_already_states():
+def test_model_view_v2_drops_monthly_revenue_comparisons_the_row_already_states():
     row = {'資料年月': '11510', '營業收入-當月營收': '110', '營業收入-上月營收': '100',
            '營業收入-上月比較增減(%)': '10.00', '營業收入-去年當月營收': '88'}   # 沒有年增百分比欄
     mom = {'metric': 'monthly_revenue', 'comparison': 'month_over_month', 'change_pct': 10.0,
@@ -55,7 +55,7 @@ def test_model_view_drops_monthly_revenue_comparisons_the_row_already_states():
            'evidence_ids': ['e1', 'e2']}
     item = {'ticker': '2330', 'analysis': {'comparisons': [mom, yoy, sec], 'missing': []},
             'sources': [{'evidence_id': 'd1', 'row': row}]}
-    comparisons = model_view([item])[0]['analysis']['comparisons']
+    comparisons = model_view_v2([item])[0]['analysis']['comparisons']
     # 月增已在 row 裡 → 拿掉；年增 row 沒有百分比 → 保留；其他比較保留、百分比取兩位
     assert comparisons == [yoy, {**sec, 'change_pct': 11.11}]
     assert item['analysis']['comparisons'][2]['change_pct'] == 11.111111111   # 存檔的完整版不動
@@ -67,7 +67,7 @@ def test_report_echoing_the_trimmed_analysis_is_not_rejected():
            '營業收入-上月比較增減(%)': '10.00'}
     item = {'ticker': '2330', 'sources': [{'evidence_id': 'd1', 'source_document_id': 'doc', 'row': row}]}
     item['analysis'] = analyze(item)
-    shown = model_view([item])[0]['analysis']
+    shown = model_view_v2([item])[0]['analysis']
     assert shown != item['analysis']
     report = {'ticker': '2330', 'summary': 's', 'limitations': ['l'], 'analysis': shown,
               'observations': [{'evidence_id': 'd1', 'field': '資料年月', 'value': '11510'}]}
@@ -80,7 +80,7 @@ def test_report_echoing_the_trimmed_analysis_is_not_rejected():
 def test_audit_still_accepts_receipts_saved_with_the_previous_view():
     item = {'ticker': 'TSM', 'analysis': {'version': 1, 'input_fingerprint': 'abc'},
             'sources': [_sec('e1')]}
-    assert MODEL_VIEWS[0] is model_view and model_view_v1 in MODEL_VIEWS
+    assert MODEL_VIEWS[0] is model_view and {model_view_v1, model_view_v2} < set(MODEL_VIEWS)
     old = model_view_v1([item])[0]
     assert old['analysis'] == item['analysis'] and old['sources'][0]['row'] == item['sources'][0]['row']
     assert old != model_view([item])[0]

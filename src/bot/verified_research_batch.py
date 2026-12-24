@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from bot.evidence import make_evidence, persist_evidence_items
+from bot.prompt_inputs import dumps, research_view, restore_observations, sent_evidence_ids
 from bot.source_registry import SourceRegistry, resolve_source_document_path
 from bot.utils import now_tw
 from bot.research_symbols import sec_symbol, supported_ticker
@@ -191,8 +192,10 @@ def _view_analysis(analysis, sources):
     return out
 
 
-def model_view(batch):
-    """Payload sent to the model. Only evidence_id and row are kept per source:
+def model_view_v2(batch):
+    """2026-12-16 版的送出內容（舊的輸入收據用它存的，稽核時仍要認得）。
+
+    Only evidence_id and row are kept per source:
     the model copies values from row, and validate_report matches on evidence_id.
     Wrapper metadata (ids, hashes, urls, cutoffs) stays in the stored inputs.json.
 
@@ -216,8 +219,36 @@ def model_view(batch):
     return view
 
 
+def model_view(batch):
+    """送給模型的內容（2026-12-24 起）：每種資料只給需要的欄位與最近幾期，合成表格。
+
+    欄位、期數與短代號的規則都在 ``bot.prompt_inputs``。完整的 item 仍存在 inputs.json，
+    驗證與稽核都用完整版；模型引用的短代號由 ``restore_observations`` 換回 evidence_id。
+    """
+    return [research_view(item) for item in batch]
+
+
+def input_payload(batch):
+    """一批的送出內容：（prompt 變數, 輸入收據, 實際送出的 evidence_id）。
+
+    收據另外記 evidence_ids：送出內容裡只有短代號，批次結果晚回來時要靠它連結來源。
+    """
+    variables = {'inputs_json': dumps(model_view(batch))}
+    evidence_ids = [e for item in batch for e in sent_evidence_ids(item)]
+    receipt = json.dumps({**variables, 'evidence_ids': evidence_ids}, ensure_ascii=False)
+    return variables, receipt, evidence_ids
+
+
 # 稽核時接受的送出版本：新的在前
-MODEL_VIEWS = (model_view, model_view_v1)
+MODEL_VIEWS = (model_view, model_view_v2, model_view_v1)
+
+
+def received_evidence_ids(item, sent):
+    """收據裡的送出內容（任一版本）讓模型看到這一檔的哪些來源；收據裡沒有這一檔就回 None。"""
+    for view in MODEL_VIEWS:
+        if view([item])[0] in sent:
+            return sent_evidence_ids(item) if view is model_view else [s['evidence_id'] for s in item['sources']]
+    return None
 
 
 def dedupe_sec_issuers(foreign, inputs, exclusions):
@@ -594,9 +625,11 @@ def _record_batch_call(root, entry, text, meta, model):
     回傳 False 表示重新渲染的 prompt 和送出時的雜湊不同（等待期間 prompt 檔被改了）。
     """
     from bot.llm_analyzer import prepare_call, record_call
-    variables = _receipt_variables(root, entry['receipt'])
-    sent = json.loads(variables['inputs_json'])
-    evidence_ids = [s['evidence_id'] for view in sent for s in view['sources']]
+    receipt = _receipt_variables(root, entry['receipt'])
+    variables = {'inputs_json': receipt['inputs_json']}
+    evidence_ids = receipt.get('evidence_ids')
+    if evidence_ids is None:        # 舊版收據：送出內容裡就有完整的 evidence_id
+        evidence_ids = [s['evidence_id'] for view in json.loads(variables['inputs_json']) for s in view['sources']]
     prompt, record_metadata = prepare_call(BATCH_PROMPT_ID, root=root, variables=variables, metadata={
         'task': BATCH_PROMPT_ID, 'evidence_ids': evidence_ids, 'input_source_document_id': entry['receipt']})
     rendered = prompt.render(**dict(variables))
@@ -978,9 +1011,9 @@ def _submit_message_batch(*, root, out, today, attempt_id, source_ref, batch_siz
         batch_id = str(offset // batch_size + 1).zfill(3)
         try:
             revalidate(root, batch)
-            variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
+            variables, receipt_text, _evidence_ids = input_payload(batch)
             with SourceRegistry(root) as registry:
-                receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
+                receipt = registry.capture_document('verified_research_input', receipt_text,
                     source_ref=source_ref + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
             prompt, _metadata = prepare_call(BATCH_PROMPT_ID, root=root, variables=variables, metadata={
                 'task': BATCH_PROMPT_ID, 'input_source_document_id': receipt.document_id})
@@ -1240,9 +1273,10 @@ def _main(argv=None):
             try:
                 if len(matches) != 1:
                     raise ValueError('missing or duplicate ticker output')
-                validate_report(matches[0], item)
+                reply = restore_observations(matches[0], item)
+                validate_report(reply, item)
                 model_fault = False  # 之後是本機的來源稽核與寫檔
-                report = {**matches[0], 'input': item, 'input_receipt': receipt_id,
+                report = {**reply, 'input': item, 'input_receipt': receipt_id,
                           'analysis': item['analysis'], 'conclusions_verified': False,
                           'scope': state['scope'], 'generated_at': now_tw().isoformat()}
                 verify_saved(root, report, item)
@@ -1335,11 +1369,10 @@ def _main(argv=None):
             reached_model = False
             try:
                 revalidate(root, batch)
-                variables = {'inputs_json': json.dumps(model_view(batch), ensure_ascii=False, allow_nan=False)}
+                variables, receipt_text, evidence_ids = input_payload(batch)
                 with SourceRegistry(root) as registry:
-                    receipt = registry.capture_document('verified_research_input', json.dumps(variables, ensure_ascii=False),
+                    receipt = registry.capture_document('verified_research_input', receipt_text,
                         source_ref=(args.source_run or 'explicit') + ':' + attempt_id + ':' + batch_id, suffix='json', kind='llm_input_snapshot')
-                evidence_ids = [s['evidence_id'] for item in batch for s in item['sources']]
                 reached_model = True
                 raw, info = gemini_call('verified_research_batch', client=group_client, root=root,
                     metadata={'task': 'verified_research_batch', 'evidence_ids': evidence_ids,

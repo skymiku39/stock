@@ -510,14 +510,15 @@ def run_intraday(
     if client.enabled and themes and rankings:
         log.info("[6/6] LLM 撰寫戰情簡報 ...")
         try:
+            from bot.prompt_inputs import INTRADAY_CANDIDATE_FIELDS, dumps, rows_table
             top_for_brief = [asdict(r) for r in rankings[:15]]
             raw, info = gemini_call(
                 "intraday_brief",
                 client=client,
                 metadata={"task": "intraday_brief", "asof": today.isoformat()},
                 asof_date=today.isoformat(),
-                themes_json=json.dumps(themes, ensure_ascii=False, indent=2),
-                ranked_candidates_json=json.dumps(top_for_brief, ensure_ascii=False, indent=2),
+                themes_json=dumps(themes),
+                ranked_candidates_json=dumps(rows_table(top_for_brief, INTRADAY_CANDIDATE_FIELDS)),
                 macro_summary=macro_text,
             )
             if raw:

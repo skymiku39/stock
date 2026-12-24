@@ -904,6 +904,7 @@ def run_next_day_watch(
                 "event_focus": report.event_focus,
                 "strong_carry": report.strong_carry_llm,
             }
+            from bot.prompt_inputs import NEXT_DAY_CANDIDATE_FIELDS, dumps, rows_table
             top_for_brief = [asdict(r) for r in rankings[:15]]
             raw, info = gemini_call(
                 "next_day_brief",
@@ -912,8 +913,8 @@ def run_next_day_watch(
                 metadata={"task": "next_day_brief", "mode": mode, "target": target.isoformat()},
                 target_date=target.isoformat(),
                 mode=mode,
-                themes_json=json.dumps(themes_payload, ensure_ascii=False, indent=2),
-                ranked_candidates_json=json.dumps(top_for_brief, ensure_ascii=False, indent=2),
+                themes_json=dumps(themes_payload),
+                ranked_candidates_json=dumps(rows_table(top_for_brief, NEXT_DAY_CANDIDATE_FIELDS)),
                 macro_summary=macro_text,
                 catalyst_text=catalyst_text,
             )

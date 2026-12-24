@@ -1,5 +1,5 @@
 id: daily_brief
-version: "1.4"
+version: "1.5"
 description: 整合 ETF 共識訊號 + 法說會分析 + 籌碼面 + 期貨領先指標，產出當日一頁紙
 model_hint: gemini-2.5-flash
 max_output_tokens: 3000
@@ -28,7 +28,11 @@ template: |
   全程使用繁體中文，重點突出、有數據支撐，不要編造資料。
   只能分析以下已驗證輸入，引用 evidence ID 與來源日期；沒有資料的章節寫「資料不足」。
   不得以自身知識、先前簡報或 excluded 項目補值。缺少欄位不代表零，跨日期持股不可稱為今日資金流。
-  籌碼 observations 為按日期、欄位列出的實際數值（張）；僅比較同一欄位的已知觀測日期。
+  表格資料的 columns 是欄位名稱，rows 每一列依序是各欄位的值；沒列出的欄位代表沒有資料，不是 0。
+  evidence 欄是來源的短代號（E1、E2…），對照「輸入證據」表；引用時寫短代號與來源日期。
+  籌碼表由程式先挑出最近幾天外資與投信買賣超最大的標的，單位是張；omitted_tickers 是沒有列出的檔數，
+  不可說成沒有異動。僅比較同一欄位的已知觀測日期。
+  ETF 共識的 top_holders 只列權重最高的幾檔 ETF（代號 權重%），完整檔數看 etf_count。
 
   ## 輸入證據與排除項目
   {input_provenance_json}
