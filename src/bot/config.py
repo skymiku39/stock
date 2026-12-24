@@ -394,6 +394,10 @@ class Settings(BaseSettings):
     claude_api_batch_poll_seconds: int = Field(default=600, ge=60, le=3600)
     # 台北時間；這個時間之後不再送出新的批次，已送出而還沒結束的批次會被取消、剩下的改走同步
     claude_api_batch_deadline: datetime.time = datetime.time(7, 30)
+    # 每日研究：某一檔的財務資料和前一份報告相比沒有實質改變（只變了出表日期、每日估值、來源檔識別碼）時，
+    # 沿用前一份報告、不送模型；這是那份報告最多可以沿用幾天（從模型產生它的那天起算），0＝停用。
+    # 見 bot/verified_research_batch.py 的 carry_forward。
+    research_reuse_unchanged_days: int = Field(default=90, ge=0, le=366)
 
     # --- 模型用量換算金額（美元／每百萬 token；空白＝不估算。只套用在 Claude 的呼叫；見 bot/llm_log.py）---
     # 不給預設值：價格依模型而異、會變動，要自己到供應商的定價頁查。

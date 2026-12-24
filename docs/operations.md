@@ -1033,6 +1033,15 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - 拒答後援預設開啟（`CLAUDE_API_REFUSAL_FALLBACK=true`）：主模型因安全分類拒答時，API 在同一次呼叫內改用後援模型，實際回答的模型記在 metadata 的 `model`。
 - 日誌與狀態檔不記金鑰。
 
+**資料沒變就沿用前一份報告（`RESEARCH_REUSE_UNCHANGED_DAYS`，預設 90；0＝停用）**：每日研究送模型前，先拿今天收集到的資料和這一檔最近一份報告當時的輸入比對。只差在出表日期、每日估值列（本益比、殖利率、股價淨值比）的數值、來源檔識別碼時，視為沒有新的財務資料：直接沿用那份報告，不送模型。月營收、季報、股利、SEC 財報任何一個欄位不同，或估值從沒有變成有，都照常重送。
+- 沿用的報告保留原本的 `input`、`input_receipt`、`generated_at`（稽核仍對回當時送出的內容），另外多一個 `carried_forward`：`checked_at`（今天檢查的時間）、`from_generated_at`、`current_valuation`（今天的估值列，沒有經過模型）。摘要文字裡的估值數字是報告產生那天的，要看今天的估值讀 `current_valuation`。
+- `status.json` 的 `carried_forward` 是當天沿用的檔數，`summary.txt` 也會寫一行；各檔結果有 `carried_forward: true` 與 `carried_from`。
+- 一份報告從模型產生那天起最多沿用設定的天數，超過就重送一次。舊報告找不到、或它引用的原始檔已經不在（稽核不過）時也會重送。
+- 來源：`data/verified_research_cache/` 裡今天以前、年齡上限內各天的報告，從新的往回比對，最多比 6 份不同的報告（沿用的副本和原件算同一份）。不只看最近一份的原因：每月營收更正重抓那天、或某個官方來源當天沒抓到時，輸入會暫時多幾列或少幾列，隔天回到原樣時要能對回更早那一份。
+- 只有每日研究會沿用（`daily_research` 傳 `--reuse-unchanged`，而且要有 `--execute`）。`auto_research` 與手動執行 `verified_research_batch` 一律照常送模型。
+- 檢查時本機資料庫讀不到（被別的工作鎖住）：那一檔這一輪不送模型、不計入每日失敗上限，結果是 `failed`、`local_busy: true`，下一輪再檢查。
+- 已知限制：櫃買估值列裡的每股股利（`DividendPerShare`）跟著估值列一起不比對，股利改變要靠股利表那一列反映；每月營收更正重抓那天國內標的仍會重送一次；當天所有標的都沿用、沒有任何一檔要送時，不會去收尾前一天還沒結束的 Message Batch（要有至少一檔要送才會執行那段）。
+
 **每日研究改用 Message Batches（選用，#125）**：`CLAUDE_API_BATCH=true` 時，每日研究當天的第一輪改用 Message Batches API 送出（價格是同步呼叫的一半；一般一小時內完成，最長可能 24 小時）。預設關閉；關閉時行為和以前完全相同。
 - 只有每日研究（`python -m bot.daily_research`，每日全追蹤模式下排程的 `research` 工作就是它；會傳 `--message-batch` 給 `verified_research_batch`）、`LLM_PROVIDER=claude`、而且當天還沒有送出或取回過批次時才走批次。`auto_research`、手動執行 `verified_research_batch` 一律同步（它們之後沒有人來輪詢，送出的批次會沒人取回）。拒收、失敗的重送和其他任務（簡報、問答、隔夜重點）也維持同步呼叫。
 - 送出：照舊為每批（8 檔）建立輸入收據，所有批次合成一個 Message Batch（`custom_id` 是 `vr-<attempt_id>-<批次號>`），請求參數和同步呼叫相同（模型、`max_tokens`、adaptive thinking、努力度），但沒有拒答後援（批次不接受 `fallbacks`）。狀態寫在 `data/daily_research/<日期>/verified/pending-batch.json`（批次 ID、每個 `custom_id` 對應的標的、輸入指紋、收據、prompt 雜湊、送出時間）。
