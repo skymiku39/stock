@@ -103,7 +103,9 @@ Stock Lab（`stock-bot`）：本機台股研究工作台。把公開行情、財
   - 清理：#133 已合併（PR #139）留下的 worktree 與本地分支 `claude/fix-133-material-news-collection-a80945` 已刪。
   - `PROGRESS.md` 封存：2026-12-15 以前的「已完成」與過程紀錄原文搬到 `docs/archive/progress-2026-11-06_2026-12-15.md`，本檔 927 → 約 330 行。
   - 待使用者決定：(1) #134–#138 要不要各開 PR 並合併（合併後要重啟排程器）；(2) `feat/133-material-news-collection` 是 #133 的另一份實作（另一個對話做的，1 個未合併 commit），PR #139 已合併同一功能，要不要刪；(3) #140 要不要加一次開盤前的名單收集、合併後要不要回補指數（建議從 2026-11 起）；(4) #102 的文件分支與 #105 照原訂等 12-24 串流實盤後再合。
-- **2026-12-23 傍晚 Discord 私人內容只私訊擁有者（使用者：「私人的那個只發我就好」「庫存都發我，進模擬的都可以發」；分支 `feat/discord-private-routing`，疊在 `integration/notify-2026-12-23` 上，worktree `.claude/worktrees/discord-private-routing`；沒有 issue、還沒合併）**：
+- **2026-12-23 傍晚 Discord 私人內容只私訊擁有者（使用者：「私人的那個只發我就好」「庫存都發我，進模擬的都可以發」；沒有 issue 所以沒開 PR；使用者 12-24 要求合併，merge commit `2d6358a`；分支 `feat/discord-private-routing` 與 `integration/notify-2026-12-23` 及兩者的 worktree 已刪除）**：
+  - 12-24 11:30 合併：先把更新過的整合分支（`1347254`，含 #134～#138 與審查修正）和 master（`9f65e48`）合進這個分支，衝突都是兩邊各加一段、兩邊都保留；合併後全套 **2,859 passed**，再以 merge commit 進 master 並推送。合併時只有盯盤與 `quote_stream` 在跑（`quote_stream` 用到的模組只有 `config.py` 有改，而且是新增欄位）。
+  - 合併後待辦：排程器要重啟才會載入新的 `scheduler.py`（系統異常通知、舊日誌清理這些新工作）；還沒重啟。#134～#138 的 issue 還開著、五個分支與 worktree 還在（另一個對話建立的，內容已全部在 master）。`DISCORD_TRADE_CHANNEL_IDS` 還沒填。
   - 起因：頻道與私訊原本收到完全相同的內容，頻道裡的人會看到券商實際庫存的成本與停損價。
   - 做法：`discord_notify.owner_notifier` 只私訊 `DISCORD_USER_ID` 的第一個人。盯盤提醒、每日研究摘要、系統異常、看門狗通知改用它；`DISCORD_CHANNEL_IDS` 的頻道只剩美股隔夜重點與測試訊息。
   - 模擬盤交易事件：私訊擁有者，另外送到新設定 `DISCORD_TRADE_CHANNEL_IDS`（留空＝只私訊）。決策：另開一個設定、不直接併進 `DISCORD_CHANNEL_IDS`。為什麼：交易事件一天可能很多則（啟動、買賣、收盤、風控擋下），會把隔夜重點洗掉；要同一個頻道填同一個 ID 就好。`SIMULATION=false` 時不看這個設定、一律只私訊（真實部位不公開）。
