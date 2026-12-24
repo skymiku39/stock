@@ -367,6 +367,8 @@ def revalidate(root, items):
 # 另外 232 檔只變了出表日期與每日估值；真的有新財務資料的大約十檔。
 # 沿用的報告保留原本的 input、input_receipt、generated_at（稽核照舊對得上當時送出的內容），
 # 另外加 carried_forward：今天檢查的時間、今天的輸入指紋、今天的估值列（不經過模型）。
+# 只有每日研究會用（--reuse-unchanged 加 --execute）：auto_research 與手動 CLI 是「現在就要一份新的」，
+# 而且它們的輸入範圍不同（沒有 --require-collected-today），不該拿到幾十天前的報告。
 
 
 def _reuse_days(root):
@@ -380,23 +382,36 @@ def _reuse_days(root):
         return 0
 
 
-def _prior_reports(cache_root, today, ticker):
-    """這一檔在今天以前最近一天的快取報告（只看最近那一份：更舊的代表中間資料變過）。"""
+# 往回找舊報告時，最多比對幾份「不同的」報告（沿用的副本和它的原件算同一份）。
+PRIOR_REPORT_LIMIT = 6
+
+
+def _prior_reports(cache_root, today, ticker, max_age_days):
+    """這一檔在今天以前、年齡上限內各天的快取報告，新的在前。
+
+    不只看最近一份：每月營收更正重抓那天（以及某個官方來源當天沒抓到時）輸入會暫時多幾列或少幾列，
+    隔天又回到原樣；只看最近一份的話隔天對不上，會白送第二次。報告是輸入的函數，
+    今天的實質內容和哪一份舊報告的輸入相同，那一份就仍然適用。
+    """
+    from datetime import date, timedelta
     try:
-        days = sorted((d.name for d in Path(cache_root).iterdir() if d.is_dir() and d.name < today), reverse=True)
-    except OSError:
+        oldest = (date.fromisoformat(today) - timedelta(days=max_age_days)).isoformat()
+        days = sorted((d.name for d in Path(cache_root).iterdir()
+                       if d.is_dir() and oldest <= d.name < today), reverse=True)
+    except (OSError, ValueError):
         return
     for day in days:
         path = Path(cache_root) / day / (ticker + '.json')
         if path.exists():
             yield path
-            return
 
 
 def carry_forward(root, item, candidates, today, max_age_days):
     """找一份實質內容相同、仍通過稽核的舊報告；找到就回傳加上 carried_forward 的報告，否則 None。
 
-    candidates 依序是今天輸出目錄的報告、今天的快取、今天以前最近一天的快取。
+    candidates 依序是今天輸出目錄的報告、今天的快取、今天以前各天的快取（新的在前）。
+    讀不到、內容不同、超過年齡、稽核不過的都跳過（呼叫端照常送模型）。資料庫錯誤（sqlite3.Error）
+    不在這裡處理：那不是「資料變了」，呼叫端不該因此付費重送。
     """
     from datetime import date
     from bot.research_analysis import is_valuation_row, material_fingerprint
@@ -404,11 +419,17 @@ def carry_forward(root, item, candidates, today, max_age_days):
     if max_age_days <= 0:
         return None
     wanted = material_fingerprint(item)
+    seen = set()
     for path in candidates:
         try:
             report = json.loads(Path(path).read_text(encoding='utf-8'))
-            generated = date.fromisoformat(str(report['generated_at'])[:10])
-            age = (date.fromisoformat(today) - generated).days
+            stamp = str(report['generated_at'])
+            if stamp in seen:           # 沿用的副本：原件（或另一份副本）已經比對過
+                continue
+            if len(seen) >= PRIOR_REPORT_LIMIT:
+                break
+            seen.add(stamp)
+            age = (date.fromisoformat(today) - date.fromisoformat(stamp[:10])).days
             if not 0 <= age <= max_age_days:
                 continue
             if material_fingerprint(report['input']) != wanted:
@@ -959,6 +980,9 @@ def _main(argv=None):
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--foreign', action='store_true', help='Research the exact previously excluded foreign backlog')
     parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--reuse-unchanged', action='store_true',
+                        help='Daily research only: carry the previous report forward when the financial data is '
+                             'unchanged (RESEARCH_REUSE_UNCHANGED_DAYS)')
     parser.add_argument('--message-batch', action='store_true',
                         help='Daily research only: first round via the Message Batches API when CLAUDE_API_BATCH is on')
     args = parser.parse_args(argv)
@@ -1052,14 +1076,14 @@ def _main(argv=None):
     today = now_tw().date().isoformat()
     rejected_counts = load_rejected_counts(out, today)
     from bot.research_analysis import analyze
-    reuse_days = _reuse_days(root)
+    reuse_days = _reuse_days(root) if args.reuse_unchanged and args.execute else 0
     for ticker in tickers:
         item = {'ticker': ticker, 'sources': inputs[ticker]}
         if ticker in funds:
             item['asset_class'] = 'ETF; fund profile and historical price only, no corporate financial statements'
         item['analysis'] = analyze(item)
         saved = out / 'reports' / (ticker + '.json')
-        carried = None
+        carried = unavailable = None
         if not item['sources']:
             reasons = list(dict.fromkeys(e['reason'] for e in exclusions if e.get('ticker') == ticker))
             state['results'][ticker] = {'status': 'excluded',
@@ -1075,10 +1099,22 @@ def _main(argv=None):
                 state['results'][ticker] = {'status': 'completed', 'reused': True,
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
-                carried = carry_forward(root, item, [saved, cache / (ticker + '.json'),
-                                                     *_prior_reports(cache.parent, today, ticker)],
-                                        today, reuse_days)
-            if carried is not None:
+                if reuse_days:
+                    import sqlite3
+                    try:
+                        carried = carry_forward(root, item, [saved, cache / (ticker + '.json'),
+                                                             *_prior_reports(cache.parent, today, ticker, reuse_days)],
+                                                today, reuse_days)
+                    except sqlite3.Error as exc:
+                        unavailable = exc
+            if unavailable is not None:
+                # 檢查能不能沿用時本機資料庫讀不到（多半是被別的工作鎖住）：這不代表資料變了。
+                # 不送模型（那會為沒變的資料付費）、不計入每日失敗上限，標成 failed 讓下一輪再檢查。
+                state['results'][ticker] = {'status': 'failed', 'local_busy': True,
+                                            'reason': f'unchanged-data check could not read the local database: {unavailable}'}
+                print(f'{ticker}: unchanged-data check could not read the local database ({unavailable}); '
+                      'no model call this round', flush=True)
+            elif carried is not None:
                 write_json(saved, carried)
                 write_json(cache / (ticker + '.json'), carried)
                 state['results'][ticker] = {'status': 'completed', 'reused': True, 'carried_forward': True,

@@ -210,7 +210,8 @@ def run_daily(root, collect_only=False):
         try:
             result = verified(["--root", str(root), "--tickers", *valid,
                                "--output-dir", str(out / "verified"),
-                               "--require-collected-today", "--execute", "--message-batch"])
+                               "--require-collected-today", "--execute", "--message-batch",
+                               "--reuse-unchanged"])
         finally:
             batch_module.on_batch = previous_hook
     summary_path = out / "verified/verification-summary.json"
