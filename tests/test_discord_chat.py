@@ -127,6 +127,13 @@ def test_paid_questions_are_limited_to_allowed_users_and_a_daily_cap(desk):
     assert "月營收成長" in run(desk, "營收如何呢").text
 
 
+def test_no_daily_cap_by_default(desk):
+    assert Settings(_env_file=None).discord_ask_daily_limit == 0
+    desk.settings = desk.settings.model_copy(update={"discord_ask_daily_limit": 0})
+    replies = [run(desk, "營收如何呢").text for _ in range(25)]
+    assert Engine.calls == 25 and all("月營收成長" in r and "還能問" not in r for r in replies)
+
+
 def test_question_uses_the_cheaper_model_setting(desk, monkeypatch):
     seen = {}
     monkeypatch.setattr("bot.llm_analyzer.GeminiClient", lambda **k: seen.update(k) or SimpleNamespace(enabled=False))

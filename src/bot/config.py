@@ -273,7 +273,7 @@ class Settings(BaseSettings):
     discord_channel_dev: str = ""         # 開發紀錄：開發與測試結果（python -m bot.discord_notify --category dev）
     # Discord 聊天室互動（bot.discord_chat）：AI 提問會用到付費模型，預設只有擁有者（DISCORD_USER_ID 第一個人）能用
     discord_ask_user_ids: str = ""        # 另外開放提問的使用者 ID，可用逗號分隔填多個
-    discord_ask_daily_limit: int = Field(default=20, ge=0)  # 全部人合計每天最多幾次；0＝停用提問
+    discord_ask_daily_limit: int = Field(default=0, ge=0)  # 全部人合計每天最多幾次；0＝不限
     # 提問用的 Claude 模型（只在 LLM_PROVIDER=claude 時有效；空白＝用 CLAUDE_API_MODEL）
     discord_ask_claude_model: str = "claude-haiku-5-5"
     # --- 本機通知（Windows 桌面通知，不經外部服務；見 bot/local_notify.py）---

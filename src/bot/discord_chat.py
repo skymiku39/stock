@@ -8,7 +8,7 @@
 誰能用什麼：
 - 查詢指令（報價、個股、公告、研究、隔夜重點）：頻道裡的人都能用，只讀本機已有的資料，不呼叫付費模型。
 - AI 提問（`/問`、@機器人、私訊）：會呼叫付費模型，只開放擁有者（`DISCORD_USER_ID` 的第一個人）與
-  `DISCORD_ASK_USER_IDS` 裡的人，全部合計每天最多 `DISCORD_ASK_DAILY_LIMIT` 次。
+  `DISCORD_ASK_USER_IDS` 裡的人，全部合計每天最多 `DISCORD_ASK_DAILY_LIMIT` 次（預設 0＝不限）。
 - 私人內容（庫存、系統狀態、暫停通知）：只有擁有者，而且在頻道裡只能用斜線指令，回覆只有本人看得到。
 
 只讀資料與控制檔，不登入券商、不下單。不需要 Discord 的 Message Content 特權：
@@ -345,7 +345,7 @@ class Desk:
             lines.append(f"・/{c.name}{f' <{c.option}>' if c.option else ''}：{c.description}")
         lines.append("也可以 @我 或私訊我：只打代號（例如 2330）就回個股整理。")
         if self.may_ask(user_id):
-            lines.append(f"直接打問題就是 AI 提問，今天還能問 {self.asks_left()} 次。")
+            lines.append(f"直接打問題就是 AI 提問。{self._left_note()}")
         return Reply("\n".join(lines))
 
     # ---- AI 提問 ----
@@ -365,16 +365,17 @@ class Desk:
         usage = usage if isinstance(usage, dict) else {}
         return int(usage.get("asks") or 0) if usage.get("date") == self.now().date().isoformat() else 0
 
-    def asks_left(self) -> int:
-        return max(0, self.settings.discord_ask_daily_limit - self._asked_today())
+    def _left_note(self) -> str:
+        limit = self.settings.discord_ask_daily_limit
+        return f"今天還能問 {max(0, limit - self._asked_today())} 次。" if limit else ""
 
-    def _spend_ask(self) -> int:
-        """先扣次數再呼叫模型：中途失敗也算一次，上限才擋得住費用。回傳剩餘次數。"""
-        if self.asks_left() <= 0:
-            raise ChatError(f"今天的 AI 提問已達上限 {self.settings.discord_ask_daily_limit} 次，明天再問；"
+    def _spend_ask(self) -> None:
+        """先記次數再呼叫模型：中途失敗也算一次，設了上限才擋得住費用。"""
+        limit = self.settings.discord_ask_daily_limit
+        if limit and self._asked_today() >= limit:
+            raise ChatError(f"今天的 AI 提問已達上限 {limit} 次，明天再問；"
                             "查詢指令不受影響。")
         atomic_json(self._usage_path, {"date": self.now().date().isoformat(), "asks": self._asked_today() + 1})
-        return self.asks_left()
 
     def _build_engine(self):
         from bot.ask import AskEngine
@@ -392,7 +393,7 @@ class Desk:
             raise ChatError("請在指令後面寫下問題。")
         if not self.settings.llm_enabled:
             raise ChatError("模型沒有設定，現在不能提問；查詢指令仍可使用。")
-        left = self._spend_ask()
+        self._spend_ask()
         engine = self._engine()
         try:
             result = engine.ask(question, scope_type="user", scope_id=f"discord:{user_id}")
@@ -410,7 +411,7 @@ class Desk:
         for c in result.citations[:4]:
             when = f"（{c['as_of']}）" if c.get("as_of") else ""
             lines.append(f"來源：{c['title'][:80]}{when}" + (f" <{c['url']}>" if c.get("url") else ""))
-        lines.append(f"今天還能問 {left} 次。{DISCLAIMER}")
+        lines.append(f"{self._left_note()}{DISCLAIMER}")
         return Reply("\n".join(lines))
 
     # ---- 只有擁有者 ----
