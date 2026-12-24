@@ -141,3 +141,75 @@ def test_default_discord_only_messages_the_owner(tmp_path, monkeypatch):
     settings = SimpleNamespace(discord_bot_token="T", discord_user_id="42,43", discord_channel_ids="700")
     run(tmp_path, {'scheduler': _state('recovering')}, settings=settings, telegram=Channel(), now=NOW)
     assert [(n.user_ids, n.channel_ids) for n in used] == [(["42"], [])]
+
+
+def _drive(statuses, minutes=2):
+    """每 minutes 分鐘一輪，回傳有送出訊息的那幾輪。"""
+    records, sent = {}, []
+    for i, status in enumerate(statuses):
+        text, records = plan({'scheduler': _state(status)}, records, NOW + dt.timedelta(minutes=minutes * i))
+        if text:
+            sent.append(i)
+    return sent
+
+
+def test_alternating_recovering_and_cooldown_is_announced_twice():
+    assert _drive(['recovering', 'starting', 'cooldown'] * 20) == [0, 2]
+    assert _drive(['cooldown', 'recovering'] * 20) == [0]
+    # 24 小時後照常提醒一次，不因為狀態交替而重算
+    assert _drive(['recovering', 'cooldown'] * 25, minutes=60) == [0, 1, 25, 49]
+
+
+def test_blocked_is_announced_once_per_episode():
+    # 啟動指令失敗時 blocked 與 cooldown／recovering 會輪流出現，同一段異常只發第一次
+    assert _drive(['recovering', 'blocked', 'blocked', 'recovering', 'blocked', 'cooldown', 'blocked']) == [0, 1, 5]
+    # 恢復後重新計算
+    assert _drive(['recovering', 'cooldown', 'healthy', 'recovering', 'cooldown']) == [0, 1, 2, 3, 4]
+
+
+def test_quiet_status_change_is_saved(tmp_path):
+    channel = Channel()
+    for status in ('blocked', 'recovering', 'blocked'):
+        run(tmp_path, {'scheduler': _state(status)}, settings=SimpleNamespace(),
+            telegram=channel, discord=Channel(enabled=False), now=NOW)
+    assert len(channel.sent) == 1 and _records(tmp_path)['scheduler']['status'] == 'blocked'
+
+
+def test_record_is_written_before_the_next_channel(tmp_path):
+    class Killed(BaseException):
+        """模擬行程在送第二個頻道時被結束。"""
+
+    services = {'scheduler': _state('recovering')}
+    telegram = Channel()
+    with pytest.raises(Killed):
+        run(tmp_path, services, settings=SimpleNamespace(), telegram=telegram,
+            discord=Channel(error=Killed()), now=NOW)
+    assert _records(tmp_path)['scheduler']['status'] == 'recovering'
+    run(tmp_path, services, settings=SimpleNamespace(), telegram=telegram, discord=Channel(), now=NOW)
+    assert len(telegram.sent) == 1
+
+
+@pytest.mark.parametrize('ok', [True, False])
+def test_send_budget_skips_remaining_channel_and_starts_with_it_next_time(tmp_path, ok):
+    seconds = [0.0]
+
+    class Slow(Channel):
+        def send_plain(self, text):
+            seconds[0] += watchdog_notify.SEND_BUDGET_SECONDS
+            return super().send_plain(text)
+
+    def tick(status, telegram, discord):
+        run(tmp_path, {'scheduler': _state(status)}, settings=SimpleNamespace(),
+            telegram=telegram, discord=discord, now=NOW, clock=lambda: seconds[0])
+
+    telegram, discord = Slow(ok=ok), Channel()
+    tick('recovering', telegram, discord)
+    assert len(telegram.sent) == 1 and discord.sent == []
+    assert ('scheduler' in _records(tmp_path)) is ok
+    order = []
+    telegram.send_plain = lambda text: order.append('telegram') or True
+    discord.send_plain = lambda text: order.append('discord') or True
+    tick('blocked', telegram, discord)
+    assert order == ['discord', 'telegram']
+    tick('healthy', telegram, discord)
+    assert order[2:] == ['telegram', 'discord'] and _records(tmp_path) == {}

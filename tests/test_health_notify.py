@@ -128,7 +128,8 @@ def test_which_jobs_and_checks_count(tmp_path, checks):
     checks.extend([_check("排程工作"), _check("日 K", "warn"), _check("月營收", "ok"),
                    _check("磁碟空間", "warn", "剩 10 GB"), _check("模型服務", "warn", "被擋"),
                    _check("籌碼", "fail", "y" * 500)])
-    problems = hn.collect_problems(tmp_path, None, NOW)
+    problems, held, inactive = hn.collect_problems(tmp_path, None, NOW)
+    assert not held and not inactive
     assert set(problems) == {"job:macro", "job:company", "check:磁碟空間", "check:模型服務", "check:籌碼"}
     assert problems["job:macro"] == "工作 macro：failed（" + "x" * 160 + "）"
     assert "timed_out" in problems["job:company"]
@@ -175,8 +176,9 @@ def test_scheduler_job(tmp_path):
     assert found.module == "bot.health_notify" and found.interval_min == 20
     assert found.market_hours_only is False and found.extra_args == ["--root", str(tmp_path)]
     assert job(scheduler_health_notify_enabled=False) is None
-    with pytest.raises(ValueError):
-        Settings(_env_file=None, scheduler_health_notify_interval_min=4)
+    assert job(scheduler_health_notify_interval_min=0) is None
+    assert job(scheduler_health_notify_interval_min=-1) is None
+    assert job(scheduler_health_notify_interval_min=1).interval_min == 5
 
 
 @pytest.mark.parametrize("state", ["running", "busy", "interrupted", "blocked"])
@@ -208,9 +210,10 @@ def test_job_that_retries_before_being_announced_stays_silent(tmp_path, checks):
     _jobs(tmp_path, {"macro": _failed()})
     _run(tmp_path, tg, dc)
     _jobs(tmp_path, {"macro": {"state": "running", "started_at": NOW.isoformat()}})
-    assert _run(tmp_path, tg, dc, 0.25) == "" and _saved(tmp_path) == {}
+    assert _run(tmp_path, tg, dc, 0.25) == ""
+    assert _saved(tmp_path)["job:macro"]["notified_at"] == ""  # 還不知道結果：留著紀錄
     _jobs(tmp_path, {"macro": {"state": "succeeded", "finished_at": NOW.isoformat()}})
-    assert _run(tmp_path, tg, dc, 0.5) == "" and not tg.sent
+    assert _run(tmp_path, tg, dc, 0.5) == "" and not tg.sent and _saved(tmp_path) == {}
 
 
 def test_notified_job_removed_from_status_file_counts_as_recovered(tmp_path, checks):
@@ -246,3 +249,100 @@ def test_default_discord_only_messages_the_owner(tmp_path, checks, monkeypatch):
     for hours in (0.0, 0.25):
         hn.run(tmp_path, settings=settings, telegram=Chan(), now=NOW + dt.timedelta(hours=hours))
     assert [(n.user_ids, n.channel_ids) for n in used] == [(["42"], [])]
+
+
+@pytest.mark.parametrize("state", ["running", "busy", "interrupted", "blocked"])
+def test_job_alternating_between_failed_and_retrying_is_announced_once(tmp_path, checks, state):
+    tg, dc = Chan(), Chan()
+    sent_after = []
+    for i in range(8):
+        _jobs(tmp_path, {"macro": _failed() if i % 2 == 0 else {"state": state, "started_at": NOW.isoformat()}})
+        _run(tmp_path, tg, dc, i * 0.25)
+        sent_after.append(len(tg.sent))
+    assert sent_after == [0, 0, 1, 1, 1, 1, 1, 1]
+    assert "新異常：\n- 工作 macro：failed（boom）" in tg.sent[0]
+
+
+@pytest.mark.parametrize("content", [None, "{ broken", "[]", "{}", '{"state": "running"}', '{"jobs": null}'])
+def test_unreadable_status_file_leaves_job_records_untouched(tmp_path, checks, content):
+    tg, dc = Chan(), Chan()
+    _jobs(tmp_path, {"research": _failed()})
+    _run(tmp_path, tg, dc)
+    _run(tmp_path, tg, dc, 0.25)
+    _jobs(tmp_path, {"research": _failed(), "macro": _failed()})  # macro 只看到一次
+    _run(tmp_path, tg, dc, 0.5)
+    before = _saved(tmp_path)
+    assert set(before) == {"job:research", "job:macro"} and len(tg.sent) == 1
+    path = tmp_path / "data/scheduler_status.json"
+    path.unlink() if content is None else path.write_text(content, encoding="utf-8")
+    checks.append(_check("日 K"))
+    assert _run(tmp_path, tg, dc, 30) == ""  # 不發恢復、新異常，也不提醒
+    after = _saved(tmp_path)
+    assert after.pop("check:日 K")["notified_at"] == "" and after == before
+    text = _run(tmp_path, tg, dc, 30.25)  # 新鮮度那一半照常
+    assert "日 K" in text and "工作" not in text
+
+
+def test_heartbeat_is_not_recovered_while_status_file_is_missing(tmp_path, checks):
+    tg, dc = Chan(), Chan()
+    _jobs(tmp_path, {})
+    checks.append(_check("排程器心跳"))
+    _run(tmp_path, tg, dc)
+    _run(tmp_path, tg, dc, 0.25)
+    checks[:] = [_check("排程器", detail="找不到 data/scheduler_status.json")]  # 這時不會檢查心跳
+    assert _run(tmp_path, tg, dc, 0.5) == "" and "check:排程器心跳" in _saved(tmp_path)
+    checks.clear()
+    assert "已恢復：\n- 排程器心跳" in _run(tmp_path, tg, dc, 0.75)
+
+
+def _stale(state, days=20, **extra):
+    return {"state": state, "started_at": NOW.isoformat(),
+            "last_success_at": (NOW - dt.timedelta(days=days)).isoformat(), **extra}
+
+
+@pytest.mark.parametrize("state", ["running", "busy", "partial"])
+def test_job_without_success_for_days_is_announced_reminded_and_recovered(tmp_path, checks, state):
+    tg, dc = Chan(), Chan()
+    _jobs(tmp_path, {"research": _stale(state), "macro": _stale("running", days=0)})
+    assert _run(tmp_path, tg, dc) == "" and set(_saved(tmp_path)) == {"stale_job:research"}
+    assert "- 工作 research：已 20 天沒有成功" in _run(tmp_path, tg, dc, 0.25)
+    assert _run(tmp_path, tg, dc, 0.5) == ""
+    assert "仍未解決" in _run(tmp_path, tg, dc, 24.25)
+    _jobs(tmp_path, {"research": _stale("succeeded", days=0)})
+    assert "已恢復：\n- 工作 research：已" in _run(tmp_path, tg, dc, 24.5) and _saved(tmp_path) == {}
+
+
+def test_stale_job_is_not_listed_twice_and_does_not_flap_when_it_fails(tmp_path, checks):
+    tg, dc = Chan(), Chan()
+    _jobs(tmp_path, {"research": _stale("failed", error="boom")})
+    _run(tmp_path, tg, dc)
+    assert set(_saved(tmp_path)) == {"job:research"}  # 失敗已經會通知
+    root = tmp_path / "other"
+    _jobs(root, {"research": _stale("running")})
+    _run(root, tg, dc)
+    _run(root, tg, dc, 0.25)
+    _jobs(root, {"research": _stale("failed", error="boom")})
+    assert _run(root, tg, dc, 0.5) == ""  # 失敗不等於「太久沒成功」已恢復
+    assert _saved(root)["stale_job:research"]["notified_at"]
+
+
+def test_disabled_job_is_ignored_and_dropped_silently(tmp_path, checks):
+    tg, dc = Chan(), Chan()
+    settings = Settings(_env_file=None, scheduler_macro_interval_min=0)
+    _jobs(tmp_path, {"macro": _failed()})
+    hn.run(tmp_path, settings=settings, telegram=tg, discord=dc, now=NOW)
+    assert _saved(tmp_path) == {}
+    _run(tmp_path, tg, dc)  # 還啟用時通知過
+    _run(tmp_path, tg, dc, 0.25)
+    assert len(tg.sent) == 1
+    assert hn.run(tmp_path, settings=settings, telegram=tg, discord=dc, now=NOW + dt.timedelta(hours=30)) == ""
+    assert _saved(tmp_path) == {} and len(tg.sent) == 1
+
+
+def test_job_without_activity_for_two_weeks_is_dropped_without_recovery(tmp_path, checks):
+    tg, dc = Chan(), Chan()
+    _jobs(tmp_path, {"macro": _failed()})
+    _run(tmp_path, tg, dc)
+    _run(tmp_path, tg, dc, 0.25)
+    text = _run(tmp_path, tg, dc, 15 * 24)
+    assert "已恢復" not in text and "job:macro" not in _saved(tmp_path)
