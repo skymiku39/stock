@@ -455,6 +455,8 @@ def _write_daily_summary(root, state):
              f"{_breakdown_text(state)}，待完成 {len(state.get('pending', []))}。",
              f"研究條件齊備：{state.get('research_completed', 0)} / {state.get('requested', 0)}；"
              f"不同資料組：{state.get('unique_input_sets', 0)}。"]
+    if state.get("carried_forward"):
+        lines.append(f"其中 {state['carried_forward']} 檔財務資料沒有實質改變，沿用前一份報告（沒有送模型）。")
     capped = state.get("rejected_capped") or []
     if capped:
         lines.append(f"{len(capped)} 檔當天拒收已達上限（停到隔天或資料更新，不再送模型）："

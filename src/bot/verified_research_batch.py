@@ -361,6 +361,71 @@ def revalidate(root, items):
 
 
 # ----------------------------------------------------------------------
+# 資料沒變就沿用前一份報告（RESEARCH_REUSE_UNCHANGED_DAYS）
+# ----------------------------------------------------------------------
+# 為什麼：2026-12-23 一天 448 檔全部重送（約 US$25），其中 181 檔的輸入和前一天一字不差，
+# 另外 232 檔只變了出表日期與每日估值；真的有新財務資料的大約十檔。
+# 沿用的報告保留原本的 input、input_receipt、generated_at（稽核照舊對得上當時送出的內容），
+# 另外加 carried_forward：今天檢查的時間、今天的輸入指紋、今天的估值列（不經過模型）。
+
+
+def _reuse_days(root):
+    """沿用的天數上限（0＝停用）。設定讀不到時停用：寧可多送，不要因為設定壞掉而沿用。"""
+    try:
+        from bot.config import Settings
+        return max(0, int(Settings(_env_file=str(Path(root) / '.env')).research_reuse_unchanged_days))
+    except Exception as exc:
+        print(f'WARNING: cannot read RESEARCH_REUSE_UNCHANGED_DAYS ({type(exc).__name__}: {exc}); '
+              'unchanged-input reuse is off for this run', flush=True)
+        return 0
+
+
+def _prior_reports(cache_root, today, ticker):
+    """這一檔在今天以前最近一天的快取報告（只看最近那一份：更舊的代表中間資料變過）。"""
+    try:
+        days = sorted((d.name for d in Path(cache_root).iterdir() if d.is_dir() and d.name < today), reverse=True)
+    except OSError:
+        return
+    for day in days:
+        path = Path(cache_root) / day / (ticker + '.json')
+        if path.exists():
+            yield path
+            return
+
+
+def carry_forward(root, item, candidates, today, max_age_days):
+    """找一份實質內容相同、仍通過稽核的舊報告；找到就回傳加上 carried_forward 的報告，否則 None。
+
+    candidates 依序是今天輸出目錄的報告、今天的快取、今天以前最近一天的快取。
+    """
+    from datetime import date
+    from bot.research_analysis import is_valuation_row, material_fingerprint
+    from bot.verified_research_audit import verify_saved
+    if max_age_days <= 0:
+        return None
+    wanted = material_fingerprint(item)
+    for path in candidates:
+        try:
+            report = json.loads(Path(path).read_text(encoding='utf-8'))
+            generated = date.fromisoformat(str(report['generated_at'])[:10])
+            age = (date.fromisoformat(today) - generated).days
+            if not 0 <= age <= max_age_days:
+                continue
+            if material_fingerprint(report['input']) != wanted:
+                continue
+            original = {k: v for k, v in report.items() if k != 'carried_forward'}
+            verify_saved(root, original, original['input'])
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            continue
+        return {**original, 'carried_forward': {
+            'checked_at': now_tw().isoformat(), 'from_generated_at': report['generated_at'],
+            'material_fingerprint': wanted, 'current_input_fingerprint': item['analysis']['input_fingerprint'],
+            'current_valuation': [{'evidence_id': s['evidence_id'], 'row': s['row']}
+                                  for s in item['sources'] if is_valuation_row(s)]}}
+    return None
+
+
+# ----------------------------------------------------------------------
 # Message Batches（CLAUDE_API_BATCH，#125）：當天第一輪的研究整批送出，半價
 # ----------------------------------------------------------------------
 # 狀態檔在輸出目錄（每日研究是 data/daily_research/<日期>/verified/）。status：
@@ -987,14 +1052,14 @@ def _main(argv=None):
     today = now_tw().date().isoformat()
     rejected_counts = load_rejected_counts(out, today)
     from bot.research_analysis import analyze
+    reuse_days = _reuse_days(root)
     for ticker in tickers:
         item = {'ticker': ticker, 'sources': inputs[ticker]}
         if ticker in funds:
             item['asset_class'] = 'ETF; fund profile and historical price only, no corporate financial statements'
         item['analysis'] = analyze(item)
-        if item['sources']:
-            prepared.append(item)
         saved = out / 'reports' / (ticker + '.json')
+        carried = None
         if not item['sources']:
             reasons = list(dict.fromkeys(e['reason'] for e in exclusions if e.get('ticker') == ticker))
             state['results'][ticker] = {'status': 'excluded',
@@ -1010,6 +1075,16 @@ def _main(argv=None):
                 state['results'][ticker] = {'status': 'completed', 'reused': True,
                                             'evidence_count': len(item['sources'])}
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                carried = carry_forward(root, item, [saved, cache / (ticker + '.json'),
+                                                     *_prior_reports(cache.parent, today, ticker)],
+                                        today, reuse_days)
+            if carried is not None:
+                write_json(saved, carried)
+                write_json(cache / (ticker + '.json'), carried)
+                state['results'][ticker] = {'status': 'completed', 'reused': True, 'carried_forward': True,
+                                            'carried_from': carried['carried_forward']['from_generated_at'],
+                                            'evidence_count': len(carried['input']['sources'])}
+            elif state['results'].get(ticker, {}).get('status') != 'completed':
                 entry = rejected_entry(rejected_counts, ticker, item['analysis']['input_fingerprint'])
                 if rejected_total(rejected_counts, ticker) >= TICKER_REJECTED_DAILY_LIMIT:
                     state['results'][ticker] = capped_ticker_result(rejected_counts, ticker)
@@ -1029,6 +1104,9 @@ def _main(argv=None):
                 else:
                     pending.append(item)
                     state['results'][ticker] = {'status': 'pending'}
+        if item['sources']:
+            # 沿用的報告在稽核時要對回它當時送出的輸入，所以 inputs.json 記的是那一份。
+            prepared.append(carried['input'] if carried is not None else item)
         if saved.exists() and state['results'][ticker]['status'] != 'completed':
             archived = out / 'attempts' / attempt_id / 'reports' / saved.name
             archived.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,7 +1116,10 @@ def _main(argv=None):
     summarize(root, out, state)
     reused = sum(r['status'] == 'completed' for r in state['results'].values())
     excluded_count = sum(r['status'] == 'excluded' for r in state['results'].values())
-    print(f'Requested {len(tickers)}; pending {len(pending)}; reused {reused}; excluded {excluded_count}', flush=True)
+    carried_count = sum(bool(r.get('carried_forward')) for r in state['results'].values())
+    print(f'Requested {len(tickers)}; pending {len(pending)}; reused {reused}'
+          + (f' (unchanged data, previous report carried forward: {carried_count})' if carried_count else '')
+          + f'; excluded {excluded_count}', flush=True)
     if not args.execute or not pending:
         summary = summarize(root, out, state)
         if any(r['status'] == 'verification_failed' for r in state['results'].values()):

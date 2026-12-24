@@ -42,6 +42,40 @@ def input_fingerprint(item):
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
 
 
+# 每天都會變、但不代表公司有新資料的內容：官方表格的出表日期，以及跟著股價變動的估值列。
+# 'Date' 是櫃買 OpenAPI 的出表日期（季報列的期間在 Year／Season，估值列整列不看）；
+# 只套用在國內官方列（沒有 format 的來源），國外與基金來源的欄位一律照原樣比對。
+VOLATILE_ROW_FIELDS = ('出表日期', 'Date')
+VALUATION_FIELDS = ('PEratio', 'PBratio', 'DividendYield', 'PriceEarningRatio', 'PriceBookRatio', 'YieldRatio')
+
+
+def is_valuation_row(source):
+    """國內每日估值列（本益比、殖利率、股價淨值比）；其他來源格式不算。"""
+    return not source.get('format') and any(k in source.get('row', {}) for k in VALUATION_FIELDS)
+
+
+def material_fingerprint(item):
+    """這檔「實質內容」的指紋：兩天的指紋相同＝沒有新的財務資料，可以沿用前一份報告。
+
+    和 input_fingerprint 的差別：不看來源文件的識別碼（官方檔每天重抓，識別碼跟著變）、
+    不看國內官方列的出表日期、不看每日估值列的數值。估值列只留「有沒有」與研究目標是否達成，
+    所以估值從沒有變成有（或反過來）仍算改變。其餘欄位一個字不同就算改變。
+    """
+    rows = []
+    for source in item.get('sources', []):
+        if is_valuation_row(source):
+            continue
+        row = source['row']
+        if not source.get('format'):
+            row = {k: v for k, v in row.items() if k not in VOLATILE_ROW_FIELDS}
+        rows.append(json.dumps({'format': source.get('format', ''), 'row': row},
+                               ensure_ascii=False, sort_keys=True))
+    analysis = analyze(item)
+    payload = {'ticker': item.get('ticker'), 'asset_class': item.get('asset_class', ''),
+               'kind': analysis['kind'], 'missing': analysis['missing'], 'rows': sorted(rows)}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 def _sec_comparisons(sources):
     groups = defaultdict(list)
     for source in sources:

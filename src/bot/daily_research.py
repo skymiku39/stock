@@ -56,6 +56,9 @@ def _tally(state, tickers):
     """由 state["results"] 重算各項計數；開始分析、每批結束、整輪結束都用同一套算法。"""
     results = state["results"]
     state["completed"] = sum(v.get("status") == "completed" for v in results.values())
+    # 其中資料沒有實質改變、沿用前一份報告而沒有送模型的檔數
+    state["carried_forward"] = sum(v.get("status") == "completed" and bool(v.get("carried_forward"))
+                                   for v in results.values())
     state["excluded"] = [t for t, v in results.items() if v.get("status") == "excluded"]
     # 排除分兩種：重跑也不會變的（沒有來源、同公司重複代號）不算待完成；
     # 其餘的排除（連線逾時、當天沒收集到、解析失敗）下一輪會再試，仍算待完成。
@@ -168,11 +171,16 @@ def run_daily(root, collect_only=False):
     for ticker in valid:
         try:
             report = json.loads((out / "verified/reports" / (ticker + ".json")).read_text(encoding="utf-8"))
-            if not report.get("generated_at", "").startswith(date):
+            # 沿用的報告（資料沒變、沒有重送模型）保留原本的 generated_at，今天檢查過的時間在 carried_forward。
+            carried = report.get("carried_forward") or {}
+            if not (report.get("generated_at", "").startswith(date)
+                    or str(carried.get("checked_at", "")).startswith(date)):
                 continue
-            verify_saved(root, report, report["input"])
+            verify_saved(root, {k: v for k, v in report.items() if k != "carried_forward"}, report["input"])
             analysis = analyze(report["input"])
             accepted[ticker] = {"status": "completed", "reused": True,
+                                **({"carried_forward": True, "carried_from": carried.get("from_generated_at")}
+                                   if carried else {}),
                                 "research_ready": analysis["research_ready"],
                                 "missing_objectives": analysis["missing"],
                                 "input_fingerprint": analysis["input_fingerprint"]}
