@@ -115,9 +115,16 @@ def _weekday_only(job: Any) -> bool:
     return bool(job.run_once_per_day or job.window_start is not None or job.market_hours_only)
 
 
-def _known(status: dict, name: str, runs: Dict[str, list]) -> bool:
+def _up_to_date(root: Path, status: dict) -> bool:
+    """正在跑的排程器是不是用目前的程式與設定啟動的（是的話，每個該有的工作都已經載入）。"""
+    from bot.runtime_state import scheduler_restart_reasons
+    runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else {}
+    return bool(runtime.get("loaded")) and not scheduler_restart_reasons(root, status)
+
+
+def _known(status: dict, name: str, runs: Dict[str, list], up_to_date: bool) -> bool:
     """正在跑的排程器有沒有這個工作。新增的工作要重啟排程器才會載入，在那之前沒跑是預期中的。"""
-    return name in (status.get("jobs") or {}) or name in runs
+    return up_to_date or name in (status.get("jobs") or {}) or name in runs
 
 
 def missing_jobs(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]:
@@ -130,11 +137,11 @@ def missing_jobs(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]:
     jobs = [j for j in enabled_jobs(root, settings) if j.name != "health_notify" and not j.report_kind]
     runs = job_runs(root, day, [j.name for j in jobs if j.window_start is not None])
     started = _time((status.get("config") or {}).get("started_at"))
-    tz = now.tzinfo
+    tz, current = now.tzinfo, _up_to_date(root, status)
     missing: Dict[str, str] = {}
     for job in jobs:
         state = states.get(job.name) if isinstance(states.get(job.name), dict) else {}
-        if (not _known(status, job.name, runs) or state.get("state") in {"running", "failed", "timed_out"}
+        if (not _known(status, job.name, runs, current) or state.get("state") in {"running", "failed", "timed_out"}
                 or _paused(root, job.name)):
             continue
         if job.window_start is not None:
@@ -315,10 +322,11 @@ def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> st
     states = status.get("jobs") or {}
     runs = job_runs(root, day)
     groups: Dict[str, List[str]] = {}
+    current = _up_to_date(root, status)
     for job in enabled_jobs(root, settings):
         state = states.get(job.name) if isinstance(states.get(job.name), dict) else {}
         group, note = _classify(job, runs.get(job.name, []), state, day, now,
-                                _known(status, job.name, runs), _paused(root, job.name))
+                                _known(status, job.name, runs, current), _paused(root, job.name))
         groups.setdefault(group, []).append(label(job.name) + (f"（{note}）" if note else ""))
     late = "（補送）" if day != now.date() else ""
     trouble = len(groups.get("failed", [])) + len(groups.get("missing", []))

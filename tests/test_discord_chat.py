@@ -69,10 +69,10 @@ def run(desk, text, user=OWNER, private=True):
 
 def test_text_is_routed_to_commands_tickers_or_questions():
     parsed = {t: (chat.parse_text(t)[0].name, chat.parse_text(t)[1]) for t in (
-        "2330", "2330 1101", "報價 台積電", "/公告", "", "台積電營收如何", "報價")}
+        "2330", "2330 1101", "報價 台積電", "/公告", "", "台積電營收如何", "報價", "Help", "選單")}
     assert parsed == {"2330": ("個股", "2330"), "2330 1101": ("報價", "2330 1101"), "報價 台積電": ("報價", "台積電"),
                       "/公告": ("公告", ""), "": ("說明", ""), "台積電營收如何": ("問", "台積電營收如何"),
-                      "報價": ("問", "報價")}
+                      "報價": ("報價", ""), "Help": ("說明", ""), "選單": ("說明", "")}
 
 
 def test_registered_commands_fit_discord_limits():
@@ -166,11 +166,14 @@ class Now:
 
 class FakeRest:
     def __init__(self):
-        self.calls = []
+        self.calls, self.broken = [], ""
 
     def call(self, method, path, body=None):
+        return self.send(method, path, body) is not None
+
+    def send(self, method, path, body=None):
         self.calls.append((method, path, body))
-        return True
+        return None if self.broken and self.broken in path else {"id": f"m{len(self.calls)}"}
 
 
 @pytest.fixture
@@ -210,6 +213,100 @@ def test_only_direct_messages_and_real_mentions_get_a_reply(dispatcher):
     sent = dispatcher.rest.calls[-1]
     assert sent[1] == "/channels/c/messages" and sent[2]["message_reference"]["message_id"] == "4"
     assert sent[2]["allowed_mentions"] == {"parse": []} and "台積電" in sent[2]["content"]
+
+
+# ---------------------------------------------------------------- 按鈕面板
+
+def click(custom_id, user, kind=3, id="b1", **data):
+    return {"id": id, "token": "tok", "type": kind, "guild_id": "g", "channel_id": "c",
+            "member": {"user": {"id": user}}, "data": {"custom_id": custom_id, **data}}
+
+
+def buttons(rows):
+    return [item for r in rows for item in r["components"]]
+
+
+def test_every_panel_button_works_and_fits_discord_limits(desk):
+    ids = [b["custom_id"] for b in buttons(chat.discord_panel.panel_rows())]
+    assert len(ids) == len(set(ids)) and all(1 <= len(i) <= 100 for i in ids)
+    assert all(len(r["components"]) <= 5 for r in chat.discord_panel.panel_rows())
+    names = {chat.discord_panel.parse_click({"custom_id": i})[1] for i in ids}
+    assert names == set(chat.BY_NAME) - {"面板"}
+    for c in chat.COMMANDS:
+        if c.option:
+            form = chat.discord_panel.modal(c)
+            assert 1 <= len(form["title"]) <= 45 and len(form["components"][0]["label"]) <= 45
+
+
+def test_button_opens_a_form_and_the_answer_is_private(dispatcher):
+    dispatcher.handle("INTERACTION_CREATE", click("cmd:個股:", GUEST))
+    form = dispatcher.rest.calls.pop()[2]
+    assert form["type"] == 9 and form["data"]["custom_id"] == "ask:個股" and dispatcher.rest.calls == []
+    dispatcher.handle("INTERACTION_CREATE", click("ask:個股", GUEST, 5, "b2", components=[
+        {"type": 18, "component": {"type": 4, "custom_id": "value", "value": " 台積電 "}}]))
+    ack, fill = dispatcher.rest.calls
+    assert ack[2] == {"type": 5, "data": {"flags": chat.EPHEMERAL}}
+    assert "2330" in fill[2]["content"] and "cmd:研究:2330" in [b["custom_id"] for b in buttons(fill[2]["components"])]
+    dispatcher.handle("INTERACTION_CREATE", click("cmd:報價:2330", GUEST, id="b3"))   # 接著點：不用再輸入
+    assert "110" in dispatcher.rest.calls[-1][2]["content"]
+    dispatcher.handle("INTERACTION_CREATE", click("cmd:公告:", GUEST, id="b4"))       # 可不填：直接列全市場
+    assert "全市場最新" in dispatcher.rest.calls[-1][2]["content"]
+    before = len(dispatcher.rest.calls)
+    dispatcher.handle("INTERACTION_CREATE", click("other:x", GUEST, id="b5"))
+    assert len(dispatcher.rest.calls) == before
+
+
+def test_owner_and_paid_buttons_refuse_guests_without_a_form(dispatcher):
+    for i, name in enumerate(("庫存", "狀態", "暫停通知", "恢復通知", "問")):
+        dispatcher.handle("INTERACTION_CREATE", click(f"cmd:{name}:", GUEST, id=f"g{i}"))
+        ack, fill = dispatcher.rest.calls[-2:]
+        assert ack[2]["type"] == 5 and ("只有擁有者" in fill[2]["content"] or "只開放給擁有者" in fill[2]["content"])
+    dispatcher.handle("INTERACTION_CREATE", click("ask:暫停通知", GUEST, 5, "g9", components=[{"component": {"value": "5"}}]))
+    from bot import watch_control
+    assert watch_control.notify_paused_until(dispatcher.desk.root, NOW) is None and Engine.calls == 0
+    dispatcher.handle("INTERACTION_CREATE", click("cmd:問:", OWNER, id="o1"))
+    assert dispatcher.rest.calls[-1][2]["type"] == 9 and Engine.calls == 0
+
+
+def test_ambiguous_name_offers_a_menu(dispatcher):
+    reply = run(dispatcher.desk, "個股 台灣")
+    menu = buttons(reply.components)[0]
+    assert menu["custom_id"] == "pick:個股" and [o["value"] for o in menu["options"]] == ["1101", "2330"]
+    dispatcher.handle("INTERACTION_CREATE", click("pick:個股", GUEST, values=["1101"]))
+    assert "1101 台泥" in dispatcher.rest.calls[-1][2]["content"]
+
+
+def test_command_without_a_stock_offers_input_instead_of_a_paid_question(desk):
+    reply = run(desk, "報價")
+    assert buttons(reply.components)[0]["custom_id"] == "open:報價" and Engine.calls == 0
+
+
+def test_help_has_examples_and_hides_what_the_reader_cannot_use(desk):
+    owner, guest = run(desk, "help"), run(desk, "", GUEST)
+    assert "/庫存" in owner.text and "`2330` → 個股整理" in guest.text and len(owner.text) <= chat.MAX_TEXT
+    assert "/庫存" not in guest.text and "AI" not in guest.text and guest.components
+
+
+def test_panel_is_posted_once_updated_in_place_and_moved_by_the_owner(dispatcher, monkeypatch):
+    rest, panel = dispatcher.rest, dispatcher.panel
+    panel.refresh("")
+    assert rest.calls == []
+    panel.refresh("c1")
+    assert [c[:2] for c in rest.calls] == [("POST", "/channels/c1/messages"), ("PUT", "/channels/c1/messages/pins/m1")]
+    panel.refresh("c1")
+    assert len(rest.calls) == 2
+    monkeypatch.setattr(chat.discord_panel.PinnedPanel, "_version", staticmethod(lambda: "new"))
+    panel.refresh("c1")
+    panel.refresh("c1")
+    assert [c[:2] for c in rest.calls[2:]] == [("PATCH", "/channels/c1/messages/m1")]
+    dispatcher.handle("INTERACTION_CREATE", {**interaction("面板", GUEST), "channel_id": "c2"})
+    assert not any("/channels/c2" in c[1] for c in rest.calls)
+    rest.broken = "/pins/"
+    dispatcher.handle("INTERACTION_CREATE", {**interaction("面板", OWNER, id="i2"), "channel_id": "c2"})
+    assert ("DELETE", "/channels/c1/messages/m1", None) in rest.calls and "沒有釘選權限" in rest.calls[-1][2]["content"]
+    rest.broken = "/channels/c3"
+    dispatcher.handle("INTERACTION_CREATE", {**interaction("面板", OWNER, id="i3"), "channel_id": "c3"})
+    assert "沒有傳送訊息的權限" in rest.calls[-1][2]["content"]
 
 
 # ---------------------------------------------------------------- Gateway
