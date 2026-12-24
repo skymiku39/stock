@@ -823,6 +823,43 @@ def test_live_mode_settles_a_crashed_day_first(tmp_path):
     assert [c["symbol"] for c in state["carries"]] == ["BBB"] and len(ledger_rows(base)) == 2
 
 
+def test_trades_are_marked_when_ticks_were_lost_or_late(tmp_path):
+    from bot.daytrade_paper import quality
+
+    def line(clock, price, volume, total, delay=0.1):
+        moment = at(clock)
+        return json.dumps({"kind": "tick", "received_at": (moment + dt.timedelta(seconds=delay)).isoformat() + "+08:00",
+                           "payload": {"code": "AAA", "datetime": moment.isoformat(sep=" "), "simtrade": False,
+                                       "intraday_odd": False, "close": str(price), "volume": volume,
+                                       "total_volume": total, "price_chg": str(price - 100)}})
+
+    def run(name, lines):
+        root = tmp_path / name
+        folder = root / "data" / "ticks" / DAY
+        folder.mkdir(parents=True)
+        (folder / "AAA.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        runner.run_replay(root, DAY, root / "out", context=make_context(), news=no_news)
+        record = json.loads((root / "out" / DAY / "records.json").read_text(encoding="utf-8"))["triggers"][0]
+        return record, ledger_rows(root / "out")[0], (root / "out" / DAY / "report.md").read_text(encoding="utf-8")
+
+    start = [line("09:00:05", 99.0, 5, 5), line("09:10:00", 93.0, 5, 10), line("09:15:30", 93.2, 5, 15)]
+    stop = [line("10:00:00", 92.8, 5, 20), line("10:00:05", 92.7, 5, 25)]
+    record, trade, text = run("clean", start + stop)
+    assert record["data_quality"]["gaps"] == [] and (trade["data_gap"], trade["data_late"]) == (False, False)
+    assert "沒有發現缺漏" in text
+    # 出場之後才漏的不影響這一筆；整天的數字照列
+    record, trade, _ = run("after", start + stop + [line("11:00:00", 92.9, 5, 30), line("11:30:00", 92.9, 5, 65)])
+    assert record["data_quality"]["lost_volume"] == 30 and trade["data_gap"] is False
+    # 持有中漏了 7 張、一筆晚到 42 秒
+    record, trade, text = run("bad", start + [line("10:00:00", 92.8, 5, 27, 42.0), line("10:00:05", 92.7, 5, 32)])
+    assert record["data_quality"]["gaps"] == [
+        {"after": at("09:15:30").isoformat(), "before": at("10:00:00").isoformat(), "lost_volume": 7.0}]
+    assert (trade["data_gap"], trade["data_late"]) == (True, True) and "資料有缺漏" in text and "最多晚 42.0 秒" in text
+    # 開盤第一筆之前就漏掉的也算；沒有累計量的舊格式不誤報
+    assert quality.assess([line("09:00:05", 99.0, 5, 9)])["gaps"][0]["after"] is None
+    assert quality.assess([line("09:00:05", 99.0, 5, None)])["gaps"] == []
+
+
 class Clock:
     def __init__(self, start: str):
         self.now = dt.datetime.fromisoformat(start).replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))

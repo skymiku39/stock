@@ -1,4 +1,5 @@
 import datetime as dt
+import datetime as dt
 import json
 from types import SimpleNamespace
 
@@ -227,6 +228,32 @@ def test_collect_only_runs_collection_without_model_and_scheduler_has_the_job(tm
     s = Scheduler(Settings(_env_file=None, scheduler_daily_all_enabled=True), project_root=tmp_path)
     job = next(j for j in s.jobs if j.name == "collection")
     assert job.module == "bot.daily_research" and job.extra_args[-1] == "--collect-only"
+
+
+def test_pause_file_keeps_collecting_but_never_calls_the_model(tmp_path, monkeypatch):
+    from bot import data_pipeline, verified_research_batch
+    monkeypatch.setattr(daily, "tracked_tickers", lambda *a: ["2330"])
+    monkeypatch.setattr(daily, "collect_daily_inputs", lambda *a, **k: {"complete": True})
+    monkeypatch.setattr(daily, "write_daily_summary", lambda *a: None)
+    monkeypatch.setattr(daily, "refresh_official", lambda root: [])
+    runs = []
+    monkeypatch.setattr(data_pipeline, "run_full_pipeline", lambda cfg: runs.append(cfg) or SimpleNamespace(
+        run_id="r1", errors=[], warnings=[], focus_tickers=["2330"]))
+    monkeypatch.setattr(verified_research_batch, "main", lambda argv: pytest.fail("model must not be called"))
+    write_json(tmp_path / daily.PAUSE_REL, {"reason": "testing"})
+    assert daily.run_daily(tmp_path) == 0 and len(runs) == 1
+
+
+def test_pause_ends_at_its_time_and_a_broken_file_still_pauses(tmp_path):
+    now = daily.now_tw()
+    assert daily.research_pause(tmp_path) == ""
+    path = tmp_path / daily.PAUSE_REL
+    for hours, paused in ((1, True), (-1, False)):
+        write_json(path, {"until": (now + dt.timedelta(hours=hours)).isoformat()})
+        assert bool(daily.research_pause(tmp_path, now)) is paused
+    for text in ("not json", "[]", '{"until": "soon"}'):
+        path.write_text(text, encoding="utf-8")
+        assert daily.research_pause(tmp_path, now)
 
 
 def test_collect_only_completes_when_only_advisory_warnings_remain(tmp_path, monkeypatch):
