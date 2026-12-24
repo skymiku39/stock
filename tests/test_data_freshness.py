@@ -347,3 +347,16 @@ def test_extended_prices_are_not_late_before_the_close_deadline(tmp_path, monkey
     late = check(18, 0)
     assert late["status"] == "fail" and late["extra"]["behind"] == ["B", "C"]
     assert late["extra"]["retired"] == ["GONE"]
+
+    def collected(finished_at, fetched=("A",)):
+        path = root / "data/daily_research/2026-11-17/daily-inputs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"finished_at": finished_at, "extended": {
+            "target_date": "2026-11-17", "fetched": list(fetched), "pending": ["B", "C"]}}), encoding="utf-8")
+
+    collected("2026-11-17T16:00:00+08:00")      # 12-23 到 16:1x 才補齊：過了期限但還在進行，不算異常
+    running = check(16, 5)
+    assert running["status"] == "ok" and "剩 2 檔" in running["detail"]
+    assert check(16, 45)["status"] == "fail"    # 收集停住
+    collected("2026-11-17T16:00:00+08:00", fetched=())
+    assert check(16, 5)["status"] == "fail"     # 最近一輪一檔都沒抓到

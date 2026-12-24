@@ -262,6 +262,22 @@ def latest_due_revenue_month(today: dt.date) -> str:
     return month.strftime("%Y-%m")
 
 
+COLLECTING_MAX_AGE_MIN = 30   # 收集每 5 分鐘一輪、每輪最多約 4 分鐘；超過這麼久沒有新進度就不算還在收集
+
+
+def _still_collecting(root: Path, now: dt.datetime, reference: str) -> set:
+    """收集端還排著、而且最近一輪確實有抓到資料的擴充名單代號；收集停住或全數失敗時回空集合。"""
+    state = read_json(root / "data/daily_research" / now.date().isoformat() / "daily-inputs.json")
+    extended = state.get("extended") if isinstance(state, dict) else None
+    if not isinstance(extended, dict) or not extended.get("fetched") or extended.get("target_date") != reference:
+        return set()
+    try:
+        age = (now - dt.datetime.fromisoformat(state["finished_at"])).total_seconds() / 60
+    except (KeyError, TypeError, ValueError):
+        return set()
+    return set(extended.get("pending") or []) if 0 <= age <= COLLECTING_MAX_AGE_MIN else set()
+
+
 def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) -> List[Dict[str, Any]]:
     db_path = root / "data/stock.db"
     if not db_path.exists():
@@ -289,12 +305,14 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
     extended = [s for s in extended if s not in retired]
     if extended:
         behind = sorted(s for s in extended if latest.get(s, "") < reference)
-        share = 1 - len(behind) / len(extended)
+        collecting = _still_collecting(root, now, reference) & set(behind)
+        share = 1 - (len(behind) - len(collecting)) / len(extended)
         sample = "、".join(f"{s}（{latest.get(s) or '無'}）" for s in behind[:8])
         out.append(_check("日 K（ETF、ETF 持股、回測名單）",
                           FAIL if share < 0.8 else WARN if share < 0.95 else OK,
                           f"{len(extended) - len(behind)}/{len(extended)} 檔已到 {reference or '未知'}"
                           + (f"；落後：{sample}{' 等' if len(behind) > 8 else ''}" if behind else "")
+                          + (f"；仍在分批收集，剩 {len(collecting)} 檔" if collecting else "")
                           + (f"；已下市或長期停牌，不計入：{'、'.join(retired[:8])}{' 等' if len(retired) > 8 else ''}"
                              if retired else ""),
                           behind=behind, retired=retired))
