@@ -175,6 +175,19 @@ def test_a_refused_answer_explains_itself_without_internal_words(desk, monkeypat
     assert expected in text and not any(word in text for word in ("evidence", "claim", "fundamental", "Timeout"))
 
 
+def test_an_unanswered_question_about_announcements_lists_the_local_ones(desk, monkeypatch):
+    def refused(ticker):
+        monkeypatch.setattr(Engine, "ask", lambda self, q, **_: SimpleNamespace(
+            answer="目前無法確定。", status="insufficient_evidence", plan=SimpleNamespace(ticker=ticker), citations=[],
+            verification=SimpleNamespace(errors=["尚未取得必要資源: news, mops"]), pending_resources=["news", "mops"]))
+    refused("2330")
+    text = run(desk, "問 台積電最新公告有哪些重點").text
+    assert "本機收到的 2330 最近公告：\n・12-24 13:47 召開 法說會" in text
+    assert "最近公告" not in run(desk, "問 台積電的籌碼狀況如何呢").text
+    refused("1101")
+    assert "最近公告" not in run(desk, "問 台泥最新公告有哪些重點").text
+
+
 def test_status_uses_readable_names_and_says_when_research_is_paused(desk):
     data = desk.root / "data"
     day = data / "daily_research" / NOW.date().isoformat()

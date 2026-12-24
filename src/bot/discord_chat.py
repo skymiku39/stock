@@ -542,6 +542,12 @@ class Desk:
             self.logger.info("AI 提問沒有答案：%s", "；".join(str(e) for e in result.verification.errors)[:500])
             lines.append(f"（{self._why_no_answer(result)}）")
         ticker = str(getattr(result.plan, "ticker", "") or "")
+        if result.status != "answered" and ticker and any(w in question for w in ("公告", "重大訊息")):
+            # 問答引擎的即時公告來源沒開；本機每天收的重大訊息就有，直接列出來，不讓人空手而回
+            found = self._news_rows(ticker, 5)
+            if found:
+                lines += [f"本機收到的 {ticker} 最近公告："] + [
+                    f"・{_when(n['announced_at'])[5:]} {_line(n['subject'], 120)}" for n in found]
         if ticker:
             known = self.rows("SELECT industry FROM stock_info WHERE symbol = ?", (ticker,))
             if known and ("金融" in known[0]["industry"] or "保險" in known[0]["industry"]):
