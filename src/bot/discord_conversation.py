@@ -79,7 +79,7 @@ def standalone(history: Sequence[str], question: str, call: Callable[[str, str],
     text = " ".join(str(payload.get("question") or "").split())
     if not payload.get("changed") or not text or text == " ".join(question.split()) or len(text) > MAX_QUESTION:
         return question
-    known = " ".join([*history, question])
+    known = set(re.findall(r"\d+", " ".join([*history, question])))   # 整個數字比對：「23」不算出現在「2330」裡
     if any(number not in known for number in re.findall(r"\d+", text)):
         return question   # 多了對話裡沒有的數字（代號、日期、金額）：不採用，以免問成別的事
     return text

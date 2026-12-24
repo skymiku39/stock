@@ -473,7 +473,12 @@ class Desk:
         if limit and self._asked_today() >= limit:
             raise ChatError(f"今天的 AI 提問已達上限 {limit} 次，明天再問；"
                             "查詢指令不受影響。")
-        atomic_json(self._usage_path, {"date": self.now().date().isoformat(), "asks": self._asked_today() + 1})
+        try:
+            atomic_json(self._usage_path, {"date": self.now().date().isoformat(), "asks": self._asked_today() + 1})
+        except OSError:
+            if limit:       # 有上限時記不了次數就不能問；沒設上限時只是少記一次
+                raise
+            self.logger.warning("AI 提問次數寫不進去", exc_info=True)
 
     def _client(self):
         """AI 提問用的模型（`DISCORD_ASK_CLAUDE_MODEL`）；模型沒設定回 None。"""
@@ -519,12 +524,13 @@ class Desk:
         self._spend_ask()
         # 接續提問：只拿這段對話前幾題的「問題」把這一句補完整；回答與數字不帶過來，下面照平常重新查
         question = discord_conversation.standalone(self.talks.history(where.talk), asked, self._rewriter)
-        engine = self._engine()
+        engine, outcome = self._engine(), "error"
         try:
             result = engine.ask(question, scope_type="user", scope_id=f"discord:{where.talk or user_id}")
+            outcome = str(result.status)
         finally:
             engine.close()
-        self.talks.add(where.talk, asked, question, str(result.status))
+            self.talks.add(where.talk, asked, question, outcome)   # 出錯也記：接著問「那聯電呢」才接得上
         head = [f"> {asked}"]
         if question != asked:
             head.append(f"（接續前面的問題，我理解成：{question}）")
@@ -795,10 +801,23 @@ class Dispatcher:
         if not isinstance(made, dict) or not made.get("id"):
             return "", NO_THREAD if status == 403 else ""
         thread = str(made["id"])
+        self._join(thread, user, channel)
+        return thread, ""
+
+    def _join(self, thread: str, user: str, channel: str) -> None:
         self.rest.call("PUT", f"/channels/{thread}/thread-members/{user}")   # 加進去，討論串才會出現在他的側邊欄
         self.talks.open_thread(thread, user, channel)
         self.logger.info("已開討論串 %s（頻道 %s，使用者 %s）", thread, channel, user)
-        return thread, ""
+
+    def _thread_on(self, message: dict, user: str, question: str) -> str:
+        """在頻道裡 @機器人 提問：從那一則訊息開討論串。問題本來就公開，所以是公開討論串。開不成回空字串。"""
+        channel = str(message["channel_id"])
+        made = self.rest.send("POST", f"/channels/{channel}/messages/{message['id']}/threads", {
+            "name": ("💬 " + " ".join(question.split()))[:THREAD_NAME], "auto_archive_duration": THREAD_IDLE_MINUTES})
+        if not isinstance(made, dict) or not made.get("id"):
+            return ""
+        self._join(str(made["id"]), user, channel)
+        return str(made["id"])
 
     def handle(self, kind: str, data: dict) -> None:
         if kind not in ("INTERACTION_CREATE", "MESSAGE_CREATE") or data.get("id") in self._seen:
@@ -919,7 +938,20 @@ class Dispatcher:
         where = self._where(data.get("guild_id"), channel, user)
         self.logger.info("%s → %s（使用者 %s）", "私訊" if direct else "討論串" if typed else "提及", command.name, user)
 
+        asking = (command.asks_model and bool(text.strip()) and not direct and not where.thread
+                  and self.desk.may_ask(user))
+
         def work():
+            thread = self._thread_on(data, user, text) if asking and not self.desk.ask_blocked() else ""
+            if thread:
+                self.rest.call("POST", f"/channels/{thread}/typing")
+                inside = Where(talk=discord_conversation.thread_key(thread), room="ask", thread=True)
+                answer = self.desk.run(command, text, user, private=False, where=inside).body()
+                if self.rest.call("POST", f"/channels/{thread}/messages", answer):
+                    return
+                answer["message_reference"] = {"message_id": data["id"], "fail_if_not_exists": False}
+                self.rest.call("POST", f"/channels/{channel}/messages", answer)   # 貼不進討論串：不能丟掉已付費的回答
+                return
             self.rest.call("POST", f"/channels/{channel}/typing")
             body = self.desk.run(command, text, user, private=direct, where=where).body()
             body["message_reference"] = {"message_id": data["id"], "fail_if_not_exists": False}

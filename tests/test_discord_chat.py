@@ -632,6 +632,53 @@ def test_typing_in_an_ai_thread_counts_only_there_and_only_for_askers(dispatcher
     assert "台積電" in rest.calls[-1][2]["content"] and Engine.calls == 2      # 只打代號是查個股，不花錢
 
 
+def mention(text, user=OWNER, id="n1"):
+    return {"id": id, "guild_id": "g", "channel_id": "c", "type": 0, "author": {"id": user}, "content": f"<@999> {text}"}
+
+
+def test_a_question_that_mentions_the_bot_gets_its_own_thread(dispatcher):
+    rest = dispatcher.rest
+    dispatcher.handle("MESSAGE_CREATE", mention("台積電最近月營收成長多少"))
+    opened = [c for c in rest.calls if c[1] == "/channels/c/messages/n1/threads"]
+    assert len(opened) == 1 and opened[0][2]["name"].startswith("💬 台積電")
+    assert rest.calls[-1][1].startswith("/channels/m") and "月營收成長" in rest.calls[-1][2]["content"]
+    start = len(rest.calls)
+    dispatcher.handle("MESSAGE_CREATE", mention("2330", id="n2"))                            # 查詢直接回，不開討論串
+    dispatcher.handle("MESSAGE_CREATE", mention("台積電最近月營收成長多少", user=GUEST, id="n3"))   # 沒有權限也不開
+    assert not [c for c in rest.calls[start:] if c[1].endswith("/threads")]
+
+
+def test_a_mention_is_answered_in_place_when_the_thread_fails(dispatcher):
+    rest = dispatcher.rest
+    rest.broken = "/threads"
+    dispatcher.handle("MESSAGE_CREATE", mention("台積電最近月營收成長多少"))
+    assert rest.calls[-1][1] == "/channels/c/messages" and "月營收成長" in rest.calls[-1][2]["content"]
+    rest.broken = ""
+    post = rest.request                                                                     # 開得成、貼不進去
+    rest.request = lambda m, p, b=None: (None, 403) if p.startswith("/channels/m") and p.endswith("/messages") else post(m, p, b)
+    dispatcher.handle("MESSAGE_CREATE", mention("聯電最近月營收成長多少", id="n2"))
+    assert rest.calls[-1][1] == "/channels/c/messages" and "月營收成長" in rest.calls[-1][2]["content"]
+
+
+@pytest.mark.parametrize("limit, answered", [(0, True), (2, False)])
+def test_a_usage_file_that_cannot_be_written_only_blocks_when_there_is_a_cap(desk, monkeypatch, limit, answered):
+    def locked(*_, **__):
+        raise PermissionError("檔案被占用")
+    monkeypatch.setattr(chat, "atomic_json", locked)
+    desk.settings.discord_ask_daily_limit = limit
+    assert ("月營收成長" in run(desk, "問 台積電最近月營收成長多少").text) is answered
+    assert Engine.calls == int(answered)
+
+
+def test_a_question_that_crashed_is_still_remembered(desk, monkeypatch):
+    def boom(self, *_, **__):
+        raise RuntimeError("x")
+    monkeypatch.setattr(Engine, "ask", boom)
+    where = chat.Where(talk="dm:1", direct=True)
+    assert "出錯" in run(desk, "問 台積電最近月營收成長多少", where=where).text
+    assert desk.talks.history("dm:1") == ["台積電最近月營收成長多少"]
+
+
 def test_a_paid_answer_still_arrives_when_the_conversation_cannot_be_saved(dispatcher, monkeypatch):
     from bot import discord_conversation
 

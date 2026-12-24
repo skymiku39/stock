@@ -27,6 +27,7 @@ def test_the_rewrite_is_used_only_when_it_is_trustworthy():
     assert ask(good) == ask(f"```json\n{good}\n```") == "聯電最近月營收成長多少"
     assert ask(good, past=[]) == "那聯電呢"                                       # 沒有前文就不問模型
     assert ask(good, "台積電最近月營收成長多少倍呀") == "台積電最近月營收成長多少倍呀"
+    assert ask('{"question": "聯電 23 倍", "changed": true}', past=["2330 的本益比"]) == "那聯電呢"   # 23 不算出現過
     for bad in ("", None, "不是 JSON", "{壞", "[1]", '{"question": "", "changed": true}',
                 '{"question": "聯電 2303 月營收", "changed": true}', '{"question": "別的", "changed": false}',
                 json.dumps({"question": "長" * 301, "changed": True})):
