@@ -31,6 +31,7 @@ STATE_REL = "data/health_notify/state.json"
 JOB_PREFIX = "job:"          # 失敗或逾時的工作
 STALE_PREFIX = "stale_job:"  # 太久沒有成功的工作（狀態可能一直是 running、busy、partial）
 JOB_BAD_STATES = {"failed", "timed_out"}
+_STATE_TEXT = {"failed": "失敗", "timed_out": "逾時"}
 # 工作異常要等工作到這些狀態才算恢復（與排程器把連續失敗次數歸零的條件相同）。
 # running（重試中）、busy、interrupted、blocked 都還不知道結果，沿用原本的紀錄。
 JOB_RECOVERED_STATES = {"succeeded", "partial", "waiting"}
@@ -112,7 +113,8 @@ def _collect_jobs(status: Dict[str, Any], definitions: Optional[Dict[str, tuple]
         if _is_inactive(name, job, definitions, now):
             continue
         error = _one_line(job.get("error"), 160)
-        problems[JOB_PREFIX + name] = f"工作 {name}：{job['state']}" + (f"（{error}）" if error else "")
+        problems[JOB_PREFIX + name] = (f"工作 {notify_audit.label(name)}：{_STATE_TEXT[job['state']]}"
+                                       + (f"（{error}）" if error else ""))
     for key, record in previous.items():
         if key in problems or not key.startswith(JOB_PREFIX):
             continue

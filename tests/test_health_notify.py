@@ -131,8 +131,8 @@ def test_which_jobs_and_checks_count(tmp_path, checks):
     problems, held, inactive = hn.collect_problems(tmp_path, None, NOW)
     assert not held and not inactive
     assert set(problems) == {"job:macro", "job:company", "check:磁碟空間", "check:模型服務", "check:籌碼"}
-    assert problems["job:macro"] == "工作 macro：failed（" + "x" * 160 + "）"
-    assert "timed_out" in problems["job:company"]
+    assert problems["job:macro"] == "工作 總經資料：失敗（" + "x" * 160 + "）"
+    assert "逾時" in problems["job:company"]
     assert problems["check:籌碼"] == "籌碼：" + "y" * 200
 
 
@@ -186,7 +186,7 @@ def test_notified_job_is_not_recovered_while_its_outcome_is_unknown(tmp_path, ch
     tg, dc = Chan(), Chan()
     _jobs(tmp_path, {"research": _failed(error="database is locked")})
     _run(tmp_path, tg, dc)
-    assert "工作 research：failed（database is locked）" in _run(tmp_path, tg, dc, 0.25)
+    assert "工作 每日研究：失敗（database is locked）" in _run(tmp_path, tg, dc, 0.25)
     _jobs(tmp_path, {"research": {"state": state, "started_at": NOW.isoformat()}})  # 例如重試中
     assert _run(tmp_path, tg, dc, 0.5) == "" and len(tg.sent) == 1
     assert _saved(tmp_path)["job:research"]["text"].endswith("（database is locked）")
@@ -260,7 +260,7 @@ def test_job_alternating_between_failed_and_retrying_is_announced_once(tmp_path,
         _run(tmp_path, tg, dc, i * 0.25)
         sent_after.append(len(tg.sent))
     assert sent_after == [0, 0, 1, 1, 1, 1, 1, 1]
-    assert "新異常：\n- 工作 macro：failed（boom）" in tg.sent[0]
+    assert "新異常：\n- 工作 總經資料：失敗（boom）" in tg.sent[0]
 
 
 @pytest.mark.parametrize("content", [None, "{ broken", "[]", "{}", '{"state": "running"}', '{"jobs": null}'])

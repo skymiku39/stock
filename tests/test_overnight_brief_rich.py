@@ -61,7 +61,7 @@ def test_embed_without_summary():
     news = _field(embed, "焦點新聞").split("\n")
     assert news[0] == "• [TSMC and AI chips](http://x/t) （2 家｜半導體、AI、2330）"   # 和台股有關的排前面
     assert _field(embed, "模型摘要沒有產生") == "設定的模型不在清單"
-    assert _field(embed, "注意") == "• finnhub 新聞收集部分失敗"
+    assert _field(embed, "注意") .startswith("• finnhub 新聞收集部分失敗\n　↳ 原因：")
     assert all(len(f["value"]) <= rich.FIELD_LIMIT for f in embed["fields"])
 
 

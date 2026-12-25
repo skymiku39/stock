@@ -56,7 +56,7 @@ from typing import Optional
 
 import requests
 
-from bot import notify_outbox
+from bot import notify_outbox, problem_notes
 from bot.notifier import never_connected, resend_wait
 from bot.utils import get_logger, now_tw
 
@@ -130,6 +130,10 @@ class DiscordNotifier:
         """同步送出，回傳是否成功；未設定回 False。不拋例外。"""
         if not self._enabled:
             return False
+        try:
+            text = problem_notes.annotate(text)
+        except Exception:  # noqa: BLE001 - 說明只是附加的，不能讓通知送不出去
+            self.logger.warning("錯誤說明產生失敗，照原文送出", exc_info=True)
         missed, _, _ = self._send_text(text, self._targets)
         if len(missed) == len(self._targets):
             return False

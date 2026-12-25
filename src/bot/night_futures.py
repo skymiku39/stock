@@ -164,7 +164,7 @@ def plain_reason(error: str, status: str = "") -> str:
     """把抓取錯誤換成看得懂的一句話；原文留在日誌與存檔。"""
     code = re.search(r"\b([45]\d\d) (?:Client|Server) Error", error or "")
     if code and code.group(1) == "403":
-        return "期交所網站這次擋下自動查詢（要求人工驗證），可到期交所網站看夜盤行情"
+        return "期交所網站要求人工驗證，擋下自動查詢"
     if code and code.group(1).startswith("5"):
         return f"期交所網站暫時故障（HTTP {code.group(1)}），重試後仍失敗"
     if any(word in (error or "") for word in ("Timeout", "ConnectionError", "NameResolution")):
