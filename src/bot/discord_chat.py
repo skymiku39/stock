@@ -76,6 +76,7 @@ DISCLAIMER = "資料整理，不是買賣建議。"
 RESOURCES = {"fundamental": "基本面", "technical": "技術面", "chips": "籌碼", "etf": "ETF 持股", "taifex": "期貨與選擇權",
              "macro": "總經", "news": "新聞", "mops": "重大訊息", "web_search": "網路搜尋", "memory": "過去的研究"}
 TYPING_SECONDS = 8   # 「正在輸入」多久補送一次（Discord 顯示十秒）
+NO_RESULT = "查詢沒有結果"      # 日誌用；bot.discord_problems 靠這幾個字找出來
 JOB_STATES = {"failed": "失敗", "timed_out": "逾時", "blocked": "被擋下", "partial": "部分完成"}
 FINANCIAL_NOTE = "金融保險業的季報欄位正在修正（官方欄位錯位），修好之前不顯示研究內容，以免給錯數字。"
 
@@ -683,6 +684,7 @@ class Desk:
             handler = getattr(self, command.handler)
             return handler(text, user_id=user_id, where=where) if command.placed else handler(text, user_id=user_id)
         except ChatError as exc:
+            self.logger.info("%s（%s）：%s", NO_RESULT, command.name, str(exc)[:300])   # discord_problems 會整理
             return Reply(str(exc), components=discord_panel.choose(command.name, exc.choices) if exc.choices else [])
         except Exception as exc:  # noqa: BLE001 - 一則訊息出錯不能讓整個機器人停掉；細節只進日誌
             self.logger.exception("指令 %s 執行失敗", command.name)

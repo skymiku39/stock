@@ -26,12 +26,19 @@ from bot.evidence import (
     is_conversation_evidence,
     is_evidence_fresh,
     is_evidence_temporally_acceptable,
+    is_latest_available,
     make_evidence,
     persist_evidence_items,
 )
 from bot.llm_analyzer import TRUNCATED_WARNING, GeminiClient, extract_json, gemini_call
 from bot.memory_store import MemoryStore
-from bot.query_plan import QueryPlan, normalize_planner_payload, plan_query
+from bot.query_plan import (
+    MEDIA_NEWS_WORDS,
+    OFFICIAL_NEWS_WORDS,
+    QueryPlan,
+    normalize_planner_payload,
+    plan_query,
+)
 from bot.resource_adapters import (
     LiveTickerAdapter,
     MonthlyRevenueAdapter,
@@ -51,6 +58,7 @@ from bot.stock_db import (
     MemoryItemRow,
     StockDB,
 )
+from bot.trading_calendar import DAILY_DATA_READY, is_market_closed, latest_daily_session
 from bot.utils import get_logger, now_tw
 
 
@@ -479,8 +487,21 @@ class AskEngine:
             return plan, info, f"LLM planner 沒有回傳合法 JSON{cause}，已使用 deterministic fallback"
         return normalize_planner_payload(payload, fallback=plan), info, ""
 
-    @staticmethod
-    def _local_data_suffices(plan: QueryPlan, items: List[Dict[str, Any]]) -> bool:
+    def _is_fresh(self, item: Dict[str, Any], plan: QueryPlan) -> bool:
+        """時間夠新：在問題要求的窗口內，或已經是目前拿得到的最新一期。
+
+        交易日當天問「今天、目前、即時、剛剛」、而今天的日資料還沒進來時，前一天的不算數。
+        """
+        if is_evidence_fresh(item, plan.freshness):
+            return True
+        now = now_tw()
+        waiting_today = now.time() < DAILY_DATA_READY and not is_market_closed(self.root, now.date())
+        wants_now = any(word in plan.normalized_query for word in ("今天", "目前", "即時", "剛剛"))
+        return is_latest_available(
+            item, today=now.date(),
+            last_session=None if waiting_today and wants_now else latest_daily_session(self.root, now))
+
+    def _local_data_suffices(self, plan: QueryPlan, items: List[Dict[str, Any]]) -> bool:
         """正式資料表的內容是不是已經足夠回答：每一項需要的資料、指定的期間都有，而且夠新。
 
         夠的話就不必再搜尋證據索引。索引有幾十萬筆，搜尋是逐筆比對文字，一個搜尋詞就要幾十秒；
@@ -488,12 +509,15 @@ class AskEngine:
         """
         from bot.query_scope import matches_query_scope, missing_requested_periods
         needs = [r for r in plan.resource_needs if r not in {"memory", "ticker_snapshot"}]
-        if not plan.ticker or not needs or plan.planner_required or wants_conversation_context(plan):
+        if plan.planner_required or wants_conversation_context(plan):
             return False
+        if not needs:   # 只問價格：要真的有一根日 K（或快照），公司基本資料不算
+            items = [item for item in items if item.get("as_of")]
+            needs = ["ticker_snapshot"]
         policy = getattr(plan, "temporal_policy", "warn_mixed")
         usable = [item for item in items if item.get("quality_status") in {"ok", "partial"}
                   and _evidence_matches_ticker(item, plan.ticker) and matches_query_scope(item, plan.query)
-                  and is_evidence_fresh(item, plan.freshness) and is_evidence_temporally_acceptable(item, policy)]
+                  and self._is_fresh(item, plan) and is_evidence_temporally_acceptable(item, policy)]
         return (all(any(_evidence_matches_resource(item, need) for item in usable) for need in needs)
                 and not missing_requested_periods(usable, plan.query))
 
@@ -798,7 +822,7 @@ class AskEngine:
         for item in pack.items:
             if item.get("quality_status") not in {"ok", "partial"}:
                 continue
-            if is_evidence_fresh(item, plan.freshness):
+            if self._is_fresh(item, plan):
                 if not is_evidence_temporally_acceptable(item, temporal_policy):
                     item["quality_status"] = "invalid"
                     temporal_rejected_count += 1
@@ -826,6 +850,10 @@ class AskEngine:
                 continue
             if not any(_evidence_matches_resource(item, resource) for item in pack.usable_items):
                 missing.append(resource)
+        if ("news" in missing and "mops" not in missing and "mops" in plan.resource_needs
+                and any(word in plan.normalized_query for word in OFFICIAL_NEWS_WORDS)
+                and not any(word in plan.normalized_query for word in MEDIA_NEWS_WORDS)):
+            missing.remove("news")   # 問的是公司公告，官方重大訊息已經查到，不必等媒體新聞
         from bot.query_scope import missing_requested_periods
         missing.extend(missing_requested_periods(pack.usable_items, plan.query))
         warnings = []
@@ -869,21 +897,23 @@ class AskEngine:
         本地 adapter 失敗會以明確 ``resource_outcomes`` 回報，不靠警告文字比對。
         """
         if not plan.ticker:
-            # TAIFEX 是市場級資源，不需要個股 ticker；保留它自己的 exact
-            # evidence 路徑，不能因 ticker 空白而整條需求被跳過。
-            if "taifex" in plan.resource_needs:
+            # 期貨、大盤與總經、新聞、重大訊息是市場級資源，不需要個股 ticker，
+            # 不能因 ticker 空白而整條需求被跳過。
+            market_items: List[Dict[str, Any]] = []
+            market_warnings: List[str] = []
+            market_outcomes: List[Dict[str, Any]] = []
+            for resource in ("taifex", "macro", "news", "mops"):
+                if resource not in plan.resource_needs:
+                    continue
                 try:
                     from bot.ask_adapters import collect_snapshot_resource_evidence
 
-                    return collect_snapshot_resource_evidence(
-                        "",
-                        root=self.root,
-                        resource_needs=["taifex"],
-                    ), [], []
+                    market_items.extend(collect_snapshot_resource_evidence(
+                        "", root=self.root, resource_needs=[resource]))
                 except Exception as exc:
-                    return [], [f"TAIFEX local adapter 失敗：{type(exc).__name__}: {exc}"], [
-                        {"resource": "taifex", "status": "resource_failed", "live": False}]
-            return [], [], []
+                    market_warnings.append(f"{resource.upper()} local adapter 失敗：{type(exc).__name__}: {exc}")
+                    market_outcomes.append({"resource": resource, "status": "resource_failed", "live": False})
+            return market_items, market_warnings, market_outcomes
         items: List[Dict[str, Any]] = []
         warnings: List[str] = []
         outcomes: List[Dict[str, Any]] = []

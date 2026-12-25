@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping
 
@@ -284,6 +285,50 @@ def _parse_observed_at(value: Any) -> dt.datetime | None:
     return parsed.astimezone(TW_TZ)
 
 
+# 一個交易日一份的資料：最近一個交易日的那一份就是「最新」，隔天、週末、休市日都沒有更新的可拿。
+SESSION_KINDS = frozenset({
+    "ticker_snapshot", "technical", "chips", "taifex_futures", "valuation_daily", "macro", "mops_material",
+})
+
+
+def _latest_published_month(day: dt.date) -> str:
+    """這一天應該已經公布的最近一個營收月份（法定期限是次月 10 日，留一天）。"""
+    back = 1 if day.day > 11 else 2
+    index = day.year * 12 + day.month - 1 - back
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def _latest_published_quarter(day: dt.date) -> str:
+    """這一天應該已經公布的最近一季財報（期限 5/15、8/14、11/14、隔年 3/31）。"""
+    for (month, date), (back, quarter) in (((11, 15), (0, 3)), ((8, 15), (0, 2)), ((5, 16), (0, 1)),
+                                           ((4, 1), (1, 4))):
+        if (day.month, day.day) >= (month, date):
+            return f"{day.year - back}Q{quarter}"
+    return f"{day.year - 1}Q3"
+
+
+def is_latest_available(item: Mapping[str, Any], *, last_session: dt.date | None, today: dt.date) -> bool:
+    """這筆是不是目前拿得到的最新一期。
+
+    「最新收盤價」要的是最近一個交易日的收盤，「最新營收」要的是最近公布的那個月；用「24 小時內」去量，
+    隔天或週末問就會把唯一的正確答案當成過期丟掉（2026-12-25 問 0050 最新收盤價查無資料的原因）。
+    """
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind in SESSION_KINDS:
+        if last_session is None:
+            return False
+        observed = _parse_observed_at(item.get("as_of") or item.get("observed_at"))
+        return observed is not None and last_session <= observed.date() <= today
+    text = " ".join(str(item.get(key) or "") for key in ("as_of", "observed_at", "source_ref", "title"))
+    if kind == "monthly_revenue":
+        months = re.findall(r"(?<!\d)(20\d{2}-(?:0[1-9]|1[0-2]))(?![\d-])", text)
+        return any(month >= _latest_published_month(today) for month in months)
+    if kind in {"quarterly_report", "fundamental"}:
+        quarters = re.findall(r"(?<!\d)(20\d{2}Q[1-4])", text)
+        return any(quarter >= _latest_published_quarter(today) for quarter in quarters)
+    return False
+
+
 def is_evidence_fresh(
     item: Mapping[str, Any],
     freshness: str,
@@ -555,6 +600,8 @@ def persist_evidence_items(db: Any, items: Iterable[Mapping[str, Any]]) -> int:
 __all__ = [
     "EvidencePack",
     "FRESHNESS_WINDOWS",
+    "SESSION_KINDS",
+    "is_latest_available",
     "PERIOD_BASED_KINDS",
     "PROVENANCE_STATUSES",
     "CONVERSATION_EVIDENCE_KINDS",

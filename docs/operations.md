@@ -780,9 +780,9 @@ uv run --offline --no-sync python -m bot.overnight_brief --root . --slot morning
 - 行情每次都重新抓（不沿用當天的快取）。為什麼：當天的行情快取可能是美股盤中抓的，不是收盤。重抓也會更新 `data/macro/` 當天的快取。
 - 候選新聞是規則篩選（同一件事越多家報導排越前面），是交給模型的前置步驟，不是重要性判斷。同一件事可能被拆成好幾則。
 - 排程設定：`SCHEDULER_OVERNIGHT_BRIEF_ENABLED`（預設 true）與 `SCHEDULER_OVERNIGHT_BRIEF_TIME`、`_END_TIME`、`_UPDATE_TIME`、`_UPDATE_END_TIME`。台股休市日不會另外判斷，平日都會產生。
-- 台指期夜盤：每次產生時一併抓 TAIFEX MIS 的盤後行情（`bot.night_futures`），寫進 `night_futures` 欄位、通知多一行、系統匣與儀表板也會顯示；同時存到 `data/night_futures/<夜盤開始日>.json` 與 `latest.json`，原始回應登錄為 `taifex_mis_night`。抓不到時只寫警告。
+- 台指期夜盤：每次產生時一併抓 TAIFEX MIS 的盤後行情（`bot.night_futures`），寫進 `night_futures` 欄位、通知多一行、系統匣與儀表板也會顯示；同時存到 `data/night_futures/<夜盤開始日>.json` 與 `latest.json`，原始回應登錄為 `taifex_mis_night`。連不上或對方故障（5xx）時隔 60 秒再試、最多兩次；網站要求人工驗證（403）時不重試也不繞過，通知寫明原因。富果的期貨行情用現有金鑰會被拒（2026-12-25 實測 403），不能當備援。
   - 為什麼不用期交所 OpenAPI 的日報：日報收盤後才更新，夜盤那一列記在夜盤結束後那個交易日，早上 08:00 還拿不到昨晚的夜盤。
-  - 日期：檔名與 `session_date` 是夜盤「開始」那天（例：11-24 15:00～11-25 05:00 記為 11-24），`for_trading_day` 是它對應的下一個平日（不排除國定假日）。漲跌幅相對前一個日盤的結算價；`vs_spot_close_pct` 相對加權指數前一日收盤，含正逆價差。
+  - 日期：檔名與 `session_date` 是夜盤「開始」那天（例：11-24 15:00～11-25 05:00 記為 11-24），`for_trading_day` 是它對應的下一個交易日（排除週末與 `config/market_holidays.json` 列的休市日）。漲跌幅相對前一個日盤的結算價；`vs_spot_close_pct` 相對加權指數前一日收盤，含正逆價差。
   - 單獨執行：`uv run --offline --no-sync python -m bot.night_futures --root .`（`--json` 印完整紀錄，`--no-save` 不寫 `data/night_futures/`）。夜盤進行中執行也可以，`closed` 會是 false。
   - 夜盤目前只供參考，不進任何交易規則，也沒有歷史資料可回測（從 2026-11-25 起每天累積）。
 
@@ -1028,6 +1028,9 @@ Select-String -Path "log\strategy_*.log" -Pattern "2330"
 - @機器人或私訊只打代號（`2330`）等於 `/個股`，打 `報價 2330` 等於同名指令，打 `help`、`選單` 或只 @機器人會列出說明與按鈕，其他文字當成 AI 提問。
 - 先在本機看回答、不連 Discord：`python -m bot.discord_chat --preview "報價 2330"`（提問一樣會花費）。
 - 程式檔或 `.env` 改變後，行程會在閒置時自己結束，一分鐘內用新的重新啟動，不必重啟排程器。日誌在 `log/discord_chat_<日期>.log`。
+- 整理最近出現過的「找不到」與錯誤（只讀、不呼叫模型）：`python -m bot.discord_problems --root . --hours 24`，列出機器人的警告與查無結果、沒有答案的 AI 提問、通知裡提到失敗的那幾行。
+- 「最新」的定義：日資料是最近一個交易日的那一份、營收與季報是最近一期已公布的，不是「24 小時內抓到的」，所以週末與休市日也答得出來；交易日 18:00 前問「今天、目前、即時、剛剛」而今天的資料還沒進來時，不拿前一天的充數。
+- 大盤、美股指數、重大訊息都查本機資料，不需要開即時來源（`STOCK_ASK_LIVE`）。
 - 金融保險業的季報欄位修正前，`/研究` 不顯示那些公司的報告（`FINANCIAL_NOTE`）；修好後要拿掉這個限制。
 
 ### 4.4.1 Discord 通知（私訊與伺服器頻道）
