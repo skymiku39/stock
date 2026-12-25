@@ -30,6 +30,7 @@ from bot.process_lock import ProcessLock, busy_message
 from bot.quotes import MID_MAX_SPREAD_TICKS, tick_size
 from bot.smile_curve import SmileCurveEngine, SmileLot
 from bot.trade_cost import buy_cash_required
+from bot.trading_calendar import is_market_closed
 from bot.utils import configure_utf8_stdio, get_logger, now_tw
 
 SIGNAL_LABELS = {
@@ -664,6 +665,10 @@ def main(argv=None) -> int:
     if not args.once and watch_control.watch_paused(root):
         # 要在登入券商之前檢查：排程器每分鐘會再啟動，不能每次都登入
         logger.info("盯盤已由系統匣暫停，結束")
+        return 0
+    if args.config and not args.once and is_market_closed(root, now_tw().date()):
+        # 休市日報價都是前一個交易日的，不會提醒；不登入券商，也不每 20 秒查一次交易所（2026-12-25 發生過）
+        logger.info("今天休市，不盯盤")
         return 0
     if args.config:
         targets = load_targets(Path(args.config))

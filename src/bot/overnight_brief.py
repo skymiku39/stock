@@ -736,12 +736,12 @@ def main(argv=None) -> int:
         except Exception:  # noqa: BLE001
             get_logger("overnight_brief", log_dir=root / "log").exception("API 新聞收集失敗")
     from bot import overnight_brief_rich as rich
-    from bot.overnight_brief_summary import model_summarizer
+    from bot.overnight_brief_summary import fetch_oil_closes, model_summarizer
 
     try:
         brief = build_brief(root, now=now, slot=args.slot, notify=not args.no_notify,
                             collect_results=collect_results,
-                            summarize=None if args.no_model else model_summarizer(root),
+                            summarize=None if args.no_model else model_summarizer(root, oil_loader=fetch_oil_closes),
                             trend_loader=rich.fetch_trend)
     except Exception:  # noqa: BLE001
         get_logger("overnight_brief", log_dir=root / "log").exception("美股隔夜重點產生失敗")
