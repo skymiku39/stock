@@ -514,13 +514,14 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
             market["trend"] = {}
 
     from bot import night_futures
+    from bot.trading_calendar import previous_session
 
     if night_loader is None and default_night:
         def night_loader():
             return night_futures.fetch_night_futures(root=root, now=now)
     if night_loader is not None:
         night, night_warnings = night_futures.brief_section(
-            night_loader, expected_session_date=expected_date)
+            night_loader, expected_session_date=previous_session(root, now.date()).isoformat())
         warnings += night_warnings
     else:
         night = {"status": "skipped", "error": "", "fetched_at": "", "spot_close": None,

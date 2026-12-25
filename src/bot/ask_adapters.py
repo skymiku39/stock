@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -13,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set
 from bot.evidence import make_evidence as _make_evidence
 from bot.market_macro import macro_quality_status
 from bot.source_registry import is_source_document_replayable
-from bot.utils import get_logger
+from bot.utils import get_logger, now_tw
 
 
 def make_evidence(*args: Any, **kwargs: Any) -> Dict[str, Any]:
@@ -239,6 +240,18 @@ def _price_source_document_ids(
         return []
 
 
+def _with_basis(excerpt: str, metadata: Dict[str, Any]) -> str:
+    """把算好的正逆價差寫進內文：模型只看得到內文，放在 metadata 裡等於沒有。"""
+    values = metadata.get("derived_values")
+    if "價差" in excerpt or not isinstance(values, dict):
+        return excerpt
+    state = str(values.get("state") or "")
+    if state in {"", "unknown"} or not values.get("spot_price"):
+        return excerpt
+    return (f"{excerpt} 加權指數現貨={float(values['spot_price']):.15g} 狀態={state} "
+            f"價差={float(values.get('basis') or 0):+.2f} 點（{float(values.get('basis_pct') or 0):+.3f}%）")
+
+
 def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]]:
     """回傳已完成 exact TAIFEX research slice 的最新證據。
 
@@ -279,7 +292,7 @@ def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]
                     retrieved_at=row.retrieved_at,
                     valid_from=row.valid_from,
                     valid_to=row.valid_to,
-                    excerpt=row.excerpt,
+                    excerpt=_with_basis(row.excerpt, metadata),
                     quality_status=row.quality_status,
                     source_document_id=source_id,
                     provenance_status="exact",
@@ -291,6 +304,85 @@ def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]
     except Exception:
         _log_swallowed("TAIFEX 本地證據查詢")
         return []
+
+
+def _taiex_evidence(root: Path, *, days: int = 6) -> List[Dict[str, Any]]:
+    """最近幾個交易日的加權指數收盤（證交所官方日資料），漲跌先算好，不讓模型自己算。"""
+    from bot.market_reference import DEFAULT_MAX_AGE_DAYS, _read
+    rows = _read(root, None, lambda con: con.execute(
+        "SELECT trade_date, open, high, low, close, source, source_url, retrieved_at, source_record_id "
+        "FROM taiex_daily ORDER BY trade_date DESC LIMIT ?", (days + 1,)).fetchall()) or []
+    if not rows:
+        return []
+    parts = []
+    for row, before in zip(rows[:days], [*rows[1:], None]):
+        text = f"{row[0]} 收 {row[4]:,.2f}"
+        # 中間缺了一段日期時，兩列不是相鄰的交易日，不算漲跌
+        if before and (dt.date.fromisoformat(row[0]) - dt.date.fromisoformat(before[0])).days <= DEFAULT_MAX_AGE_DAYS:
+            change = row[4] - before[4]
+            text += f"（{change:+,.2f} 點，{change / before[4] * 100:+.2f}%）"
+        parts.append(text)
+    last = rows[0]
+    source_ids = _replayable_source_document_ids(root, last[8])
+    return [make_evidence(
+        "macro", source=last[5] or "twse_taiex_daily", source_ref=f"taiex:{last[0]}",
+        title=f"加權指數（大盤）{last[0]}", url=last[6], observed_at=last[0], as_of=last[0], retrieved_at=last[7],
+        excerpt=(f"加權指數（大盤）{last[0]} 開 {last[1]:,.2f}、高 {last[2]:,.2f}、低 {last[3]:,.2f}、"
+                 f"收 {last[4]:,.2f}。最近幾個交易日：" + "；".join(parts)),
+        quality_status="ok", source_document_id=source_ids[0] if source_ids else "",
+        metadata={"temporal_status": "aligned"})]
+
+
+def _macro_excerpt(macro: Dict[str, Any]) -> str:
+    """跨市場摘要加上各指數的收盤與漲跌；共用的摘要只有日期、匯率與備註，問「費半漲多少」會沒有數字可答。"""
+    from bot.macro_research import macro_evidence_excerpt
+    quotes = [f"{q.get('name') or symbol} {float(q['price']):,.2f}（{float(q.get('pct_change') or 0):+.2f}%"
+              + (f"，{q['source_date']}" if q.get("source_date") else "") + "）"
+              for symbol, q in (macro.get("indices") or {}).items() if isinstance(q, dict) and q.get("price")]
+    return ("；".join(quotes + [macro_evidence_excerpt(macro)]))[:2000]
+
+
+def _macro_cache_evidence(root: Path) -> List[Dict[str, Any]]:
+    """沒指定個股時的跨市場快取（美股、匯率、台指期價差）；只讀本地，不連網。"""
+    from bot.market_macro import fetch_macro_snapshot, macro_to_dict
+    macro = macro_to_dict(fetch_macro_snapshot(root=root, cache_only=True))
+    if not macro.get("indices"):
+        return []
+    source_ids = _replayable_source_document_ids(root, macro.get("source_document_id") or "")
+    fetched, asof = str(macro.get("fetched_at") or ""), str(macro.get("asof_date") or "")
+    return [make_evidence(
+        "macro", source="macro_cache", source_ref=f"macro:{asof or fetched}", title="跨市場 macro 快取",
+        observed_at=asof or fetched, as_of=asof, retrieved_at=fetched, excerpt=_macro_excerpt(macro),
+        quality_status=macro_quality_status(macro), source_document_id=source_ids[0] if source_ids else "",
+        metadata={"temporal_status": str(macro.get("source_date_status") or "unknown"),
+                  "source_dates": dict(macro.get("source_dates") or {})})]
+
+
+def _material_news_evidence(ticker: str, root: Path) -> List[Dict[str, Any]]:
+    """本機每天收的重大訊息（官方來源）。查過但沒有，也是答案，要跟「沒有查」分開。"""
+    from bot.market_reference import _read
+    from bot.material_news import load_status
+    where, args = ("WHERE ticker = ? ", (ticker,)) if ticker else ("", ())
+    limit = 5 if ticker else 20
+    rows = _read(root, None, lambda con: con.execute(
+        "SELECT ticker, company, announced_at, subject, description, source_url FROM material_news "
+        f"{where}ORDER BY announced_at DESC LIMIT ?", (*args, limit)).fetchall())
+    sources = (load_status(root) or {}).get("sources") or {}
+    checked = max((str((entry or {}).get("last_ok_at") or "") for entry in sources.values()
+                   if isinstance(entry, dict)), default="")
+    if rows is None or not checked:
+        return []   # 從來沒有收過：不能說「沒有重大訊息」
+    who = ticker or "全市場"
+    lines = [f"{at[:16].replace('T', ' ')} " + ("" if ticker else f"{symbol} {company}：") + str(subject).strip()
+             + (f"（說明：{' '.join(str(description).split())[:200]}）" if ticker and description else "")
+             for symbol, company, at, subject, description, _url in rows]
+    return [make_evidence(
+        "mops_material", source="mops", source_ref=f"{ticker or 'market'}:material_news:{checked}",
+        title=f"{who} 重大訊息（公開資訊觀測站，收到 {checked[:16].replace('T', ' ')} 為止）",
+        url=str(rows[0][5] or "") if rows and ticker else "", observed_at=checked, as_of=checked, retrieved_at=checked,
+        excerpt=((f"{who} 最近 {len(rows)} 則重大訊息：" + "；".join(lines)) if rows
+                 else f"截至 {checked[:16].replace('T', ' ')}，本機收到的重大訊息裡沒有 {who} 的公告。")[:2000],
+        quality_status="ok", metadata={"temporal_status": "aligned", **({"symbol": ticker} if ticker else {})})]
 
 
 def collect_snapshot_resource_evidence(
@@ -307,14 +399,14 @@ def collect_snapshot_resource_evidence(
     needs: Set[str] = set(resource_needs or [])
     wanted = needs.intersection({
         "technical", "chips", "etf", "taifex", "macro", "ticker_snapshot", "fundamental",
-        "news",
+        "news", "mops",
     })
     # 沒有明確資源時仍可提供輕量 snapshot 摘要（價格）
     if not wanted and not needs:
         wanted = {"ticker_snapshot"}
     if not wanted and needs.isdisjoint({
         "technical", "chips", "etf", "taifex", "macro", "ticker_snapshot", "fundamental",
-        "news", "web_search",
+        "news", "mops", "web_search",
     }):
         return []
 
@@ -323,10 +415,17 @@ def collect_snapshot_resource_evidence(
     # TAIFEX evidence 有自己的 exact registry 路徑；只問 TAIFEX 時不必
     # 另外載入 ticker snapshot／macro 快取。若同時要求 macro，仍會進入
     # snapshot 分支並保留兩種證據。
-    snap_needs = wanted - {"news", "taifex"}
+    snap_needs = wanted - {"news", "taifex", "mops"}
 
     if "taifex" in needs:
         items.extend(_local_taifex_evidence(Path(root), limit=1))
+    if "macro" in needs:
+        items.extend(_taiex_evidence(Path(root)))
+        if not ticker:   # 沒有個股就不必組個股快照
+            items.extend(_macro_cache_evidence(Path(root)))
+            snap_needs = snap_needs - {"macro"}
+    if "mops" in needs:
+        items.extend(_material_news_evidence(ticker, Path(root)))
 
     if snap_needs or (not needs and "ticker_snapshot" in wanted):
         try:
@@ -541,8 +640,6 @@ def collect_snapshot_resource_evidence(
 
             if "macro" in needs and snap.macro_snapshot:
                 macro = snap.macro_snapshot
-                from bot.macro_research import macro_evidence_excerpt
-
                 macro_source_ids = _replayable_source_document_ids(
                     Path(root), macro.get("source_document_id") or ""
                 )
@@ -554,7 +651,7 @@ def collect_snapshot_resource_evidence(
                     observed_at=_observed(macro.get("asof_date"), fetched),
                     as_of=_observed(macro.get("asof_date"), ""),
                     retrieved_at=fetched,
-                    excerpt=macro_evidence_excerpt(macro),
+                    excerpt=_macro_excerpt(macro),
                     quality_status=macro_quality_status(macro),
                     source_document_id=(macro_source_ids[0] if macro_source_ids else ""),
                     metadata={
@@ -651,6 +748,8 @@ def _collect_cached_news_evidence(
         return []
     try:
         news = load_cached_news_only(root=root, limit=200)
+        if not news and not ticker:   # 清晨今天還沒開始收：用前一天的，時間夠不夠新由上層判斷
+            news = load_cached_news_only(root=root, date=now_tw().date() - dt.timedelta(days=1), limit=200)
     except Exception:
         _log_swallowed("新聞日快取讀取")
         return []

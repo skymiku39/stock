@@ -49,7 +49,8 @@ _RESOURCE_RULES = (
     ("chips", ("籌碼", "外資", "投信", "自營商", "融資", "融券", "借券")),
     ("etf", ("ETF", "持股", "成分股", "新建倉", "加碼", "淨值", "折溢價")),
     ("taifex", ("台指期", "台指期貨", "期貨", "正逆價差", "基差", "未平倉", "TAIFEX")),
-    ("macro", ("總經", "美股", "費半", "NASDAQ", "VIX", "匯率", "利率")),
+    ("macro", ("總經", "美股", "費半", "NASDAQ", "VIX", "匯率", "利率",
+                "大盤", "加權指數", "台股指數", "TAIEX")),
     # 「最新／今天／即時」只代表 freshness，不等於使用者一定要查新聞；
     # 例如「最新營收」應使用 fundamental，而不是被誤分到 news。
     ("news", (
@@ -60,6 +61,9 @@ _RESOURCE_RULES = (
     ("professional_knowledge", ("專業", "研究", "官方文件", "規範", "論文", "專家")),
 )
 
+# 公司依規定申報的內容：本機每天收的重大訊息就是官方來源，不必另外有媒體新聞才能回答
+OFFICIAL_NEWS_WORDS = ("公告", "重大訊息", "重大公告", "法說", "法說會", "法人說明會", "公開資訊觀測站", "MOPS", "mops")
+MEDIA_NEWS_WORDS = ("新聞", "消息", "快訊", "事件")
 _FORECAST_WORDS = ("預測", "展望", "未來", "可能", "趨勢", "前瞻")
 _FRESH_WORDS = ("最新", "今天", "即時", "剛剛", "目前")
 _RECENT_WORDS = ("最近", "近期", "近來")
@@ -247,6 +251,8 @@ def _resource_needs(query: str, ticker: str) -> tuple[List[str], bool, str]:
         # work that will actually be performed.
         if "news" in needs:
             needs.append("mops")
+    elif any(word in query for word in OFFICIAL_NEWS_WORDS):
+        needs.append("mops")   # 沒指定股票的「今天有哪些重大訊息」
     if not matched:
         # 未知問題仍保留可供 planner 接手的安全 fallback；沒有 "other"
         # 分支會把問題吞掉的情況。
@@ -399,6 +405,8 @@ def normalize_planner_payload(
 
 
 __all__ = [
+    "MEDIA_NEWS_WORDS",
+    "OFFICIAL_NEWS_WORDS",
     "QueryPlan",
     "RESOURCE_ORDER",
     "VALID_RESOURCES",

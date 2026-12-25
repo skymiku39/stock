@@ -32,6 +32,36 @@ def closed_dates(root: Path) -> Set[dt.date]:
     return days
 
 
+# 日資料（日 K、籌碼、期貨日報、加權指數）大約 15:00～18:00 收進來；更早問「最新」，最新的就是前一個交易日。
+DAILY_DATA_READY = dt.time(18, 0)
+
+
+def previous_session(root: Path, day: dt.date) -> dt.date:
+    """``day`` 之前最近的一個交易日。"""
+    closed = closed_dates(root)
+    cur = day - dt.timedelta(days=1)
+    while cur.weekday() >= 5 or cur in closed:
+        cur -= dt.timedelta(days=1)
+    return cur
+
+
+def next_session(root: Path, day: dt.date) -> dt.date:
+    """``day`` 之後最近的一個交易日。"""
+    closed = closed_dates(root)
+    cur = day + dt.timedelta(days=1)
+    while cur.weekday() >= 5 or cur in closed:
+        cur += dt.timedelta(days=1)
+    return cur
+
+
+def latest_daily_session(root: Path, now: dt.datetime) -> dt.date:
+    """現在應該已經有日資料的最近一個交易日（週末、休市日、收盤資料還沒進來時往前找）。"""
+    today = now.date()
+    if now.time() >= DAILY_DATA_READY and not is_market_closed(root, today):
+        return today
+    return previous_session(root, today)
+
+
 def is_market_closed(root: Path, day: dt.date) -> bool:
     """這一天台股是否休市：週末，或列在 ``config/market_holidays.json``。"""
     return day.weekday() >= 5 or day in closed_dates(root)

@@ -166,3 +166,37 @@ def test_main_no_save(tmp_path, monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["contract"] == "TXFL6-M"
     assert not (tmp_path / "data" / "night_futures").exists()
+
+
+def _error_session(*codes):
+    import requests
+
+    class Session:
+        calls = 0
+
+        def post(self, *a, **k):
+            code = codes[min(self.calls, len(codes) - 1)]
+            self.calls += 1
+            resp = requests.Response()
+            resp.status_code = code
+            resp.url = "https://example.test/q"
+            resp._content = json.dumps(_payload()).encode()
+            return resp
+    return Session()
+
+
+def test_server_error_is_retried_but_a_refusal_is_not(tmp_path):
+    down_once = _error_session(520, 200)
+    assert nf.fetch_night_futures(session=down_once, retry_waits=(0,))["status"] == "ok"
+    assert down_once.calls == 2
+    refused = _error_session(403)
+    rec = nf.fetch_night_futures(session=refused, retry_waits=(0, 0))
+    assert rec["status"] == "error" and refused.calls == 1      # 對方要人工驗證：不硬闖
+    warning = nf.brief_section(lambda: rec, expected_session_date="2026-12-24")[1][0]
+    assert "要求人工驗證" in warning and "http" not in warning.lower()
+
+
+def test_next_trading_day_skips_listed_holidays(tmp_path):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "market_holidays.json").write_text('{"closed": ["2026-12-25"]}', encoding="utf-8")
+    assert nf.next_trading_weekday("2026-12-24", tmp_path) == "2026-12-28"
