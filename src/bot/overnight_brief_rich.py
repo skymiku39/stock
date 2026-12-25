@@ -9,6 +9,8 @@ import datetime as dt
 import io
 from typing import Any, Optional
 
+from bot.problem_notes import annotate
+
 WEEKDAYS = "一二三四五六日"
 UP, DOWN, FLAT = "🔴", "🟢", "⚪"
 COLOR_UP, COLOR_DOWN, COLOR_FLAT = 0xEB6263, 0x0AAC23, 0x9C9C9C
@@ -211,7 +213,7 @@ def _warning_lines(brief: dict) -> list:
     warnings = [str(w) for w in brief.get("warnings") or []]
     shown = warnings[:WARNINGS_SHOWN]
     shown += [w for w in warnings[WARNINGS_SHOWN:] if w.startswith(MISSING_QUOTES_PREFIX)]
-    return [f"• {_clip(w, 200)}" for w in shown]
+    return annotate("\n".join(f"• {_clip(w, 200)}" for w in shown), limit=1000).split("\n") if shown else []
 
 
 def embed_color(brief: dict) -> int:

@@ -45,6 +45,7 @@ import requests
 
 from bot import discord_channels, discord_conversation, discord_ops, discord_panel, notify_audit, watch_control
 from bot.discord_notify import API_BASE, parse_ids
+from bot.problem_notes import annotate
 from bot.process_lock import ProcessLock, busy_message
 from bot.runtime_state import atomic_json, read_json
 from bot.utils import configure_utf8_stdio, get_logger, log_root, now_tw
@@ -269,7 +270,7 @@ class Desk:
     def rows(self, sql: str, args: Sequence = ()) -> List[sqlite3.Row]:
         path = self.root / "data" / "stock.db"
         if not path.exists():
-            raise ChatError("找不到本機資料庫，現在查不到資料。")
+            raise ChatError("現在查不到資料。原因：找不到本機資料庫檔案，可能正在搬移或磁碟沒接上。處理：檔案回來後就能查，不必重啟機器人。")
         con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
         con.row_factory = sqlite3.Row
         try:
@@ -295,7 +296,7 @@ class Desk:
                 found = self.rows("SELECT symbol, name, short_name, industry FROM stock_info WHERE short_name LIKE ? "
                                   "ESCAPE '\\' OR name LIKE ? ESCAPE '\\' ORDER BY symbol LIMIT 9", (like, like))
             if not found:
-                raise ChatError(f"找不到「{text[:40]}」，請改用股票代號。")
+                raise ChatError(f"找不到「{text[:40]}」。原因：公司名冊裡沒有名稱含這幾個字的股票（可能是簡稱不同、打錯字或已下市）。處理：請改用股票代號，例如 2330。")
             if len(found) > 1:
                 names = "、".join(f"{r['symbol']} {r['short_name'] or r['name']}" for r in found[:8])
                 raise ChatError(f"「{text[:40]}」符合不只一檔，請改用代號：{names}{'…' if len(found) > 8 else ''}",
@@ -402,7 +403,7 @@ class Desk:
     def overnight(self, text: str = "", user_id: str = "") -> Reply:
         brief = read_json(self.root / "data" / "overnight_brief" / "latest.json", {})
         if not isinstance(brief, dict) or not brief.get("date"):
-            raise ChatError("還沒有隔夜重點。")
+            raise ChatError("還沒有隔夜重點。原因：每個平日 08:00 才產生，現在還沒有任何一份。處理：到時間會自動產生並發到通知頻道。")
         from bot.overnight_brief_rich import build_embed
         old = brief["date"] != self.now().date().isoformat()
         return Reply(f"今天還沒有新的隔夜重點，這是 {brief['date']} 的。" if old else "", [build_embed(brief)],
@@ -433,17 +434,17 @@ class Desk:
         return [discord_panel.row(*(discord_panel.face(name) for name in names))]
 
     def collection(self, text: str = "", user_id: str = "") -> Reply:
-        return Reply(discord_ops.collection(self.root, self.now()), components=self._links("來源", "公告"))
+        return Reply(annotate(discord_ops.collection(self.root, self.now())), components=self._links("來源", "公告"))
 
     def sources(self, text: str = "", user_id: str = "") -> Reply:
-        return Reply(discord_ops.sources(self.root, self.now()), components=self._links("抓取"))
+        return Reply(annotate(discord_ops.sources(self.root, self.now())), components=self._links("抓取"))
 
     def pipeline(self, text: str = "", user_id: str = "") -> Reply:
         return Reply(discord_ops.pipeline(self.root, self.settings, self.now(), asked=self._asked_today()),
                      components=self._links("抓取", "來源", "總表", "通知紀錄", "狀態"))
 
     def report(self, text: str = "", user_id: str = "") -> Reply:
-        return Reply(discord_ops.report(self.root, self.settings, self.now()),
+        return Reply(annotate(discord_ops.report(self.root, self.settings, self.now())),
                      components=self._links("流程", "通知紀錄", "狀態"))
 
     def sent(self, text: str = "", user_id: str = "") -> Reply:
@@ -572,13 +573,22 @@ class Desk:
         errors = " ".join(str(e) for e in result.verification.errors)
         runs = getattr(result, "llm_info", None) or {}
         if "尚未取得必要資源" in errors:
-            missing = [RESOURCES.get(r, r) for r in getattr(result, "pending_resources", None) or [] if r in RESOURCES]
-            return "本機還沒有這題需要的資料" + (f"：{'、'.join(missing)}" if missing else "") + "，所以沒有問模型"
+            pending = [r for r in getattr(result, "pending_resources", None) or [] if r in RESOURCES]
+            missing = "、".join(RESOURCES[r] for r in pending)
+            items = getattr(getattr(result, "evidence", None), "items", None) or []
+            old = max((str(i.get("as_of") or i.get("published_at") or "")[:10] for i in items
+                       if i.get("quality_status") == "stale"), default="")
+            why = f"原因：缺少{missing or '這題需要的資料'}"
+            if "web_search" in pending:
+                why += "，而上網搜尋沒有開啟"
+            elif old:
+                why += f"，電腦裡最新的一筆是 {old}，不夠新"
+            return why + "，所以沒有問模型。處理：已記下這一題，每晚會檢查缺資料的原因"
         if "沒有可用" in errors:
-            return "本機沒有這題用得上的資料，所以沒有問模型"
+            return "原因：電腦裡沒有這題用得上的資料，所以沒有問模型。處理：已記下這一題，每晚會檢查；也可以加上股票代號或日期再問一次"
         if (runs.get("answer") or {}).get("error"):
-            return "模型這次沒有回應，稍後再問一次"
-        return "模型寫的內容有地方對不上本機資料，所以不給答案；換個說法或問得更具體再試一次"
+            return "原因：模型這次沒有回應。處理：稍後再問一次"
+        return "原因：模型寫的內容有地方對不上電腦裡的資料，所以不給答案。處理：換個說法或問得更具體再試一次"
 
     @staticmethod
     def _ask_buttons(where: Where, ticker: str) -> List[dict]:
@@ -607,7 +617,7 @@ class Desk:
     def holdings(self, text: str = "", user_id: str = "") -> Reply:
         snapshot = read_json(self.root / "data" / "smile_watch" / "holdings.json", {})
         if not isinstance(snapshot, dict) or "holdings" not in snapshot:
-            raise ChatError("還沒有庫存快照（盯盤執行過才會有）。")
+            raise ChatError("還沒有庫存快照。原因：盯盤在盤中執行過才會存。處理：下個交易日盤中執行後就查得到。")
         lines = [f"**庫存快照**（{_when(snapshot.get('asof'))}，不是即時）"]
         for h in snapshot["holdings"]:
             name = self.resolve(str(h["symbol"]))[1]
@@ -620,7 +630,7 @@ class Desk:
     def status(self, text: str = "", user_id: str = "") -> Reply:
         status = read_json(self.root / "data" / "scheduler_status.json", {})
         if not isinstance(status, dict) or not status:
-            raise ChatError("讀不到排程器狀態。")
+            raise ChatError("讀不到排程器狀態。原因：排程器可能沒有在執行，狀態檔不存在或寫到一半。處理：過一分鐘再試；一直這樣就看電腦上的排程器有沒有開。")
         beat = _when(status.get("heartbeat_at"))
         try:
             age = (self.now() - dt.datetime.fromisoformat(status["heartbeat_at"])).total_seconds()
@@ -646,7 +656,7 @@ class Desk:
         lines.append(f"盯盤提醒：{f'暫停到 {_when(paused.isoformat())}' if paused else '開啟'}")
         lines.append("討論串裡直接打字接著問：" + ("已開啟" if self.reads_content else
                                            "未開啟（用「繼續問」按鈕或 @我；要開啟見 docs/operations.md 4.4.1a）"))
-        return Reply("\n".join(lines), components=self._links("流程", "總表", "通知紀錄", "來源"))
+        return Reply(annotate("\n".join(lines)), components=self._links("流程", "總表", "通知紀錄", "來源"))
 
     def pause(self, text: str, user_id: str = "") -> Reply:
         if not str(text).strip().isdigit() or not 1 <= int(text) <= 1440:
@@ -689,7 +699,8 @@ class Desk:
         except Exception as exc:  # noqa: BLE001 - 一則訊息出錯不能讓整個機器人停掉；細節只進日誌
             self.logger.exception("指令 %s 執行失敗", command.name)
             busy = isinstance(exc, sqlite3.OperationalError) and "lock" in str(exc).lower()
-            return Reply("資料庫正在忙，請過一分鐘再試。" if busy else "查詢時出錯了，細節已記在日誌。")
+            return Reply("現在查不到。原因：別的工作正在寫資料庫。處理：請過一分鐘再試。" if busy
+                         else "查詢時出錯了。原因：程式遇到沒處理過的狀況，還沒查出來。處理：完整錯誤已記在日誌，待查。")
 
 
 # ---------------------------------------------------------------- Discord REST

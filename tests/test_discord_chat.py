@@ -163,10 +163,10 @@ def test_research_reports_date_and_hides_broken_financials(desk):
 
 @pytest.mark.parametrize("errors, extra, expected", [
     (["尚未取得必要資源: fundamental, chips"], {"pending_resources": ["fundamental", "chips", "ticker_snapshot"]},
-     "本機還沒有這題需要的資料：基本面、籌碼"),
-    (["沒有可用且品質合格的 evidence"], {}, "本機沒有這題用得上的資料"),
+     "原因：缺少基本面、籌碼"),
+    (["沒有可用且品質合格的 evidence"], {}, "電腦裡沒有這題用得上的資料"),
     (["answer 缺少 claims"], {"llm_info": {"answer": {"error": "Timeout: x"}}}, "模型這次沒有回應"),
-    (["claim[0] citation 不存在"], {"llm_info": {"answer": {}}}, "對不上本機資料")])
+    (["claim[0] citation 不存在"], {"llm_info": {"answer": {}}}, "對不上電腦裡的資料")])
 def test_a_refused_answer_explains_itself_without_internal_words(desk, monkeypatch, errors, extra, expected):
     monkeypatch.setattr(Engine, "ask", lambda self, q, **_: SimpleNamespace(
         answer="目前無法確定。", status="insufficient_evidence", verification=SimpleNamespace(errors=errors), plan=None,
@@ -203,7 +203,8 @@ def test_status_uses_readable_names_and_says_when_research_is_paused(desk):
 
 def test_internal_errors_do_not_leak_details(desk):
     desk._quotes = SimpleNamespace(get=lambda *a, **k: 1 / 0)
-    assert run(desk, "報價 2330").text == "查詢時出錯了，細節已記在日誌。"
+    text = run(desk, "報價 2330").text
+    assert "原因：" in text and "處理：" in text and "已記在日誌" in text
 
 
 # ---------------------------------------------------------------- 事件

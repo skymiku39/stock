@@ -524,7 +524,7 @@ def test_known_notifications_carry_quick_buttons_while_the_chat_bot_is_online(tm
         n, s = _multi([FakeResp(200, {})], users="", root=tmp_path)
         assert n.send_plain(text) is True
         sent[text.splitlines()[0]] = _ids(s.calls[0]["json"])
-        assert s.calls[0]["json"]["content"] == text       # 內文一個字都沒變
+        assert s.calls[0]["json"]["content"] .startswith(text)   # 原文一個字都沒變，錯誤下面才補說明
     assert sent == {
         "系統異常｜15:23": [["cmd:狀態:", "cmd:總表:", "cmd:來源:"]],
         "系統恢復｜15:40": [["cmd:狀態:", "cmd:總表:"]],
@@ -562,7 +562,7 @@ def test_a_rejected_button_row_is_dropped_and_the_notification_still_arrives(tmp
     with caplog.at_level(logging.WARNING, logger="t-discord"):
         assert n.send_plain(ALERT) is True
     assert [bool(c["json"].get("components")) for c in s.calls] == [True, False]
-    assert s.calls[1]["json"]["content"] == ALERT and "改送沒有按鈕的版本" in caplog.text
+    assert s.calls[1]["json"]["content"].startswith(ALERT) and "改送沒有按鈕的版本" in caplog.text
     # 別種失敗（沒有權限）拿掉按鈕也沒用：不多送一次
     n, s = _multi([FakeResp(403, {"code": 50001})], users="", root=tmp_path)
     assert n.send_plain(ALERT) is False and len(s.calls) == 1

@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from bot import problem_notes
 from bot.runtime_state import FileLock, atomic_json, read_json
 from bot.trading_calendar import closed_dates
 from bot.utils import get_logger, now_tw
@@ -416,13 +417,21 @@ def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> st
         lines += [f"- {text}" for text in alerts[-8:]]
         if len(alerts) > 8:
             lines.append(f"- 更早還有 {len(alerts) - 8} 則")
+    fixed = problem_notes.new_fixes(root, day, (read_json(Path(root) / STATE_REL, {}) or {}).get("fixes_told"))
+    if fixed:
+        lines += ["最近處理好的錯誤："] + problem_notes.fix_lines(fixed[:5])
     if others:
         lines.append("今天的其他通知：" + "、".join(others[-6:]) + (f"，更早還有 {len(others) - 6} 則" if len(others) > 6 else ""))
     pending, dropped = notify_outbox.pending(root), notify_outbox.given_up(root, day)
     if pending or dropped:
         lines.append(f"沒送到的目的地：等待補送 {len(pending)} 則、已放棄 {len(dropped)} 則"
                      + "".join(f"\n- 已放棄：{item['text'].strip().splitlines()[0][:60]}" for item in dropped[:5]))
-    lines.append("資料來源：" + ("；".join(failed_sources[:6]) if failed_sources else "沒有抓取失敗的來源"))
+    if failed_sources:
+        lines += ["抓不到的資料來源："] + [f"- {text}" for text in failed_sources[:6]]
+        if len(failed_sources) > 6:
+            lines.append(f"- 另有 {len(failed_sources) - 6} 項")
+    else:
+        lines.append("資料來源：沒有抓取失敗的來源")
     for key, title in (("paused", "暫停中"), ("flaky", "中途失敗過、已恢復"), ("waiting", "還沒完成或時段未到"),
                        ("new", "新工作，重啟排程器後才會開始"), ("ok", "正常"), ("off", "週末不執行")):
         if groups.get(key):
@@ -461,10 +470,14 @@ def send_daily_report(root: Path, settings: Any, now: dt.datetime, notifier: Any
         if day is None:
             return ""
         text = report_text(root, settings, day, now)
+        told = list((read_json(root / STATE_REL, {}) or {}).get("fixes_told") or [])
+        told += [row["id"] for row in problem_notes.new_fixes(root, day, told)[:5]
+                 if str(row.get("fix")) in text]     # 總表太長被截掉的，下一次再講
         if not notifier.send_plain(text):
             get_logger("health-notify", log_dir=root / "log").warning("每日工作總表沒送出，下一輪再送")
             return ""
-        atomic_json(root / STATE_REL, {"date": day.isoformat(), "sent_at": now.isoformat(timespec="seconds")})
+        atomic_json(root / STATE_REL, {
+            "date": day.isoformat(), "sent_at": now.isoformat(timespec="seconds"), "fixes_told": told})
     return text
 
 

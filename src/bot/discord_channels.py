@@ -290,7 +290,7 @@ class ChannelAdmin:
             reply = {"content": str(exc)}
         except Exception:  # noqa: BLE001 - 細節只進日誌
             self.logger.exception("頻道管理失敗")
-            reply = {"content": "操作時出錯了，細節已記在日誌。"}
+            reply = {"content": "操作時出錯了。原因：程式遇到沒處理過的狀況，還沒查出來。處理：完整錯誤已記在日誌，待查。"}
         return {"embeds": [], "components": [], "allowed_mentions": {"parse": []}, **reply}
 
 

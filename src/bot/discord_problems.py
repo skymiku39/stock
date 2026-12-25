@@ -21,11 +21,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bot.discord_chat import NO_RESULT
+from bot.problem_notes import FINE, MARK, TROUBLE
 from bot.utils import configure_utf8_stdio, now_tw
 
-TROUBLE = re.compile(r"找不到|查不到|取不到|抓不到|取得失敗|收集失敗|失敗|錯誤|異常|逾時|未完成|沒有收到|沒有送到")
-# 說「一切正常」的句子也會有這些字
-FINE = re.compile(r"沒有(抓取)?失敗|沒有錯誤|不是抓錯|已恢復|恢復正常|使用者 .*要求先停")
 _LOG_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\w+)\] [^:]+: (.*)$")
 
 
@@ -79,7 +77,9 @@ def notice_problems(root: Path, since: dt.datetime, now: dt.datetime) -> List[Di
             if not since <= when <= now:
                 continue
             lines = str(row.get("text") or "").splitlines()
-            bad = [text.strip()[:300] for text in lines if TROUBLE.search(text) and not FINE.search(text)]
+            fixed = {i - 1 for i, text in enumerate(lines) if text.startswith(MARK) and "。修正：" in text}
+            bad = [text.strip()[:300] for i, text in enumerate(lines) if i not in fixed
+                   and TROUBLE.search(text) and not FINE.search(text) and not text.startswith(MARK)]
             if bad or row.get("missed"):
                 out.append({"at": row["at"], "title": lines[0][:80] if lines else "", "lines": bad,
                             "missed": row.get("missed") or []})
