@@ -31,6 +31,7 @@ PROMPT_HEAD = """你是台股投資人的盤前助理。以下是昨晚美股收
 規則：
 - 只能根據下面提供的資料，不要補充資料裡沒有的數字或事件。
 - 不給買賣建議，不預測漲跌幅。
+- 新聞標題裡的價位是報導當時的，不是收盤價。提到油價、指數、匯率的價位時只能用【美股收盤】與【油價收盤】的數字；上面沒有的就不要寫價位。
 - 與台股無關的政治、娛樂、個人理財文章不要選。
 - 每個重點要說明「發生什麼事」以及「和台股哪個族群或哪幾檔有關」。
 
@@ -44,6 +45,48 @@ points 給 3 到 5 個，依重要性排序。
 
 def _pct(v: Any) -> str:
     return f"{v:+.2f}%" if isinstance(v, (int, float)) and not isinstance(v, bool) else "-"
+
+
+OIL_FUTURES = (("BZ=F", "布蘭特原油"), ("CL=F", "西德州原油"))
+_OIL_WORDS = re.compile(r"油價|原油|布蘭特|布倫特|西德州|西德克薩斯|WTI|Brent", re.I)
+_OIL_PRICE = re.compile(r"(\d{2,3}(?:\.\d+)?)\s*美元")
+OIL_TOLERANCE = 0.005
+
+
+def fetch_oil_closes(expected_date: str, *, yf_module: Any = None) -> list:
+    """布蘭特與西德州在 expected_date（美股那一天）的收盤；日線沒有那一天就不列，不拿別天的代替。"""
+    from bot.market_macro import _finite_number, _import_yf, _index_date, previous_us_session
+
+    yf = yf_module or _import_yf()
+    if yf is None or not expected_date:
+        return []
+    before = previous_us_session(dt.date.fromisoformat(expected_date)).isoformat()
+    out = []
+    for symbol, name in OIL_FUTURES:
+        try:
+            hist = yf.Ticker(symbol).history(period="10d", auto_adjust=False)
+            closes = {_index_date(i): float(c) for i, c in zip(hist.index, hist["Close"]) if _finite_number(c)}
+        except Exception:  # noqa: BLE001 - 油價抓不到不能讓摘要失敗
+            continue
+        close, prev = closes.get(expected_date), closes.get(before)
+        if close:
+            out.append({"name": name, "close": close, "date": expected_date,
+                        "pct_change": (close / prev - 1) * 100 if prev else None})
+    return out
+
+
+def check_oil_prices(text: str, oil: list) -> str:
+    """句子提到油價又寫出和收盤價不同的美元價位時，在句尾補上實際收盤。
+
+    2026-12-25 的摘要照新聞標題寫「油價守在每桶90美元上方」，但布蘭特收盤是 88.22 美元。
+    """
+    if not oil or not _OIL_WORDS.search(text or ""):
+        return text
+    prices = [float(p) for p in _OIL_PRICE.findall(text)]
+    if not any(all(abs(p - row["close"]) > row["close"] * OIL_TOLERANCE for row in oil) for p in prices):
+        return text
+    closes = "、".join(f"{row['name']} {row['close']:.2f} 美元" for row in oil)
+    return f"{text.rstrip('。')}（{oil[0]['date'][5:]} 實際收盤：{closes}）"
 
 
 def build_prompt(brief: dict) -> tuple[str, list]:
@@ -65,6 +108,10 @@ def build_prompt(brief: dict) -> tuple[str, list]:
                   f"- 收 {front['last']:,.0f}，{_pct(front.get('pct_change'))}，"
                   f"高 {front.get('high')}、低 {front.get('low')}，"
                   f"相對昨日現貨收盤 {_pct(front.get('vs_spot_close_pct'))}"]
+    oil = brief.get("oil") or []
+    if oil:
+        lines += ["", "【油價收盤】", *(f"- {row['name']}（{row['date']}）每桶 {row['close']:.2f} 美元，"
+                                      f"{_pct(row['pct_change'])}" for row in oil)]
     candidates = list((brief.get("news") or {}).get("candidates") or [])[:PROMPT_CANDIDATES]
     lines += ["", "【候選新聞】"]
     for i, c in enumerate(candidates, 1):
@@ -173,7 +220,8 @@ def _empty(status: str, note: str, model: str = "") -> dict:
 
 
 def model_summarizer(root: Path, *, settings: Any = None, client: Any = None,
-                     now: Optional[Callable[[], dt.datetime]] = None) -> Callable[[dict], dict]:
+                     now: Optional[Callable[[], dt.datetime]] = None,
+                     oil_loader: Optional[Callable[[str], list]] = None) -> Callable[[dict], dict]:
     """回傳給 build_brief 用的 summarize(brief)。client 須有 enabled、model、generate_raw。"""
     root = Path(root)
 
@@ -190,7 +238,11 @@ def model_summarizer(root: Path, *, settings: Any = None, client: Any = None,
             return _empty("unavailable", "視窗內沒有候選新聞，沒有東西可以摘要", model)
         if not getattr(client, "enabled", False):
             return _empty("unavailable", unavailable_reason({}, settings, root), model)
-        prompt, candidates = build_prompt(brief)
+        # 用這份重點裡美股行情的實際日期，休市日才不會對錯天
+        date = max((str(r.get("source_date") or "") for r in (brief.get("market") or {}).get("indices") or []
+                    if r.get("symbol") != "^VIX"), default="")
+        oil = oil_loader(date) if oil_loader and date else []
+        prompt, candidates = build_prompt({**brief, "oil": oil})
         text, meta = client.generate_raw(prompt, task="overnight_brief", ref=str(brief.get("date", "")))
         meta = meta if isinstance(meta, dict) else {}
         if not text:
@@ -199,6 +251,10 @@ def model_summarizer(root: Path, *, settings: Any = None, client: Any = None,
             parsed = parse_response(text, candidates)
         except ValueError as exc:
             return _empty("failed", f"模型有回覆但格式不對：{exc}", model)
+        for key in ("headline", "outlook"):
+            parsed[key] = check_oil_prices(parsed[key], oil)
+        for point in parsed["points"]:
+            point["text"] = check_oil_prices(point["text"], oil)
         if now is not None:
             at = now()
         else:

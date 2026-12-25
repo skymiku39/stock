@@ -181,3 +181,48 @@ def test_claude_provider_goes_through_the_real_client_wrapper(tmp_path, monkeypa
     client = GeminiClient(settings=settings, root=root)
     out = obs.model_summarizer(root, settings=settings, client=client)(_brief())
     assert out["status"] == "unavailable" and "ANTHROPIC_API_KEY" in out["note"]
+
+
+OIL = [{"name": "布蘭特原油", "close": 88.22, "date": "2026-12-24", "pct_change": -2.68},
+       {"name": "西德州原油", "close": 80.93, "date": "2026-12-24", "pct_change": -2.1}]
+
+
+@pytest.mark.parametrize("text, corrected", [
+    ("油價守在每桶90美元上方，塑化成本壓力升溫。", True),      # 2026-12-25 實際送出的說法
+    ("布蘭特原油收 88.22 美元，塑化成本壓力緩和。", False),
+    ("西德州原油收 80.93 美元、布蘭特 90 美元", True),
+    ("油價回落，航運與塑化受惠。", False),                      # 沒寫價位
+    ("美光財測每股盈餘 90 美元", False),                        # 不是油價
+])
+def test_oil_prices_are_checked_against_the_close(text, corrected):
+    out = obs.check_oil_prices(text, OIL)
+    assert (out != text) is corrected
+    assert not corrected or "12-24 實際收盤：布蘭特原油 88.22 美元、西德州原油 80.93 美元" in out
+    assert obs.check_oil_prices(text, []) == text
+
+
+def test_oil_close_must_be_the_same_day_and_reaches_prompt_and_summary(tmp_path):
+    import pandas as pd
+
+    class YF:
+        def Ticker(self, symbol):
+            days = ["2026-12-23", "2026-12-24", "2026-12-25"] if symbol == "BZ=F" else ["2026-12-23", "2026-12-25"]
+            frame = pd.DataFrame({"Close": [90.65, 88.22, 88.9][:len(days)]}, index=pd.to_datetime(days))
+            return SimpleNamespace(history=lambda **kw: frame)
+
+    oil = obs.fetch_oil_closes("2026-12-24", yf_module=YF())
+    assert [(r["name"], r["close"], round(r["pct_change"], 2)) for r in oil] == [("布蘭特原油", 88.22, -2.68)]
+
+    brief = _brief()
+    for row in brief["market"]["indices"]:
+        row["source_date"] = "2026-12-24"
+    asked = []
+
+    def loader(date):
+        asked.append(date)
+        return oil
+
+    client = FakeClient(json.dumps({"headline": "油價站上 90 美元", "points": [{"text": "x", "refs": [1]}]}))
+    result = obs.model_summarizer(tmp_path, settings=_settings(), client=client, oil_loader=loader)(brief)
+    assert asked == ["2026-12-24"] and "布蘭特原油（2026-12-24）每桶 88.22 美元，-2.68%" in client.prompts[0][0]
+    assert result["headline"].endswith("（12-24 實際收盤：布蘭特原油 88.22 美元）")
