@@ -17,7 +17,7 @@ def test_collects_every_kind_of_failure_and_skips_all_clear_lines(tmp_path):
         "[2026-12-25 10:00:00 WARNING] discord_chat: Discord 回應 HTTP 403（代碼 50013）\nTraceback\n", encoding="utf-8")
     sent = tmp_path / "data" / "notify_sent"
     sent.mkdir(parents=True)
-    rows = [{"at": "2026-12-25T01:50:24+08:00", "missed": [], "text": "資料抓取\n沒有抓取失敗的來源。\n提醒（不是抓錯，資料可用）："},
+    rows = [{"at": "2026-12-25T01:50:24+08:00", "missed": [], "text": "資料抓取\n沒有抓取失敗的來源。\n提醒（不是抓錯，資料可用）：\n原因：使用者 2026-12-24 要求先停每日研究，修正資料錯誤"},
             {"at": "2026-12-25T08:01:24+08:00", "missed": [], "text": "美股隔夜重點\n• 台指期夜盤取不到：HTTPError"},
             {"at": "2026-12-25T09:01:24+08:00", "missed": ["discord"], "text": "盤中"}]
     (sent / "2026-12-25.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n壞掉",

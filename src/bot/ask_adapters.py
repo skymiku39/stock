@@ -240,6 +240,18 @@ def _price_source_document_ids(
         return []
 
 
+def _with_basis(excerpt: str, metadata: Dict[str, Any]) -> str:
+    """把算好的正逆價差寫進內文：模型只看得到內文，放在 metadata 裡等於沒有。"""
+    values = metadata.get("derived_values")
+    if "價差" in excerpt or not isinstance(values, dict):
+        return excerpt
+    state = str(values.get("state") or "")
+    if state in {"", "unknown"} or not values.get("spot_price"):
+        return excerpt
+    return (f"{excerpt} 加權指數現貨={float(values['spot_price']):.15g} 狀態={state} "
+            f"價差={float(values.get('basis') or 0):+.2f} 點（{float(values.get('basis_pct') or 0):+.3f}%）")
+
+
 def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]]:
     """回傳已完成 exact TAIFEX research slice 的最新證據。
 
@@ -280,7 +292,7 @@ def _local_taifex_evidence(root: Path, *, limit: int = 1) -> List[Dict[str, Any]
                     retrieved_at=row.retrieved_at,
                     valid_from=row.valid_from,
                     valid_to=row.valid_to,
-                    excerpt=row.excerpt,
+                    excerpt=_with_basis(row.excerpt, metadata),
                     quality_status=row.quality_status,
                     source_document_id=source_id,
                     provenance_status="exact",
@@ -346,11 +358,12 @@ def _macro_cache_evidence(root: Path) -> List[Dict[str, Any]]:
                   "source_dates": dict(macro.get("source_dates") or {})})]
 
 
-def _material_news_evidence(ticker: str, root: Path, *, limit: int = 5) -> List[Dict[str, Any]]:
+def _material_news_evidence(ticker: str, root: Path) -> List[Dict[str, Any]]:
     """本機每天收的重大訊息（官方來源）。查過但沒有，也是答案，要跟「沒有查」分開。"""
     from bot.market_reference import _read
     from bot.material_news import load_status
     where, args = ("WHERE ticker = ? ", (ticker,)) if ticker else ("", ())
+    limit = 5 if ticker else 20
     rows = _read(root, None, lambda con: con.execute(
         "SELECT ticker, company, announced_at, subject, description, source_url FROM material_news "
         f"{where}ORDER BY announced_at DESC LIMIT ?", (*args, limit)).fetchall())

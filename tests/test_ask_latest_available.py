@@ -147,3 +147,12 @@ def test_market_wide_announcements(engine) -> None:
 def test_latest_published_period(kind, period, today, fresh) -> None:
     item = make_evidence(kind, source="x", as_of=period, title=f"2330 {period}", excerpt="1")
     assert is_latest_available(item, last_session=None, today=today) is fresh
+
+
+def test_basis_is_readable_by_the_model_and_added_once() -> None:
+    from bot.ask_adapters import _with_basis
+    meta = {"derived_values": {"spot_price": 38040.02, "basis": 265.98, "basis_pct": 0.699, "state": "正價差"}}
+    text = _with_basis("TX 202701 最後成交價=38306", meta)
+    assert "正價差" in text and "+265.98 點（+0.699%）" in text
+    assert _with_basis(text, meta) == text
+    assert _with_basis("TX", {"derived_values": {"spot_price": 0, "state": "unknown"}}) == "TX"

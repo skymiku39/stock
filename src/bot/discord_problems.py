@@ -25,7 +25,7 @@ from bot.utils import configure_utf8_stdio, now_tw
 
 TROUBLE = re.compile(r"找不到|查不到|取不到|抓不到|取得失敗|收集失敗|失敗|錯誤|異常|逾時|未完成|沒有收到|沒有送到")
 # 說「一切正常」的句子也會有這些字
-FINE = re.compile(r"沒有(抓取)?失敗|沒有錯誤|不是抓錯|已恢復|恢復正常")
+FINE = re.compile(r"沒有(抓取)?失敗|沒有錯誤|不是抓錯|已恢復|恢復正常|使用者 .*要求先停")
 _LOG_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\w+)\] [^:]+: (.*)$")
 
 

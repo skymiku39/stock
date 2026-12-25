@@ -285,6 +285,13 @@ def _evidence_matches_resource(item: Dict[str, Any], resource: str) -> bool:
     return kind in _RESOURCE_KIND_MAP.get(resource, {resource})
 
 
+def _only_official_news(plan: QueryPlan) -> bool:
+    """只問公司公告（重大訊息、法說會），沒有要媒體新聞。"""
+    text = plan.normalized_query
+    return (any(word in text for word in OFFICIAL_NEWS_WORDS)
+            and not any(word in text for word in MEDIA_NEWS_WORDS))
+
+
 def wants_conversation_context(plan: QueryPlan) -> bool:
     """使用者是否明確要歷史對話上下文（而非市場事實）。"""
     text = f"{plan.normalized_query} {plan.query}"
@@ -621,6 +628,9 @@ class AskEngine:
                     ]
                     if not candidates:
                         candidates = [_memory_to_evidence(memory_row)]
+                    if plan.ticker and "news" not in plan.resource_needs:
+                        # 記憶連到的新聞多半是別檔的舊聞；沒問新聞就不帶，省額度也不干擾回答
+                        candidates = [item for item in candidates if item.get("kind") != "news"]
                 for item in candidates:
                     if is_conversation_evidence(item) and not allow_conversation:
                         continue
@@ -851,8 +861,7 @@ class AskEngine:
             if not any(_evidence_matches_resource(item, resource) for item in pack.usable_items):
                 missing.append(resource)
         if ("news" in missing and "mops" not in missing and "mops" in plan.resource_needs
-                and any(word in plan.normalized_query for word in OFFICIAL_NEWS_WORDS)
-                and not any(word in plan.normalized_query for word in MEDIA_NEWS_WORDS)):
+                and _only_official_news(plan)):
             missing.remove("news")   # 問的是公司公告，官方重大訊息已經查到，不必等媒體新聞
         from bot.query_scope import missing_requested_periods
         missing.extend(missing_requested_periods(pack.usable_items, plan.query))
@@ -903,7 +912,7 @@ class AskEngine:
             market_warnings: List[str] = []
             market_outcomes: List[Dict[str, Any]] = []
             for resource in ("taifex", "macro", "news", "mops"):
-                if resource not in plan.resource_needs:
+                if resource not in plan.resource_needs or (resource == "news" and _only_official_news(plan)):
                     continue
                 try:
                     from bot.ask_adapters import collect_snapshot_resource_evidence
