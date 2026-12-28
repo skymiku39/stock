@@ -317,6 +317,10 @@ def test_freshness_reports_stream_only_when_configured(tmp_path):
         "reconnects": 0, "archive": {"written": 9, "errors": 0}, "stats": {"ticks": 9, "latency_p95_seconds": 0.4}})
     up = fresh._quote_stream(tmp_path, at(10, 0, 3))[0]
     assert up["status"] == fresh.OK and "tick 3 檔" in up["detail"] and "0.4 秒" in up["detail"]
+    # 健康檢查的「現在」取得較早：心跳比它新 6～24 秒是活著，不是異常（2026-12-28 誤報兩次）
+    assert fresh._quote_stream(tmp_path, at(9, 59, 36))[0]["status"] == fresh.OK
+    assert fresh._quote_stream(tmp_path, at(9, 50))[0]["status"] == fresh.FAIL
+    assert fresh._quote_stream(tmp_path, at(10, 5))[0]["status"] == fresh.FAIL
     atomic_json(tmp_path / qs.STATE_REL, {
         "heartbeat": at(10, 0).isoformat(), "connected": True, "subscribed": {"tick": 3, "bidask": 3},
         "archive": {"written": 9, "errors": 2}, "stats": {"ticks": 9}})

@@ -39,6 +39,7 @@ _RULES: Tuple[Tuple[re.Pattern, str, str], ...] = tuple((re.compile(pattern, re.
     (r"^工作 .*(逾時|timed_out)|^.{0,20}逾時$", "工作超過時間上限，被排程器結束", "下一輪會重新執行"),
     (r"timeout|timed out|connection|nameresolution|sslerror|disconnected|連不上|連線", "當時連不上對方網站，可能是網路或對方忙線",
      "下次排程會再試"),
+    (r"串流沒有在跑", "收即時行情的程式沒有在執行，或和券商的連線斷了", "排程器每分鐘會檢查並重新啟動；中斷期間的成交資料補不回來"),
     (r"落後", "這份資料的最新日期比應有的舊，可能是當天的收集還沒完成", "收集會照排程繼續，補上後會通知恢復"),
     (r"太久沒|沒有成功過|沒有執行|沒動靜|小時沒有", "工作沒有在預定時間完成，可能是電腦關機、睡眠或排程器沒開", "電腦與排程器開著時會照排程再跑"),
     (r"沒有送達|沒送到|沒有送到", "送出時 Discord 連不上或沒有接受", "能補送的會自動補送"),
@@ -63,22 +64,31 @@ def note(text: str) -> str:
     return f"原因：{why}。處理：{action}。"
 
 
-def annotate(text: str, *, limit: int = MAX_CHARS) -> str:
-    """每一項錯誤下面補一行原因與處理；同一則通知裡同樣的說明只寫一次。沒有錯誤時原樣傳回。"""
-    lines = str(text or "").split("\n")
-    out: List[str] = []
-    used, said = len(str(text or "")), {line for line in lines if line.startswith(MARK)}
+def trouble_items(lines: List[str]) -> List[int]:
+    """通知裡哪幾行是一項錯誤（項目符號開頭，在異常段落下或含錯誤字樣；已恢復、說一切正常的不算）。"""
+    out: List[int] = []
     bad_section = recovered = False
     for index, line in enumerate(lines):
-        out.append(line)
         if line.startswith(MARK):
             continue
         if not _BULLET.match(line):
             heading = line.strip("* ")
             recovered = heading.startswith(("已恢復", "系統恢復"))
             bad_section = bool(_BAD_HEADING.match(heading))
-            continue
-        if recovered or FINE.search(line) or not (bad_section or TROUBLE.search(line)):
+        elif not recovered and not FINE.search(line) and (bad_section or TROUBLE.search(line)):
+            out.append(index)
+    return out
+
+
+def annotate(text: str, *, limit: int = MAX_CHARS) -> str:
+    """每一項錯誤下面補一行原因與處理；同一則通知裡同樣的說明只寫一次。沒有錯誤時原樣傳回。"""
+    lines = str(text or "").split("\n")
+    out: List[str] = []
+    used, said = len(str(text or "")), {line for line in lines if line.startswith(MARK)}
+    items = set(trouble_items(lines))
+    for index, line in enumerate(lines):
+        out.append(line)
+        if index not in items:
             continue
         if "原因：" in line or (index + 1 < len(lines) and lines[index + 1].startswith(MARK)):
             continue

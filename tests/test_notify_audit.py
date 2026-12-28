@@ -105,6 +105,12 @@ def test_failed_paused_unloaded_and_weekend_jobs_are_not_missing(healthy):
           lambda s: s.update(runtime={"files": {"x.py": empty}, "loaded": {"x.py": empty}}))
     assert set(audit.missing_jobs(healthy, cfg(), at("23:50"))) == {"market_reference"}
     assert not [k for k in audit.missing_jobs(healthy, cfg(), at("23:50", "2026-12-26")) if "mood" in k]
+    # 今天時段開始之後才載入的新工作：今天跑不到是預期中的，總表列在新工作；跑過的舊工作仍算漏跑
+    patch(healthy, "data/scheduler_status.json", lambda s: s["config"].update(started_at=at("19:00").isoformat()))
+    assert audit.missing_jobs(healthy, cfg(), at("23:50")) == {}
+    assert "才會開始 1 個：加權指數與當沖名單" in audit.report_text(healthy, cfg(), dt.date.fromisoformat(DAY), at("23:50"))
+    patch(healthy, "data/scheduler_status.json", lambda s: s["jobs"].update(market_reference={"state": "succeeded"}))
+    assert set(audit.missing_jobs(healthy, cfg(), at("23:50"))) == {"market_reference"}
 
 
 def test_paused_research_counts_its_pause_notice_and_a_just_started_scheduler_is_given_time(healthy):

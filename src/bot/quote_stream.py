@@ -45,6 +45,7 @@ LOCK_REL = "data/quotes/stream.lock"
 TICKS_REL = "data/ticks"
 CONFIG_REL = "config/quote_stream.json"
 HEARTBEAT_SECONDS = 1.0          # 狀態檔多久寫一次
+HEARTBEAT_AHEAD_MAX = 300
 HEARTBEAT_MAX_AGE = 10.0         # 讀的人：心跳超過這個秒數就當成串流沒在跑
 STALL_SECONDS = 90.0             # 盤中這麼久沒有任何事件就重連
 RECONNECT_BACKOFF = (10, 30, 60, 120, 300)
@@ -732,7 +733,9 @@ def status(root: Path, now: Optional[dt.datetime] = None) -> dict:
     if beat.tzinfo is None:
         beat = beat.replace(tzinfo=now.tzinfo)
     age = (now - beat).total_seconds()
-    alive = bool(state.get("connected")) and -5 <= age <= HEARTBEAT_MAX_AGE
+    # 呼叫端的 now 可能是好幾秒前取的（健康檢查先跑完其他項目才輪到這裡），心跳比它新正代表還活著；
+    # 只擋差到離譜的（時鐘或狀態檔有問題）。
+    alive = bool(state.get("connected")) and -HEARTBEAT_AHEAD_MAX <= age <= HEARTBEAT_MAX_AGE
     keep = ("heartbeat", "pid", "started_at", "until", "connected", "serve_quotes", "note", "subscribed", "dropped", "failed",
             "reconnects", "login_failures", "archive", "stats")
     return {"running": alive, "heartbeat_age_seconds": round(age, 1), "quotes": len(state.get("quotes") or {}),
