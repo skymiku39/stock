@@ -78,7 +78,8 @@ def fetch_oil_closes(expected_date: str, *, yf_module: Any = None) -> list:
 def check_oil_prices(text: str, oil: list) -> str:
     """句子提到油價又寫出和收盤價不同的美元價位時，在句尾補上實際收盤。
 
-    2026-12-25 的摘要照新聞標題寫「油價守在每桶90美元上方」，但布蘭特收盤是 88.22 美元。
+    目前沒有接上（見 ``overnight_brief.main``）：2026-12-25 以為摘要的「油價守在每桶90美元上方」寫錯，
+    其實是 Yahoo 連續合約換月，查到的 88.22 是次月合約，近月收 90.80，摘要是對的。
     """
     if not oil or not _OIL_WORDS.search(text or ""):
         return text
@@ -107,7 +108,7 @@ def build_prompt(brief: dict) -> tuple[str, list]:
         lines += ["", "【台指期夜盤】",
                   f"- 收 {front['last']:,.0f}，{_pct(front.get('pct_change'))}，"
                   f"高 {front.get('high')}、低 {front.get('low')}，"
-                  f"相對昨日現貨收盤 {_pct(front.get('vs_spot_close_pct'))}"]
+                  f"相對前一交易日現貨收盤 {_pct(front.get('vs_spot_close_pct'))}"]
     oil = brief.get("oil") or []
     if oil:
         lines += ["", "【油價收盤】", *(f"- {row['name']}（{row['date']}）每桶 {row['close']:.2f} 美元，"

@@ -18,9 +18,10 @@ import re
 import shutil
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import AbstractSet, Any, Callable, Dict, List, Optional
 
 from bot.runtime_state import read_json
+from bot.trading_calendar import closed_dates
 from bot.utils import now_tw
 
 OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
@@ -28,18 +29,21 @@ RETIRED_JOB_DAYS = 14
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
-def expected_market_date(now: dt.datetime, ready_hour: int = 16) -> dt.date:
-    """最近一個「收盤資料應該已經公布」的工作日（不含假日判斷）。"""
+def expected_market_date(now: dt.datetime, ready_hour: int = 16, closed: AbstractSet[dt.date] = frozenset()) -> dt.date:
+    """最近一個「收盤資料應該已經公布」的交易日；``closed`` 是休市日（``closed_dates(root)``），不給就只排除週末。
+
+    2026-12-28 15:32：前一個平日 12-25 休市，期限前的標準被算成 12-25，分批更新到一半的日 K 被當成落後。
+    """
     day = now.date()
-    if day.weekday() >= 5 or now.hour < ready_hour:
+    if day.weekday() >= 5 or day in closed or now.hour < ready_hour:
         day -= dt.timedelta(days=1)
-    while day.weekday() >= 5:
+    while day.weekday() >= 5 or day in closed:
         day -= dt.timedelta(days=1)
     return day
 
 
-def weekday_lag(latest: str, expected: dt.date) -> Optional[int]:
-    """latest 之後到 expected（含）之間有幾個工作日；latest 無法解析回 None。"""
+def weekday_lag(latest: str, expected: dt.date, closed: AbstractSet[dt.date] = frozenset()) -> Optional[int]:
+    """latest 之後到 expected（含）之間有幾個交易日（``closed`` 的休市日不算）；latest 無法解析回 None。"""
     try:
         day = dt.date.fromisoformat(str(latest)[:10])
     except ValueError:
@@ -47,7 +51,7 @@ def weekday_lag(latest: str, expected: dt.date) -> Optional[int]:
     lag = 0
     while day < expected:
         day += dt.timedelta(days=1)
-        if day.weekday() < 5:
+        if day.weekday() < 5 and day not in closed:
             lag += 1
     return lag
 
@@ -62,10 +66,10 @@ def _check(name: str, status: str, detail: str, **extra: Any) -> Dict[str, Any]:
     return {"name": name, "status": status, "detail": detail, **({"extra": extra} if extra else {})}
 
 
-def _dated(latest: str, expected: dt.date, name: str, warn_at: int, fail_at: int, what: str = "") -> Dict[str, Any]:
+def _dated(root: Path, latest: str, expected: dt.date, name: str, warn_at: int, fail_at: int, what: str = "") -> Dict[str, Any]:
     if not latest:
         return _check(name, FAIL, "沒有任何資料")
-    lag = weekday_lag(latest, expected)
+    lag = weekday_lag(latest, expected, closed_dates(root))
     tail = "" if not lag else f"，落後 {lag} 個工作日（預期 {expected.isoformat()}；遇假日屬正常）"
     return _check(name, _grade(lag, warn_at, fail_at), f"最新 {latest}{what}{tail}", latest=latest, lag=lag)
 
@@ -289,10 +293,10 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
         revenue = con.execute("SELECT MAX(year_month) FROM monthly_revenue").fetchone()[0] or ""
     finally:
         con.close()
-    expected = expected_market_date(now)
+    expected = expected_market_date(now, closed=closed_dates(root))
     out = []
     core_latest = min((latest.get(s, "") for s in core), default="")
-    out.append(_dated(core_latest, expected, "日 K（主要追蹤）", 1, 3, f"（{'、'.join(core) or '未設定'}）"))
+    out.append(_dated(root, core_latest, expected, "日 K（主要追蹤）", 1, 3, f"（{'、'.join(core) or '未設定'}）"))
     reference = max((latest.get(s, "") for s in core), default="") or max(latest.values(), default="")
     # 主要追蹤的標的先更新，擴充名單三百多檔要分好幾輪才抓完；收盤資料的期限前只要求到前一個交易日，
     # 否則每天下午更新到一半都會被當成異常（2026-12-24 15:23 發生過）。
@@ -316,7 +320,7 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
                           + (f"；已下市或長期停牌，不計入：{'、'.join(retired[:8])}{' 等' if len(retired) > 8 else ''}"
                              if retired else ""),
                           behind=behind, retired=retired))
-    out.append(_dated(str(valuation)[:10], expected, "本益比／殖利率", 3, 6))
+    out.append(_dated(root, str(valuation)[:10], expected, "本益比／殖利率", 3, 6))
     want = latest_due_revenue_month(now.date())
     got = str(revenue).replace("/", "-")[:7]
     out.append(_check("月營收", OK if got >= want else WARN if got else FAIL,
@@ -326,7 +330,7 @@ def _prices(root: Path, now: dt.datetime, core: List[str], extended: List[str]) 
 
 def _etf_holdings(root: Path, now: dt.datetime) -> Dict[str, Any]:
     from bot.active_etf import list_holdings_dates, load_tracked_etfs
-    expected = expected_market_date(now, ready_hour=20)
+    expected = expected_market_date(now, ready_hour=20, closed=closed_dates(root) if root else frozenset())
     stale, missing, total = [], [], 0
     daily: List[tuple] = []
     for etf in load_tracked_etfs(root):
@@ -498,7 +502,7 @@ def _trading_alerts(root: Path, now: dt.datetime) -> Dict[str, Any]:
     if not notice:
         return _check(name, WARN, "還沒有資料")
     # 每日收集在隔天凌晨才收前一天的公告，所以容許落後 2 個交易日
-    check = _dated(notice, expected_market_date(now), name, 3, 5, f"（交易狀態快照 {snapshot or '沒有'}）")
+    check = _dated(root, notice, expected_market_date(now, closed=closed_dates(root)), name, 3, 5, f"（交易狀態快照 {snapshot or '沒有'}）")
     return check
 
 
@@ -521,7 +525,7 @@ def _odd_lot(root: Path, now: dt.datetime) -> Dict[str, Any]:
         con.close()
     if not latest:
         return _check(name, WARN, "還沒有資料")
-    check = _dated(latest, expected_market_date(now), name, 3, 5, f"（{symbols} 檔）")
+    check = _dated(root, latest, expected_market_date(now, closed=closed_dates(root)), name, 3, 5, f"（{symbols} 檔）")
     if markets < 2 and check["status"] == OK:
         return _check(name, WARN, f"最新 {latest} 只收到一個市場（{symbols} 檔）", latest=latest)
     return check
@@ -565,7 +569,7 @@ def _quote_stream(root: Path, now: dt.datetime, settings: Any = None) -> List[Di
     except (OSError, ValueError):
         return [_check(name, WARN, f"{summaries[-1].parent.name} 的摘要無法讀取")]
     day = str(last.get("date") or summaries[-1].parent.name)
-    lag = weekday_lag(day, expected_market_date(now, ready_hour=14))
+    lag = weekday_lag(day, expected_market_date(now, ready_hour=14, closed=closed_dates(root)), closed_dates(root))
     problems = []
     if (last.get("archive") or {}).get("errors"):
         problems.append(f"存檔寫入失敗 {last['archive']['errors']} 次")
@@ -609,7 +613,7 @@ def _material_news(root: Path, now: dt.datetime, settings: Any = None) -> List[D
     if not latest:
         return [_check(name, WARN, "還沒有資料（排程工作 material_news 還沒跑過，或一直失敗）")]
     from bot.material_news import SOURCE_REALTIME, load_status
-    check = _dated(latest[:10], expected_market_date(now, MATERIAL_NEWS_READY_HOUR), name, 1, 3,
+    check = _dated(root, latest[:10], expected_market_date(now, MATERIAL_NEWS_READY_HOUR, closed=closed_dates(root)), name, 1, 3,
                    f"（最新一則 {latest[11:16]}，當天 {count} 則）")
     realtime = (load_status(root).get("sources") or {}).get(SOURCE_REALTIME) or {}
     hours = _hours_since(realtime.get("last_ok_at", ""), now)
@@ -647,8 +651,8 @@ def _market_reference(root: Path, now: dt.datetime, settings: Any = None) -> Lis
     finally:
         con.close()
     # 排程 18:00 起才收，19 點前不要求有當天的資料
-    expected = expected_market_date(now, 19)
-    return [_dated(latest[key], expected, name, 2, 4) if latest.get(key)
+    expected = expected_market_date(now, 19, closed=closed_dates(root))
+    return [_dated(root, latest[key], expected, name, 2, 4) if latest.get(key)
             else _check(name, WARN, "還沒有資料（排程工作 market_reference 還沒跑過，或一直失敗）")
             for key, name in names.items()]
 
@@ -735,7 +739,7 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         extended = [s for s in extended_price_symbols(root) if s not in core]
     except Exception:
         extended = []
-    expected = expected_market_date(now)
+    expected = expected_market_date(now, closed=closed_dates(root))
     steps: List[Callable[[], Any]] = [
         lambda: _scheduler(root, now, settings),
         lambda: _collection(root, now),
@@ -744,8 +748,8 @@ def check_data_freshness(root: Path, *, settings: Any = None, now: Optional[dt.d
         lambda: _crosscheck(root),
         lambda: _finmind_crosscheck(root, now),
         lambda: _etf_holdings(root, now),
-        lambda: _dated(_newest_date_in_names(root / "data/chips"), expected, "籌碼（三大法人、融資券）", 2, 4),
-        lambda: _dated(_newest_date_in_names(root / "data/macro"), expected, "跨市場總經", 2, 4),
+        lambda: _dated(root, _newest_date_in_names(root / "data/chips"), expected, "籌碼（三大法人、融資券）", 2, 4),
+        lambda: _dated(root, _newest_date_in_names(root / "data/macro"), expected, "跨市場總經", 2, 4),
         lambda: _shareholding(root, now),
         lambda: _trading_alerts(root, now),
         lambda: _odd_lot(root, now),

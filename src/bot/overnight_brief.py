@@ -736,12 +736,15 @@ def main(argv=None) -> int:
         except Exception:  # noqa: BLE001
             get_logger("overnight_brief", log_dir=root / "log").exception("API 新聞收集失敗")
     from bot import overnight_brief_rich as rich
-    from bot.overnight_brief_summary import fetch_oil_closes, model_summarizer
+    from bot.overnight_brief_summary import model_summarizer
 
     try:
         brief = build_brief(root, now=now, slot=args.slot, notify=not args.no_notify,
                             collect_results=collect_results,
-                            summarize=None if args.no_model else model_summarizer(root, oil_loader=fetch_oil_closes),
+                            # 油價核對（oil_loader=fetch_oil_closes）先停用：Yahoo 的連續合約代號在換月前後會拿不同月份
+                            # 的收盤相比，2026-12-24 布蘭特查到 88.22（3 月約），當天近月（2 月約）其實收 90.80，
+                            # 會替正確的句子補上錯的「實際收盤」。換成固定月份的來源並驗證後再接回。
+                            summarize=None if args.no_model else model_summarizer(root),
                             trend_loader=rich.fetch_trend)
     except Exception:  # noqa: BLE001
         get_logger("overnight_brief", log_dir=root / "log").exception("美股隔夜重點產生失敗")

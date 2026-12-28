@@ -56,7 +56,7 @@ def test_embed_without_summary():
                                       "跌：AMD -2.27%、MU -1.91%、NVDA -0.77%")
     night = _field(embed, "台指期夜盤")
     assert "**38,942**（-0.26%）" in night and "高 39,159／低 38,531｜量 30,030 口" in night
-    assert "相對昨日現貨收盤 38,977：-0.09%" in night
+    assert "相對前一交易日現貨收盤 38,977：-0.09%" in night
     assert _field(embed, "美元兌新台幣") == "**32.966**"
     news = _field(embed, "焦點新聞").split("\n")
     assert news[0] == "• [TSMC and AI chips](http://x/t) （2 家｜半導體、AI、2330）"   # 和台股有關的排前面

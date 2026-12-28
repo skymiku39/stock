@@ -127,7 +127,7 @@ def _night_lines(brief: dict) -> list:
         out.append(f"高 {front['high']:,.0f}／低 {front['low']:,.0f}"
                    + (f"｜量 {front['volume']:,.0f} 口" if _num(front.get("volume")) else ""))
     if _num(front.get("vs_spot_close_pct")) and _num(night.get("spot_close")):
-        out.append(f"相對昨日現貨收盤 {night['spot_close']:,.0f}：{_pct(front['vs_spot_close_pct'])}")
+        out.append(f"相對前一交易日現貨收盤 {night['spot_close']:,.0f}：{_pct(front['vs_spot_close_pct'])}")
     return out
 
 
