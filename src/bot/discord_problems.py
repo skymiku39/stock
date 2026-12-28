@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bot.discord_chat import NO_RESULT
-from bot.problem_notes import FINE, MARK, TROUBLE
+from bot.problem_notes import FINE, MARK, TROUBLE, trouble_items
 from bot.utils import configure_utf8_stdio, now_tw
 
 _LOG_LINE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\w+)\] [^:]+: (.*)$")
@@ -78,8 +78,10 @@ def notice_problems(root: Path, since: dt.datetime, now: dt.datetime) -> List[Di
                 continue
             lines = str(row.get("text") or "").splitlines()
             fixed = {i - 1 for i, text in enumerate(lines) if text.startswith(MARK) and "。修正：" in text}
-            bad = [text.strip()[:300] for i, text in enumerate(lines) if i not in fixed
-                   and TROUBLE.search(text) and not FINE.search(text) and not text.startswith(MARK)]
+            items = set(trouble_items(lines))
+            bad = [text.strip()[:300] for i, text in enumerate(lines) if i not in fixed and not text.startswith(MARK)
+                   and (i in items or (TROUBLE.search(text) and not FINE.search(text)
+                                       and not text.startswith("-") and not text.endswith("：")))]
             if bad or row.get("missed"):
                 out.append({"at": row["at"], "title": lines[0][:80] if lines else "", "lines": bad,
                             "missed": row.get("missed") or []})

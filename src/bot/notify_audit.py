@@ -132,6 +132,13 @@ def _known(status: dict, name: str, runs: Dict[str, list], up_to_date: bool) -> 
     return up_to_date or name in (status.get("jobs") or {}) or name in runs
 
 
+def _loaded_too_late(job: Any, runs: list, state: dict, started: Optional[dt.datetime], day: dt.date, tz: Any) -> bool:
+    """從來沒跑過的新工作，排程器今天載入它時，開始時間已經過了：下一個時段才會跑，不算漏跑。"""
+    return bool(job.window_start is not None and not runs and not state and started
+                and dt.datetime.combine(day, job.window_start, tz) < started
+                and started.astimezone(tz).date() == day)
+
+
 def missing_jobs(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]:
     """該跑卻沒跑的工作 {工作: 說明}。失敗的不列（系統異常通知已經會發），暫停與休假日不算。"""
     day = audit_day(now)
@@ -156,6 +163,8 @@ def missing_jobs(root: Path, settings: Any, now: dt.datetime) -> Dict[str, str]:
             closed = dt.datetime.combine(day, job.window_end or dt.time(23, 59), tz)
             window = f"{opened:%H:%M}～{closed:%H:%M}"
             todays = runs.get(job.name, [])
+            if _loaded_too_late(job, todays, state, started, day, tz):
+                continue
             if job.run_once_per_day:
                 if now < closed + dt.timedelta(minutes=RUN_GRACE_MIN) or any(code == 0 for _, code in todays):
                     continue
@@ -384,10 +393,13 @@ def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> st
     runs = job_runs(root, day)
     groups: Dict[str, List[str]] = {}
     current = _up_to_date(root, status)
+    started = _time((status.get("config") or {}).get("started_at"))
     for job in enabled_jobs(root, settings):
         state = states.get(job.name) if isinstance(states.get(job.name), dict) else {}
-        group, note = _classify(job, runs.get(job.name, []), state, day, now,
-                                _known(status, job.name, runs, current), _paused(root, job.name))
+        todays = runs.get(job.name, [])
+        known = (_known(status, job.name, runs, current)
+                 and not _loaded_too_late(job, todays, state, started, day, now.tzinfo))
+        group, note = _classify(job, todays, state, day, now, known, _paused(root, job.name))
         groups.setdefault(group, []).append(label(job.name) + (f"（{note}）" if note else ""))
     late = "（補送）" if day != now.date() else ""
     trouble = len(groups.get("failed", [])) + len(groups.get("missing", []))
@@ -433,7 +445,7 @@ def report_text(root: Path, settings: Any, day: dt.date, now: dt.datetime) -> st
     else:
         lines.append("資料來源：沒有抓取失敗的來源")
     for key, title in (("paused", "暫停中"), ("flaky", "中途失敗過、已恢復"), ("waiting", "還沒完成或時段未到"),
-                       ("new", "新工作，重啟排程器後才會開始"), ("ok", "正常"), ("off", "週末不執行")):
+                       ("new", "新工作，下次時段或重啟排程器後才會開始"), ("ok", "正常"), ("off", "週末不執行")):
         if groups.get(key):
             lines.append(f"{title} {len(groups[key])} 個：" + "、".join(groups[key]))
     text = "\n".join(lines)

@@ -19,6 +19,8 @@ def test_collects_every_kind_of_failure_and_skips_all_clear_lines(tmp_path):
     sent.mkdir(parents=True)
     rows = [{"at": "2026-12-25T01:50:24+08:00", "missed": [], "text": "資料抓取\n沒有抓取失敗的來源。\n提醒（不是抓錯，資料可用）：\n原因：使用者 2026-12-24 要求先停每日研究，修正資料錯誤"},
             {"at": "2026-12-25T08:01:24+08:00", "missed": [], "text": "美股隔夜重點\n• 台指期夜盤取不到：HTTPError"},
+            {"at": "2026-12-25T08:30:24+08:00", "missed": [], "text": "系統異常｜08:30\n新異常：\n- 串流行情：沒有在跑\n　↳ 原因：甲。處理：乙。\n已恢復：\n- 工作 甲：失敗"},
+            {"at": "2026-12-25T08:40:24+08:00", "missed": [], "text": "每日工作總表｜全部正常\n最近處理好的錯誤：\n- 問甲會說找不到\n　↳ 原因：甲。修正：乙。"},
             {"at": "2026-12-25T09:01:24+08:00", "missed": ["discord"], "text": "盤中"}]
     (sent / "2026-12-25.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n壞掉",
                                           encoding="utf-8")
@@ -33,7 +35,7 @@ def test_collects_every_kind_of_failure_and_skips_all_clear_lines(tmp_path):
     assert [row["at"][11:16] for row in found["chat"]] == ["09:00", "10:00"]
     assert [(r["question"], r["missing"]) for r in found["unanswered"]] == [("0050 最新收盤價", ["ticker_snapshot"])]
     assert [(r["title"], len(r["lines"]), r["missed"]) for r in found["notices"]] == [
-        ("美股隔夜重點", 1, []), ("盤中", 0, ["discord"])]
+        ("美股隔夜重點", 1, []), ("系統異常｜08:30", 2, []), ("盤中", 0, ["discord"])]
 
 
 def test_nothing_recorded_yet(tmp_path):
