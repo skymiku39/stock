@@ -34,6 +34,7 @@ IDLE_MIN = 120                               # 間隔型工作至少這麼久沒
 OVERNIGHT_DUE = dt.time(9, 10)               # 08:50 那次會補送早上失敗的，之後才檢查
 COLLECTION_DUE = dt.time(10, 0)
 RESEARCH_DUE = dt.time(12, 0)
+PAPER_DUE = dt.time(14, 0)                   # 當沖模擬盤 13:40 結算，結果通知最晚這時候要送到
 CHAT_SILENT_MIN = 15                         # 聊天機器人這麼久沒有心跳回音就算沒連上
 MARKET_JOBS_FROM = dt.time(10, 0)            # 只在盤中執行的工作，過了這個時間還沒動靜才算沒跑
 MAX_CHARS = 1900                             # Discord 單則上限 2000
@@ -226,6 +227,13 @@ def notices(root: Path, settings: Any, day: dt.date) -> List[dict]:
         stopped = bool(_paused(root, "research"))
         if _discord_on(settings, "analysis", owner=not stopped):
             out.append({"key": "research", "name": "每日研究結果", "due": RESEARCH_DUE, "sent": text})
+    paper = Path(root) / "data/daytrade_paper" / day.isoformat()
+    if (getattr(settings, "scheduler_daytrade_paper_enabled", False) and (paper / "records.json").exists()
+            and _discord_on(settings, "intraday", owner=True)):
+        # 有結算才會有結果通知：休市日與串流沒有存檔的日子不結算，也就不列
+        sent = read_json(paper / "notify.json", {}) or {}
+        out.append({"key": "daytrade_paper", "name": "當沖模擬盤每日結果", "due": PAPER_DUE,
+                    "sent": str(sent.get("result") or "")[11:16]})
     return out
 
 
@@ -236,7 +244,7 @@ def missing_notices(root: Path, settings: Any, now: dt.datetime, missing: Dict[s
     states = status.get("jobs") or {}
     started = _time((status.get("config") or {}).get("started_at"))
     source = {"overnight": ("overnight_brief", "overnight_brief_update"), "collection": ("collection", "research"),
-              "research": ("research",)}
+              "research": ("research",), "daytrade_paper": ("daytrade_paper",)}
     out = {}
     for notice in notices(root, settings, day):
         jobs = source[notice["key"]]

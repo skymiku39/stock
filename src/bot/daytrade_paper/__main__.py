@@ -72,6 +72,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root, until=until, now=now_tw, poll_seconds=float(config["poll_seconds"]),
         lag_seconds=float(config["lag_seconds"]), client=runner.model_client(root) if use_model else None,
         model_summary=use_model, logger=get_logger("daytrade_paper", log_dir=root / "log"))
+    if not result.get("interrupted") and result.get("date"):
+        # 結算完送每日結果到 Discord；今天已經送過或還沒結算時不會送。沒送出的話，排程器在時段內重派時再試
+        from bot.config import Settings
+        from bot.daytrade_paper import notify
+        result["notified"] = notify.notify_result(
+            root, result["date"], Settings(_env_file=str(root / ".env"), simulation=True, run_mode="watch"))
     print(json.dumps(result, ensure_ascii=False, indent=1))
     return 0
 

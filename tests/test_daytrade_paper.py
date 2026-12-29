@@ -1125,3 +1125,52 @@ def test_session_uses_the_material_news_database_by_default(tmp_path):
     found = session.news("AAA", at("09:30:00"))
     assert found["sources"]["material_news"] == "available"
     assert [i["title"] for i in found["items"]] == ["昨天收盤後"]
+
+
+# ---------------------------------------------------------------- 每日結果通知
+
+class FakeChannel:
+    def __init__(self, ok: bool = True, enabled: bool = True):
+        self.ok, self.enabled, self.sent = ok, enabled, []
+
+    def send_plain(self, text: str) -> bool:
+        self.sent.append(text)
+        return self.ok
+
+
+def test_daily_result_is_sent_once_after_settlement_and_retried_when_it_fails(tmp_path):
+    from bot.daytrade_paper import notify
+    base = tmp_path / "book"
+    assert notify.notify_result(tmp_path, DAY, None, channel=FakeChannel(), base=base) is False   # 還沒結算
+    write_ticks(tmp_path, [("AAA", "09:00:00", 100.0), ("AAA", "09:10:00", 92.5), ("AAA", "09:16:00", 93.0),
+                           ("AAA", "09:16:05", 93.0), ("AAA", "13:15:00", 95.0), ("AAA", "13:15:05", 95.0)])
+    runner.run_replay(tmp_path, DAY, base, context=make_context(["AAA", "BBB"]), news=no_news)
+    down = FakeChannel(ok=False)
+    assert notify.notify_result(tmp_path, DAY, None, channel=down, base=base) is False
+    assert not (base / DAY / "notify.json").exists()                       # 沒送出就不記，下次再試
+    assert notify.notify_result(tmp_path, DAY, None, channel=FakeChannel(enabled=False), base=base) is False
+    channel = FakeChannel()
+    assert notify.notify_result(tmp_path, DAY, None, channel=channel, base=base) is True
+    assert notify.notify_result(tmp_path, DAY, None, channel=channel, base=base) is False        # 一天一次
+    text, = channel.sent
+    assert text.startswith(f"當沖模擬盤｜{DAY}（只在內部記帳，送出的委託 0 筆）")
+    assert "觸發 1 檔" in text and "- S1：止穩訊號 1，成交 1 筆" in text
+    assert "S1（三本帳相同）：當沖 +" in text and "沒有留倉部位。" in text
+    assert "今天沒有對帳結果" in text and "主帳累計平倉：S1 1" in text and len(text) <= 1900
+
+
+def test_daily_result_says_so_when_nothing_triggered_and_flags_a_failed_reconciliation():
+    from bot.daytrade_paper import notify
+    books = {f"{s}{r}": {"realized": 0.0, "smile_realized": 0.0, "carried_slots": 0, "carry_unrealized": 0.0,
+                         "halted_at": None, "equity_marked": 500000.0, "main": r == "R1"}
+             for s in rules.STABILITY for r in ("R1", "R2", "R3")}
+    records = {"date": DAY, "triggers": [], "universe": {"with_ticks": 174}, "books": books, "carries": [],
+               "discrepancies": 0}
+    quiet = notify.result_text(records, {"match": True, "ticks_live": 330467, "compared": 9})
+    assert "今天沒有股票跌到觸發價（前一日收盤 −7%），沒有交易。" in quiet
+    assert "即時與收盤後重算相同（330,467 筆成交，比對 9 項）" in quiet
+    assert quiet.count("三本帳相同") == 3 and "權益 500,000" in quiet
+    books["S1R3"]["realized"], books["S1R3"]["halted_at"] = -5200.0, f"{DAY}T10:02:00"
+    bad = notify.result_text(records, {"match": False, "difference_count": 2})
+    assert "- S1R1（主）：當沖 +0" in bad and "- S1R3：當沖 -5,200（10:02 起停止新進場）" in bad
+    assert "**即時與重算有 2 項不同**" in bad

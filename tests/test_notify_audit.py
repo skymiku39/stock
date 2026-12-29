@@ -341,3 +341,15 @@ def test_report_opened_early_in_the_day_does_not_call_waiting_work_a_failure(hea
     assert "盤中時段才執行" in text and "當日輸入（上次成功 12-25 00:40）" in text
     text = audit.report_text(healthy, cfg(), day, at("21:30", "2026-12-25"))
     assert "沒有執行：" in text and "則通知沒送達" in text.splitlines()[0]
+
+
+def test_a_settled_paper_day_without_its_result_notice_is_reported(healthy):
+    settings = cfg(scheduler_daytrade_paper_enabled=True, discord_channel_intraday="8")
+    key = f"notify:{DAY}:notice:daytrade_paper"
+    assert key not in audit.find_problems(healthy, settings, at("15:00"))        # 沒結算（休市）就不該有通知
+    write(healthy, f"data/daytrade_paper/{DAY}/records.json", {"date": DAY})
+    assert key not in audit.find_problems(healthy, settings, at("13:50"))        # 還沒到期限
+    assert "當沖模擬盤每日結果" in audit.find_problems(healthy, settings, at("15:00"))[key]
+    assert key not in audit.find_problems(healthy, cfg(discord_channel_intraday="8"), at("15:00"))   # 沒啟用
+    write(healthy, f"data/daytrade_paper/{DAY}/notify.json", {"result": f"{DAY}T13:40:20+08:00"})
+    assert key not in audit.find_problems(healthy, settings, at("15:00"))
