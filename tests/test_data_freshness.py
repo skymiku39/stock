@@ -360,3 +360,21 @@ def test_extended_prices_are_not_late_before_the_close_deadline(tmp_path, monkey
     assert check(16, 45)["status"] == "fail"    # 收集停住
     collected("2026-11-17T16:00:00+08:00", fetched=())
     assert check(16, 5)["status"] == "fail"     # 最近一輪一檔都沒抓到
+
+
+def test_market_holidays_are_not_expected_sessions(tmp_path):
+    """12-25（週五）休市：12-28 期限前的標準是 12-24，休市日也不算落後的天數。"""
+    closed = {dt.date(2026, 12, 25)}
+    assert fresh.expected_market_date(dt.datetime(2026, 12, 28, 15, 32, tzinfo=TZ), closed=closed) == dt.date(2026, 12, 24)
+    assert fresh.expected_market_date(dt.datetime(2026, 12, 25, 20, tzinfo=TZ), closed=closed) == dt.date(2026, 12, 24)
+    assert fresh.expected_market_date(dt.datetime(2026, 12, 28, 16, 5, tzinfo=TZ), closed=closed) == dt.date(2026, 12, 28)
+    assert fresh.weekday_lag("2026-12-24", dt.date(2026, 12, 28), closed) == 1
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/market_holidays.json").write_text(json.dumps({"closed": ["2026-12-25"]}), encoding="utf-8")
+    prices = [("2330", "2026-12-28"), ("0050", "2026-12-28")] + [(f"9{i:03d}", "2026-12-24") for i in range(8)]
+    _project(tmp_path, prices, heartbeat="2026-12-28T15:31:00+08:00")
+    checks = fresh._prices(tmp_path, dt.datetime(2026, 12, 28, 15, 32, tzinfo=TZ), ["2330"],
+                           ["0050"] + [f"9{i:03d}" for i in range(8)])
+    extended = next(c for c in checks if c["name"].startswith("日 K（ETF"))
+    assert extended["status"] == fresh.OK and "9/9 檔已到 2026-12-24" in extended["detail"]
