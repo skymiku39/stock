@@ -43,6 +43,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from bot import schema_migrations
 from bot.data_quality import normalize_quality_status, validate_ohlcv
 from bot.db_write_pacer import WriterPacer
 from bot.utils import get_logger, now_tw
@@ -1769,6 +1770,12 @@ def backup_stock_db(
     return dest
 
 
+# 決定資料庫結構的程式檔內容雜湊；這兩個檔有任何修改，下次開資料庫就重新完整檢查。
+# 載入模組時就算好：等到開資料庫才讀檔，程式若在中間被更新，舊程式會留下新版「檢查過」的記號。
+_SCHEMA_CODE_DIGEST = hashlib.sha256(
+    b"".join(Path(name).read_bytes() for name in (__file__, schema_migrations.__file__))).hexdigest()
+
+
 class StockDB:
     """應用層唯一的 DB 入口。
 
@@ -1932,11 +1939,35 @@ class StockDB:
                     return
             except sqlite3.Error:
                 pass
-        self._run_schema_init()
+        if not self._schema_stamp_matches():
+            self._run_schema_init()
         try:
             _SCHEMA_VERIFIED[key] = self._schema_fingerprint()
         except sqlite3.Error:
             _SCHEMA_VERIFIED.pop(key, None)
+
+    def _schema_stamp(self, conn: sqlite3.Connection) -> int:
+        """目前的程式、資料庫結構與 migration 紀錄三者的雜湊（1～2^31-1，0 代表沒有記過）。"""
+        version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        receipts = [tuple(row) for row in conn.execute(
+            "SELECT version, name, checksum FROM schema_migrations ORDER BY version")]
+        digest = hashlib.sha256(f"{_SCHEMA_CODE_DIGEST}|{version}|{receipts}".encode("utf-8")).digest()
+        return (int.from_bytes(digest[:4], "big") & 0x7FFFFFFF) or 1
+
+    def _schema_stamp_matches(self) -> bool:
+        """別的行程已經用同一版程式把這份結構完整檢查過（記在 ``PRAGMA user_version``）就不必再做。
+
+        為什麼：完整檢查要握著寫入鎖。排程每幾分鐘就開新的行程，每個都做一次；電腦忙的時候
+        一次會握 15～76 秒（2026-12-28～30 共 8 次），超過其他行程等鎖的 30 秒上限。
+        這裡只讀幾頁、不拿寫入鎖。程式、結構或 migration 紀錄任一項變了，就照常完整檢查。
+        """
+        if not self.path.exists():
+            return False
+        try:
+            stamp = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            return stamp != 0 and stamp == self._schema_stamp(self.conn)
+        except sqlite3.Error:
+            return False
 
     def _schema_fingerprint(self) -> tuple:
         # The migration receipts are data, not schema: an altered checksum must
@@ -1967,8 +1998,7 @@ class StockDB:
                 self._ensure_columns(c, _EVIDENCE_PROVENANCE_COLUMNS)
                 self._ensure_columns(c, _INTERNAL_COLUMNS)
                 self._record_schema_migrations(c)
-                from bot.schema_migrations import apply_migrations
-                apply_migrations(c)
+                schema_migrations.apply_migrations(c)
                 self._backfill_source_health(c)
                 c.execute(
                     "CREATE INDEX IF NOT EXISTS idx_intraday_bars_symbol_interval_ts "
@@ -2057,6 +2087,8 @@ class StockDB:
                         "INSERT OR IGNORE INTO sync_meta (table_name) VALUES (?)",
                         (tbl,),
                     )
+                # 和結構變更同一個交易提交：檢查到一半失敗就不會留下「檢查過」的記號
+                c.execute(f"PRAGMA user_version = {self._schema_stamp(c)}")
 
     @staticmethod
     def _record_schema_migrations(conn: sqlite3.Connection) -> None:
