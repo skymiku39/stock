@@ -211,6 +211,18 @@ class Engine:
                 and track.pending_signal is None and track.armed_after is not None
                 and len(track.trades) < rules.MAX_ENTRIES_PER_SYMBOL)
 
+    def _carry_equity(self, position: dict) -> float:
+        """留倉加碼的單檔上限用哪個權益：持有它的帳本中最前面那一本（R1 優先）當日開始時的權益。
+
+        帳本賠錢後上限跟著縮小，五檔都加到上限也不會超過那本帳實際有的錢。
+        """
+        for risk in rules.RISK_BOOKS:
+            if risk.code in (position.get("books") or []):
+                book = self.books.get(str(position.get("stability")) + risk.code)
+                if book is not None:
+                    return max(0.0, book.equity)
+        return rules.CAPITAL
+
     # ------------------------------------------------------------ 進場
     def _fill_entry(self, sd: SymbolDay, stability: str, track: Track, at: dt.datetime, price: float,
                     events: List[dict]) -> None:
@@ -396,7 +408,7 @@ class Engine:
             if position["symbol"] == symbol and position.get("carried_on") != self.date and smile.is_open(position):
                 position["last_price"] = price
                 before = position["A"]["status"]
-                events.extend(smile.on_tick(position, at, price, limit_down))
+                events.extend(smile.on_tick(position, at, price, limit_down, equity=self._carry_equity(position)))
                 if before == "open" and position["A"]["status"] == "closed":
                     for code in position["books"]:
                         self.books[position["stability"] + code].smile_realized += position["A"]["net"]

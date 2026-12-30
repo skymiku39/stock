@@ -17,6 +17,15 @@ NEXT = "2026-12-25"
 LADDER = {"tiers": [[1.0, 1], [3.0, 2], [5.0, 3], [8.0, 4]], "base_lots": 1, "bottom_dca": True, "bottom_days": 20}
 
 
+@pytest.fixture(autouse=True)
+def roomy_first_entry(monkeypatch):
+    """這個檔的例子都用 93 元附近的股票檢查規則的機制，所以把第一筆預算放大到買得起一張。
+
+    實際的第一筆預算（3 萬）與它帶來的行為在 tests/test_daytrade_paper_sizing.py。
+    """
+    monkeypatch.setattr(rules, "POSITION_BUDGET", 100_000.0)
+
+
 def at(clock: str, day: str = DAY) -> dt.datetime:
     return dt.datetime.fromisoformat(f"{day}T{clock}")
 

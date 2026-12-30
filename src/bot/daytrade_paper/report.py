@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import List, Optional
 
 from bot.daytrade_paper import rules
-from bot.daytrade_paper.store import ledger_rows
+from bot.daytrade_paper.store import current_rows, ledger_rows
 
 CATEGORY = {"market": "全市場", "industry": "產業", "stock_news": "個股、有消息", "stock_unknown": "個股、查不到原因",
             "stock_news_unavailable": "個股（重大訊息資料不可用，分不出有沒有消息）"}
 EXIT = {"stop": "停損", "time": "13:15 全出"}
 CANCEL = {"limit_touch": "碰跌停不進場", "no_fill_before_entry_end": "12:30 前沒有成交可用",
-          "cannot_afford_one_lot": "10 萬買不起一張", "no_later_tick": "之後沒有成交"}
+          "cannot_afford_one_lot": "3 萬買不起一張", "no_later_tick": "之後沒有成交"}
 REJECT = {"daily_loss_limit": "單日損失上限", "entries_per_symbol": "每檔進場次數", "max_positions": "同時持有上限",
           "carried_symbol": "這本帳還留著這一檔"}
 
@@ -59,7 +59,7 @@ def _quality_lines(triggers: List[dict]) -> List[str]:
 
 def evaluation_progress(base: Path, state: dict) -> List[str]:
     """第一次評估：60 筆平倉且至少 3 個月，兩個都到才評估（規則文件一）。這裡只數進度，不算績效。"""
-    rows = ledger_rows(base)
+    rows = current_rows(ledger_rows(base))
     first, last = state.get("first_date"), state.get("last_finished")
     months = _months_between(first, last) if first and last else 0.0
     lines = ["| 帳本 | 平倉筆數 | 留倉筆數 | 60 筆 | 3 個月 |", "|---|---:|---:|---|---|"]
@@ -70,8 +70,12 @@ def evaluation_progress(base: Path, state: dict) -> List[str]:
         lines.append(f"| {s}{rules.MAIN_RISK}（主帳） | {closed} | {carried} | "
                      f"{'到了' if closed >= rules.EVALUATION_MIN_CLOSED else '還沒'} | "
                      f"{'到了' if months >= rules.EVALUATION_MIN_MONTHS else '還沒'}（{months:.1f} 個月） |")
-    lines += ["", f"紀錄起始日 {first or '—'}，已結算 {len(state.get('days') or [])} 個交易日。"
-              "兩個條件都到之前不看績效、不下結論。",
+    since = [d for d in state.get("days") or [] if not first or d >= first]
+    lines += ["", f"規則版本 `{rules.RULES_VERSION}` 的紀錄起始日 {first or '—'}，已結算 {len(since)} 個交易日。"
+              "兩個條件都到之前不看績效、不下結論。"]
+    for old in state.get("earlier_versions") or []:
+        lines.append(f"改版前 `{old.get('rules_version')}`：{old.get('first_date')}～{old.get('last_finished')}，不計入上表。")
+    lines += [
               "評估時，留倉那幾筆用 `trades.jsonl` 的 `mark_net` 計入期望值，回撤用 `records.json` 的 `equity_marked`。"]
     return lines
 
