@@ -159,18 +159,32 @@ class DayStore:
                                          conditions=trigger["conditions"],
                                          support_period=trigger["support_period"],
                                          support_within_20=trigger["support_within_20"],
-                                         reason_category=trigger["reason"]["category"]))
+                                         reason_category=trigger["reason"]["category"],
+                                         rules_version=records.get("rules_version")))
         trades.write(rows)
         smile_log.write(records.get("smile_exits") or [])
         state = self.state()
         last = state.get("last_finished")
         if not last or str(last) <= self.date:
             days = [d for d in state.get("days") or [] if d != self.date] + [self.date]
-            state = {"last_finished": self.date, "first_date": state.get("first_date") or self.date,
+            version, earlier = records.get("rules_version"), list(state.get("earlier_versions") or [])
+            first = state.get("first_date") or self.date
+            if state.get("rules_version") and state.get("rules_version") != version:
+                # 規則改版：評估的起算日從這一天重新開始，舊版本的期間另外留著（規則文件：改動前後的紀錄分開）
+                earlier.append({"rules_version": state.get("rules_version"), "first_date": state.get("first_date"),
+                                "last_finished": last})
+                first = self.date
+            state = {"last_finished": self.date, "first_date": first,
                      "days": days, "carries": carries, "book_realized": book_realized,
-                     "rules_version": records.get("rules_version")}
+                     "rules_version": version, "earlier_versions": earlier}
             atomic_json(self.state_path, state)
         return state
+
+
+def current_rows(rows: List[dict]) -> List[dict]:
+    """只留現行規則版本的帳列（沒有標版本的是改版前的舊帳）。"""
+    from bot.daytrade_paper import rules
+    return [r for r in rows if (r.get("rules_version") or rules.PREVIOUS_RULES_VERSION) == rules.RULES_VERSION]
 
 
 def ledger_rows(base: Path, name: str = "trades") -> List[dict]:

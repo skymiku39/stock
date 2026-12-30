@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from bot.daytrade_paper import rules
 from bot.daytrade_paper.report import CANCEL, _money
-from bot.daytrade_paper.store import BASE_REL, DayStore, ledger_rows
+from bot.daytrade_paper.store import BASE_REL, DayStore, current_rows, ledger_rows
 from bot.runtime_state import atomic_json, read_json
 from bot.utils import get_logger, now_tw
 
@@ -88,7 +88,7 @@ def result_text(records: dict, check: Optional[dict] = None, base: Optional[Path
     if records.get("discrepancies"):
         lines.append(f"重啟重建時有 {records['discrepancies']} 筆事件與已記的不同（已記的不覆蓋）。")
     if base is not None:
-        rows = ledger_rows(base)
+        rows = current_rows(ledger_rows(base))
         closed = {s: sum(1 for r in rows if r.get("stability") == s and r.get("status") == "closed"
                          and rules.MAIN_RISK in (r.get("books") or [])) for s in rules.STABILITY}
         lines.append("主帳累計平倉：" + "、".join(f"{s} {n}" for s, n in closed.items())

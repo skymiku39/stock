@@ -8,11 +8,12 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 from bot.overnight_research import CAPITAL, EXCLUDED, FEE, MIN_AVG_VALUE, TAX, WINDOW, tick_size
 
-RULES_VERSION = "102-frozen-2026-12-24"   # 12-24 增補四條（規則文件二之 5），第一筆紀錄之前
+RULES_VERSION = "102-frozen-2026-12-30"   # 12-30 第一筆改 3 萬（規則文件二之 6）；之前的版本沒有任何成交
+PREVIOUS_RULES_VERSION = "102-frozen-2026-12-24"   # 沒有標版本的舊帳列都算這一版
 
 # ---- 二、共同設定
 TRIGGER_DROP = 0.07                    # 觸發價：前一日收盤 ×(1 − 7%)
@@ -30,7 +31,7 @@ S2_REBOUND = 0.01                      # 從當日最低回升 ≥ 1.0%
 S2_MIN_AGE = dt.timedelta(minutes=2)   # 最低點出現至今 ≥ 2 分鐘
 
 # ---- 二之 2 單日損失上限與部位
-POSITION_BUDGET = 100_000.0            # 每檔 10 萬
+POSITION_BUDGET = 30_000.0             # 第一筆 3 萬（使用者 2026-12-30；原本 10 萬，留倉後沒有錢加碼）
 LOT = 1000                             # 現股當沖只能整張
 
 
@@ -48,7 +49,7 @@ MAIN_RISK = "R1"
 MAX_ENTRIES_PER_SYMBOL = max(b.entries_per_symbol for b in RISK_BOOKS)
 
 # ---- 二之 3 微笑
-SMILE_SINGLE_CAP_PCT = 0.20            # 單檔投入（含原始部位）不超過權益 20%
+SMILE_SINGLE_CAP_PCT = 0.20            # 單檔投入（含原始部位）不超過權益 20%（當日開始時的權益，不是固定 50 萬）
 SMILE_STOP_ADD_SESSIONS = 60           # 留倉滿 60 個交易日仍未解套就停止加碼
 W2_LOOKBACK = 20                       # 留倉當天往前 20 個交易日
 W2_CUM3 = -0.05                        # 指數前 3 日累計 ≤ −5%
@@ -81,7 +82,7 @@ EVALUATION_MIN_MONTHS = 3
 
 __all__ = [name for name in dir() if name.isupper()] + [
     "RiskBook", "up_tick", "down_tick", "floor_tick", "ceil_tick", "trigger_price", "limit_down_price",
-    "touch_price", "lots_for", "buy_cost", "sell_proceeds", "CAPITAL", "FEE"]
+    "touch_price", "lots_for", "buy_cost", "sell_proceeds", "total_exposure_cap", "CAPITAL", "FEE"]
 
 
 def _round(price: float) -> float:
@@ -123,9 +124,15 @@ def touch_price(prev_close: float) -> float:
     return prev_close * (1 - LIMIT_TOUCH)
 
 
-def lots_for(price: float, budget: float = POSITION_BUDGET) -> int:
-    """budget 買得起幾張（含手續費）。買不起一張回 0。"""
+def lots_for(price: float, budget: Optional[float] = None) -> int:
+    """budget（預設第一筆的預算）買得起幾張（含手續費）。買不起一張回 0。"""
+    budget = POSITION_BUDGET if budget is None else budget
     return int(budget // (price * LOT * (1 + FEE)))
+
+
+def total_exposure_cap() -> float:
+    """一本帳最壞情況的總投入佔權益的比例：同時持有上限 × 單檔上限。不得超過 1（不借錢）。"""
+    return max(b.max_positions for b in RISK_BOOKS) * SMILE_SINGLE_CAP_PCT
 
 
 def buy_cost(price: float, shares: int) -> float:
