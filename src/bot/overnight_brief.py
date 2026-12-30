@@ -178,11 +178,19 @@ def run_api_collectors(root: Path, now: dt.datetime, collectors: Optional[dict] 
     return results
 
 
+_KIND_TEXT = {"network": "連不上對方網站", "http_error": "對方網站回應錯誤", "rate_limited": "查詢太頻繁被限流",
+              "quota_exhausted": "用量已達上限", "auth": "金鑰沒有被接受", "forbidden": "對方網站拒絕查詢"}
+
+
 def _collect_warning(name: str, summary: dict) -> Optional[str]:
     status = str(summary.get("status") or "")
     if status not in COLLECT_WARN_STATUSES:
         return None
-    detail = summary.get("error") or "、".join(sorted((summary.get("errors") or {}).keys()))
+    errors = summary.get("errors") or {}
+    detail = summary.get("error") or "、".join(sorted(errors))
+    kinds = {_KIND_TEXT.get(str(text).split(":", 1)[0]) for text in errors.values()} - {None}
+    if detail and kinds and not summary.get("error"):
+        detail += f"（{'、'.join(sorted(kinds))}）"
     label = {"partial": "部分失敗", "quota_exceeded": "用量已達上限"}.get(status, "失敗")
     return f"{name} 新聞收集{label}" + (f"：{detail}" if detail else "") + "，隔夜重點只用已有的資料"
 

@@ -859,3 +859,11 @@ def test_new_session_prices_are_not_reported_as_a_correction(tmp_path):
         quote.source_date = "2026-11-24"
     _brief(tmp_path, _t(24, 23), slot="preopen", snap=snap, notifier=FakeNotifier(), telegram_notifier=tg)
     assert not [t for t in tg.sent if t.startswith("更正")]
+
+
+def test_collect_warning_says_why():
+    from bot.problem_notes import explain
+    text = ob._collect_warning("finnhub", {"status": "partial", "errors": {"NVDA": "network: timed out"}})
+    assert text == "finnhub 新聞收集部分失敗：NVDA（連不上對方網站），隔夜重點只用已有的資料"
+    assert "連不上對方網站" in explain(text)[0]
+    assert "NVDA，" in ob._collect_warning("fmp", {"status": "partial", "errors": {"NVDA": "x"}})
