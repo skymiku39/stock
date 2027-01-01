@@ -265,6 +265,8 @@ def test_backfill_fetches_each_day_and_cli_exit_codes(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(mn, "_new_session", lambda: FakeSession(**{mn.URL_REALTIME: (500, b"x")}))
     assert mn.main(["--root", str(tmp_path), "--mode", "intraday"]) == 1
+    # 失敗時最後一行要看得出哪個來源、什麼錯（排程器拿這行當通知裡的原因）
+    assert capsys.readouterr().out.strip().splitlines()[-1] == f"沒收完：{mn.SOURCE_REALTIME} HTTP 500"
     monkeypatch.setattr(mn, "_new_session", lambda: FakeSession())
     assert mn.main(["--root", str(tmp_path), "--mode", "intraday"]) == 0
     capsys.readouterr()

@@ -428,7 +428,10 @@ def _finmind_crosscheck(root: Path, now: dt.datetime) -> Dict[str, Any]:
         extra["outstanding"] = len(names)
     if age is None or age > FINMIND_REPORT_STALE_DAYS:
         problems.append(f"報告已 {age if age is not None else '?'} 天沒更新")
-    head = (f"{day}（來源 FinMind）核對 {summary.get('total', 0)} 項，一致 {summary.get('match', 0)} 項")
+    # 只寫「核對 120 項，一致 82 項」會被讀成 38 項不一致；其實是金融業沒有營業利益率這類不適用的項目
+    skipped = sum(int(summary.get(k) or 0) for k in ("not_applicable", "not_comparable", "source_missing", "not_yet_due"))
+    head = (f"{day}（來源 FinMind）核對 {summary.get('total', 0)} 項，一致 {summary.get('match', 0)} 項"
+            + (f"，不適用或無法比對 {skipped} 項（不是不一致）" if skipped else ""))
     if problems:
         return _check(name, WARN, head + "；" + "；".join(problems), **extra)
     return _check(name, OK, head, **extra)

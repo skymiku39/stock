@@ -124,7 +124,13 @@ def test_finmind_crosscheck_check_states(tmp_path):
     assert fresh._finmind_crosscheck(tmp_path, now)["status"] == "info"
     _finmind_report(tmp_path, "2026-11-24")
     ok = fresh._finmind_crosscheck(tmp_path, now)
-    assert ok["status"] == "ok" and "FinMind" in ok["detail"]
+    assert ok["status"] == "ok" and "FinMind" in ok["detail"] and "不適用" not in ok["detail"]
+    # 金融業沒有營業利益率這類項目不算不一致，要寫清楚（2027-01-01「核對 120 項，一致 82 項」）
+    _finmind_report(tmp_path, "2026-11-24", summary={"total": 120, "match": 82, "mismatch": 0, "db_missing": 0,
+                                                     "not_applicable": 38})
+    ok = fresh._finmind_crosscheck(tmp_path, now)
+    assert ok["status"] == "ok" and "不適用或無法比對 38 項（不是不一致）" in ok["detail"]
+    _finmind_report(tmp_path, "2026-11-24")
     _finmind_report(tmp_path, "2026-11-24", status="skipped")
     assert fresh._finmind_crosscheck(tmp_path, now)["status"] == "info"
     _finmind_report(tmp_path, "2026-11-24", status="quota_exceeded")

@@ -149,3 +149,9 @@ def test_summary_points_with_long_links_spill_into_more_fields_instead_of_being_
         assert all(f"重點{i}" in joined for i in range(1, 6))
         assert all(len(f["value"]) <= rich.FIELD_LIMIT for f in fields)
         assert joined.count("[來源3](") == 5          # 連結沒有被切一半或丟掉
+
+
+def test_title_says_when_taiwan_market_is_closed():
+    # 2027-01-01 那則沒寫休市
+    assert rich.date_label(_brief()) == "12-09（三）"
+    assert rich.date_label(_brief(date="2027-01-01", tw_closed=True)) == "01-01（五）｜台股今日休市"

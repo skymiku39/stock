@@ -93,7 +93,12 @@ def check_oil_prices(text: str, oil: list) -> str:
 def build_prompt(brief: dict) -> tuple[str, list]:
     """回傳 (prompt, 交給模型的候選清單)；編號從 1 起，對應清單順序。"""
     market = brief.get("market") or {}
-    lines = [PROMPT_HEAD, "【美股收盤】"]
+    lines = [PROMPT_HEAD]
+    if brief.get("tw_closed"):
+        nxt = brief.get("tw_next_session") or ""
+        lines += [f"【注意】今天台股休市{f'，下一個交易日是 {nxt}' if nxt else ''}。"
+                  "不要寫「今天開盤」；要提開盤影響時，寫明是下一個交易日。", ""]
+    lines.append("【美股收盤】")
     for row in (market.get("indices") or []) + (market.get("stocks") or []):
         lines.append(f"- {row.get('name') or row.get('symbol')}（{row.get('symbol')}）"
                      f"{row.get('price', 0):,.2f}，{_pct(row.get('pct_change'))}")

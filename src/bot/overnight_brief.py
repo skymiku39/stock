@@ -545,10 +545,15 @@ def build_brief(root: Path, *, now: dt.datetime, slot: str, macro_loader=None, n
     if not isinstance(existing, dict):
         existing = {}
     at = now.isoformat(timespec="seconds")
+    from bot.trading_calendar import is_market_closed, next_session
+    tw_closed = is_market_closed(root, now.date())
     brief = {
         "date": day,
         "generated_at": at,
         "slot": slot,
+        # 台股今天休市時標出來：2027-01-01 那則沒寫休市，還提醒「留意 2330 開盤」
+        "tw_closed": tw_closed,
+        "tw_next_session": next_session(root, now.date()).isoformat() if tw_closed else "",
         "runs": list(existing.get("runs") or []) + [{"slot": slot, "at": at}],
         "window": {"start": start.isoformat(), "end": now.isoformat(timespec="seconds")},
         "market": market,

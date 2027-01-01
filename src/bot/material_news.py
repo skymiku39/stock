@@ -593,6 +593,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                      start=dt.date.fromisoformat(args.start) if args.start else None,
                      end=dt.date.fromisoformat(args.end) if args.end else None)
     print(json.dumps(result, ensure_ascii=False, indent=1))
+    if result["status"] != "ok":
+        # 排程器拿最後一行輸出當失敗原因；沒有這行，通知裡只會是一個「}」（2026-12-28、12-29 的 HTTP 502）
+        failed = [f"{name} {info.get('error') or info.get('status')}"
+                  for name, info in (result.get("sources") or {}).items()
+                  if isinstance(info, dict) and info.get("status") not in ("ok", "skipped")]
+        print("沒收完：" + ("；".join(failed) or str(result["status"])), flush=True)
     return 0 if result["status"] == "ok" else 1
 
 

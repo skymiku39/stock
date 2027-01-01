@@ -226,3 +226,9 @@ def test_oil_close_must_be_the_same_day_and_reaches_prompt_and_summary(tmp_path)
     result = obs.model_summarizer(tmp_path, settings=_settings(), client=client, oil_loader=loader)(brief)
     assert asked == ["2026-12-24"] and "布蘭特原油（2026-12-24）每桶 88.22 美元，-2.68%" in client.prompts[0][0]
     assert result["headline"].endswith("（12-24 實際收盤：布蘭特原油 88.22 美元）")
+
+
+def test_prompt_tells_the_model_when_taiwan_market_is_closed():
+    prompt, _ = obs.build_prompt({**_brief(3), "tw_closed": True, "tw_next_session": "2027-01-04"})
+    assert "今天台股休市，下一個交易日是 2027-01-04" in prompt
+    assert "台股休市" not in obs.build_prompt(_brief(3))[0]

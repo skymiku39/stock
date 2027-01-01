@@ -52,7 +52,8 @@ def _rows(brief: dict) -> dict:
 def date_label(brief: dict) -> str:
     try:
         d = dt.date.fromisoformat(str(brief.get("date")))
-        return f"{d:%m-%d}（{WEEKDAYS[d.weekday()]}）"
+        closed = "｜台股今日休市" if brief.get("tw_closed") else ""
+        return f"{d:%m-%d}（{WEEKDAYS[d.weekday()]}）{closed}"
     except ValueError:
         return str(brief.get("date") or "")
 
