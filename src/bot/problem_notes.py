@@ -31,6 +31,8 @@ _BAD_HEADING = re.compile(r"^(抓不到|新異常|仍未解決|失敗，還沒�
 _RULES: Tuple[Tuple[re.Pattern, str, str], ...] = tuple((re.compile(pattern, re.IGNORECASE), why, action) for pattern, why, action in (
     (r"人工驗證|taifex\S*.*403|403.*taifex", "期交所網站要求人工驗證，擋下自動查詢",
      "不會繞過驗證；網站放行後，下次抓取就會恢復"),
+    (r"fell back to an older cached", "這一輪沒有抓到新的行情，手上只有之前存的資料，可能是證交所或櫃買中心沒有回應",
+     "每 5 分鐘會再抓一次"),
     (r"database is locked|資料庫.{0,6}(忙|鎖)", "同一時間有別的工作正在寫資料庫", "下一輪會再試"),
     (r"(HTTP|status|code|error)\D{0,10}429\b|\b429 (client|too)|too many requests|quota|用量已達上限|限流", "對方限制查詢次數，額度用完了", "等額度恢復後，下次排程會再抓"),
     (r"(HTTP|status|code|error)\D{0,10}40[13]\b|\b40[13] (client|forbidden|unauth)|forbidden|unauthorized|對方網站拒絕查詢|金鑰沒有被接受", "對方網站拒絕這次查詢", "不會硬闖，下次排程再試；一直被拒就需要換來源或檢查金鑰"),

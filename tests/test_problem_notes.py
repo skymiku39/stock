@@ -15,6 +15,7 @@ DAY = dt.date(2026, 12, 25)
     ("Yahoo 抓不到：HTTP 429", "限制查詢次數"),
     ("行情抓不到：403 Client Error", "拒絕這次查詢"),
     ("行情抓不到：ReadTimeout", "連不上"),
+    ("工作 當日輸入：失敗（exit_code=2：沒收完：0050: price fetch fell back to an older cached response）", "沒有抓到新的行情"),
     ("研究失敗 403 檔", "還沒查出來"),           # 數量不是 HTTP 代碼
     ("奇怪的失敗", "還沒查出來")])
 def test_explain(line, why):

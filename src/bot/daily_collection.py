@@ -57,8 +57,20 @@ def collect_news(root, date):
                           for i in today.values()]}
 
 
+def _new_month_has_no_bars_yet(root, now):
+    """這個月還沒有任何一個「收盤資料應該已經公布」的交易日（月初、月初遇週末或休市日）。"""
+    from bot.data_freshness import expected_market_date
+    from bot.trading_calendar import closed_dates
+    return expected_market_date(now, closed=closed_dates(Path(root))) < now.date().replace(day=1)
+
+
 def collect_price(root, ticker, months=1):
-    started = now_tw().replace(microsecond=0)
+    now = now_tw()
+    started = now.replace(microsecond=0)
+    if months < 2 and _new_month_has_no_bars_yet(root, now):
+        # 只問當月的話，來源回空的是正常的，卻會被當成抓取失敗、每 5 分鐘重試到第一個交易日收盤
+        # （2026-11-01、12-01、2027-01-01）。連上個月一起問：真的連不上時仍然是失敗。
+        months = 2
     fetched = fetch_recent_kline(ticker, months=months, root=root, incremental=True)
     cached = load_kline_from_db(ticker, months=1, root=root)
     if fetched.empty or cached.empty:
@@ -638,6 +650,9 @@ def main(argv=None):
                 print(f'collection fallback: exit={collect_only(["--root", str(root), "--collect-only"])}', flush=True)
         except Exception as exc:
             print(f'collection fallback failed: {exc}', flush=True)
+        if not result['complete']:
+            # 排程器拿最後一行輸出當失敗原因；沒有這行，通知裡會是一段截斷的 JSON。
+            print('沒收完：' + ('；'.join(result['errors']) or '執行途中跨日，下一輪重收'), flush=True)
         return 0 if result['complete'] else 2
     except StateBusy:
         return 4

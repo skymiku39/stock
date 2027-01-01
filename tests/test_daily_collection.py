@@ -111,6 +111,57 @@ def test_price_fallback_is_not_a_successful_refresh(tmp_path, monkeypatch):
     assert result["status"] == "ok"
 
 
+@pytest.mark.parametrize("when,months", [
+    ((2027, 1, 1, 0), 2),    # 休市日，一月還沒有交易日
+    ((2027, 1, 4, 11), 2),   # 第一個交易日，盤中還沒有日 K
+    ((2027, 1, 4, 16), 1),   # 應該已經公布：只問當月，抓不到就要算失敗
+    ((2026, 12, 25, 11), 1),
+])
+def test_month_start_also_asks_for_last_month(tmp_path, monkeypatch, when, months):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/market_holidays.json").write_text('{"closed": ["2026-12-25", "2027-01-01"]}', encoding="utf-8")
+    monkeypatch.setattr(collection, "now_tw", lambda: dt.datetime(*when, tzinfo=dt.timezone(dt.timedelta(hours=8))))
+    asked = []
+    monkeypatch.setattr(collection, "fetch_recent_kline", lambda *a, months, **kw: asked.append(months) or pd.DataFrame())
+    monkeypatch.setattr(collection, "load_kline_from_db", lambda *a, **kw: pd.DataFrame())
+    with pytest.raises(ValueError, match="empty"):
+        collection.collect_price(tmp_path, "0050")
+    assert asked == [months]
+
+
+def test_month_start_with_real_fetcher_refreshes_last_month_but_outage_still_fails(tmp_path, monkeypatch):
+    from bot import technicals
+    from bot.source_registry import SourceRegistry
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/market_holidays.json").write_text('{"closed": ["2027-01-01"]}', encoding="utf-8")
+    clock = [dt.datetime(2026, 12, 31, 16, tzinfo=dt.timezone(dt.timedelta(hours=8)))]
+    monkeypatch.setattr(collection, "now_tw", lambda: clock[0])
+    monkeypatch.setattr(technicals, "now_tw", lambda: clock[0])
+    monkeypatch.setattr(technicals, "_resolve_market", lambda *a, **kw: "twse")
+    online = [True]
+
+    class Rows(list):
+        pass
+
+    def month(ticker, year, month, **kw):
+        if not online[0] or (year, month) != (2026, 12):
+            return Rows()
+        rows = Rows([{"date": "2026-12-31", "open": 1.0, "high": 2.0, "low": 1.0, "close": 2.0, "volume": 3.0}])
+        with SourceRegistry(tmp_path) as registry:
+            doc = registry.capture_document("twse_stock_day", clock[0].isoformat(), source_url="https://example.test", suffix="json")
+        rows.source, rows.source_document_id, rows.retrieved_at = "twse", doc.document_id, clock[0].isoformat()
+        rows.quality_status = "ok"
+        return rows
+    monkeypatch.setattr(technicals, "fetch_monthly_kline", month)
+    assert collection.collect_price(tmp_path, "0050")["source_date"] == "2026-12-31"
+    clock[0] = clock[0].replace(year=2027, month=1, day=2, hour=0)
+    assert collection.collect_price(tmp_path, "0050")["source_date"] == "2026-12-31"
+    clock[0] = clock[0].replace(hour=1)
+    online[0] = False
+    with pytest.raises(ValueError, match="older cached response"):
+        collection.collect_price(tmp_path, "0050")
+
+
 def test_summary_never_calls_intraday_snapshot_a_close(tmp_path):
     path = tmp_path / "data/daily_research/2026-10-27"
     path.mkdir(parents=True)
